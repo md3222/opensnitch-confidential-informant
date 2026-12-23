@@ -1,0 +1,433 @@
+"""Focused offscreen tests for notification lifecycle and bypass safety.
+
+Run with:
+    QT_QPA_PLATFORM=offscreen python3 -m unittest tests.test_notifications -v
+"""
+
+from __future__ import annotations
+
+import os
+import tempfile
+import threading
+import time
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt5 import QtWidgets  # noqa: E402
+from PyQt5.QtCore import QSettings  # noqa: E402
+
+from gatekeeper.daemon_server import (  # noqa: E402
+    GatekeeperService,
+    OperationResult,
+)
+from gatekeeper.gui.controller import CoreBridge, GatekeeperController  # noqa: E402
+from gatekeeper.gui.main_window import (  # noqa: E402
+    MainWindow,
+    _SUMMARY_NOTIFICATION_KEY,
+)
+from gatekeeper.gui.theme import apply_theme  # noqa: E402
+
+
+def _pump(app, ms: float = 60.0) -> None:
+    end = time.monotonic() + ms / 1000.0
+    while time.monotonic() < end:
+        app.processEvents()
+        time.sleep(0.005)
+
+
+def _wait_until(app, predicate, timeout: float = 4.0, message: str = "") -> None:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        app.processEvents()
+        try:
+            if predicate():
+                return
+        except Exception:
+            pass
+        time.sleep(0.01)
+    app.processEvents()
+    raise AssertionError(message or "condition not met before timeout")
+
+
+class _BlockingStdout:
+    """Fake notify-send stdout that can delay its id and stay open."""
+
+    def __init__(self, first_line: str, id_event: threading.Event, finish_event: threading.Event):
+        self._first_line = first_line
+        self.id_event = id_event
+        self.finish_event = finish_event
+        self._first = True
+
+    def readline(self) -> str:
+        if self._first:
+            self._first = False
+            self.id_event.wait(3.0)
+            return self._first_line
+        return ""
+
+    def __iter__(self):
+        self.finish_event.wait(3.0)
+        return iter(())
+
+
+class _FakeProcess:
+    def __init__(self, first_line: str = "", id_event=None, finish_event=None):
+        self.id_event = id_event or threading.Event()
+        self.finish_event = finish_event or threading.Event()
+        self.stdout = _BlockingStdout(first_line, self.id_event, self.finish_event)
+        self.terminated = False
+
+    def wait(self, timeout=None):
+        return 0
+
+    def poll(self):
+        return 0 if (self.terminated or self.finish_event.is_set()) else None
+
+    def terminate(self):
+        self.terminated = True
+        self.finish_event.set()
+
+
+class _FakeBypassController:
+    def __init__(self):
+        self.groups = [
+            SimpleNamespace(group_key=("g1",), tokens=[1, 2], count=2),
+            SimpleNamespace(group_key=("g2",), tokens=[3], count=1),
+        ]
+        self.events = []
+        self.callback = None
+        self.pending = []
+        self.missed = []
+
+    def pending_groups(self):
+        return list(self.groups)
+
+    def set_interception_async(self, enabled, callback=None):
+        self.events.append(("interception", bool(enabled)))
+        self.callback = callback
+
+    def resolve_pending(self, tokens, action, duration, scope="app"):
+        self.events.append(("resolve", tuple(tokens), action, duration, scope))
+        wanted = set(int(t) for t in tokens)
+        for group in self.groups:
+            group.tokens = [t for t in group.tokens if t not in wanted]
+            group.count = len(group.tokens)
+        self.groups = [group for group in self.groups if group.tokens]
+        return OperationResult(True)
+
+
+class NotificationAndBypassTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        apply_theme(cls.app)
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.settings = QSettings(
+            os.path.join(self.tempdir.name, "gatekeeper.ini"), QSettings.IniFormat
+        )
+        self.settings.setValue("onboarding/seen", True)
+        self.settings.setValue("ui/close_to_tray_explained", True)
+        self.settings.setValue("privacy/mask", False)
+        self.socket_uri = f"unix://{self.tempdir.name}/osui.sock"
+        self.bridge = CoreBridge()
+        self.service = GatekeeperService(event_sink=self.bridge.emit_event)
+        self.controller = GatekeeperController(
+            self.service,
+            self.bridge,
+            self.socket_uri,
+            settings=self.settings,
+            whois_enabled=False,
+            sample_interval=0.25,
+        )
+        self.window = MainWindow(self.controller, self.app, self.socket_uri)
+        self.original_controller = self.window.controller
+
+    def tearDown(self):
+        try:
+            self.window._force_quit = True
+            self.window.close()
+            self.window.tray.hide()
+        except Exception:
+            pass
+        try:
+            self.controller.shutdown()
+        except Exception:
+            pass
+        _pump(self.app, 40)
+
+    # -- notifications -----------------------------------------------------
+
+    def test_worker_spawn_failure_falls_back_to_tray_message(self):
+        show = mock.Mock()
+        self.window.tray.showMessage = show
+        args = ["notify-send", "--", "Test title", "Test body"]
+        with mock.patch(
+            "gatekeeper.gui.main_window.subprocess.Popen",
+            side_effect=OSError("notify-send vanished"),
+        ):
+            self.window._spawn_notification(args, ("group",))
+            _wait_until(
+                self.app,
+                lambda: show.called,
+                message="tray.showMessage fallback was not called",
+            )
+        title, body = show.call_args[0][:2]
+        self.assertEqual(title, "Test title")
+        self.assertEqual(body, "Test body")
+        self.assertNotIn(("group",), self.window._notification_generations)
+
+    def test_late_id_for_resolved_group_is_closed_immediately(self):
+        id_event = threading.Event()
+        finish_event = threading.Event()
+        proc = _FakeProcess("4242\n", id_event, finish_event)
+        closed = []
+        with mock.patch(
+            "gatekeeper.gui.main_window.subprocess.Popen", return_value=proc
+        ), mock.patch.object(
+            self.window, "_close_notification_id", side_effect=closed.append
+        ):
+            self.window._spawn_notification(
+                ["notify-send", "--", "title", "body"], ("group",)
+            )
+            # The group resolves before notify-send prints its notification id.
+            self.window._close_stale_notifications(set())
+            id_event.set()
+            _wait_until(
+                self.app,
+                lambda: 4242 in closed,
+                message="late notification id was not closed",
+            )
+            self.assertEqual(self.window._active_notifications, {})
+            self.assertNotIn(("group",), self.window._notification_generations)
+            finish_event.set()
+            _pump(self.app, 30)
+        self.assertFalse(self.window._active_notifications.get(("group",)))
+
+    def test_old_worker_cannot_overwrite_newer_id_for_same_group(self):
+        first_id = threading.Event()
+        first_finish = threading.Event()
+        proc1 = _FakeProcess("101\n", first_id, first_finish)
+        second_id = threading.Event()
+        second_id.set()
+        second_finish = threading.Event()
+        proc2 = _FakeProcess("202\n", second_id, second_finish)
+        closed = []
+        with mock.patch(
+            "gatekeeper.gui.main_window.subprocess.Popen",
+            side_effect=[proc1, proc2],
+        ), mock.patch.object(
+            self.window, "_close_notification_id", side_effect=closed.append
+        ):
+            key = ("same-group",)
+            self.window._spawn_notification(
+                ["notify-send", "--", "title", "body"], key
+            )
+            self.window._spawn_notification(
+                ["notify-send", "--", "title", "body"], key
+            )
+            _wait_until(
+                self.app,
+                lambda: self.window._active_notifications.get(key) == 202,
+                message="newer notification id was not recorded",
+            )
+            first_id.set()
+            _wait_until(
+                self.app,
+                lambda: 101 in closed,
+                message="superseded notification id was not closed",
+            )
+            self.assertEqual(self.window._active_notifications.get(key), 202)
+            first_finish.set()
+            _pump(self.app, 30)
+            self.assertEqual(self.window._active_notifications.get(key), 202)
+            second_finish.set()
+            _pump(self.app, 30)
+        self.assertEqual(self.window._active_notifications.get(key), None)
+
+    def test_notification_click_validation_and_summary_queue(self):
+        self.window.open_window = mock.Mock()
+        self.window.activity_page.open_decision_dialog = mock.Mock()
+        fake = SimpleNamespace(
+            pending_groups=lambda: [
+                SimpleNamespace(group_key=("live",)),
+                SimpleNamespace(group_key=("other",)),
+            ]
+        )
+        self.window.controller = fake
+        try:
+            # Stale action click: focus Activity only, never another group.
+            self.window._on_notification_activated(("resolved",))
+            self.assertTrue(self.window.open_window.called)
+            self.assertEqual(
+                self.window.open_window.call_args.kwargs.get("go_activity"), True
+            )
+            self.assertFalse(self.window.activity_page.open_decision_dialog.called)
+
+            # Multi-group summary opens the waiting queue, not group #1's dialog.
+            self.window.open_window.reset_mock()
+            self.window._on_notification_activated(_SUMMARY_NOTIFICATION_KEY)
+            self.assertTrue(self.window.open_window.called)
+            self.assertFalse(self.window.activity_page.open_decision_dialog.called)
+
+            # A still-live group opens its own dialog.
+            self.window._on_notification_activated(("live",))
+            self.window.activity_page.open_decision_dialog.assert_called_once_with(
+                ("live",)
+            )
+        finally:
+            self.window.controller = self.original_controller
+
+    def test_summary_close_frees_remaining_groups_for_renotification(self):
+        key_a, key_b = ("a",), ("b",)
+        self.window._notified_groups = {key_a, key_b}
+        self.window._summary_group_keys = {key_a, key_b}
+        self.window._notification_generations[_SUMMARY_NOTIFICATION_KEY] = 7
+        self.window._active_notifications[_SUMMARY_NOTIFICATION_KEY] = 88
+        closed = []
+        with mock.patch.object(
+            self.window, "_close_notification_id", side_effect=closed.append
+        ):
+            self.window._close_stale_notifications({key_b})
+            _wait_until(self.app, lambda: 88 in closed)
+        self.assertNotIn(
+            _SUMMARY_NOTIFICATION_KEY, self.window._notification_generations
+        )
+        self.assertNotIn(_SUMMARY_NOTIFICATION_KEY, self.window._active_notifications)
+        self.assertNotIn(key_b, self.window._notified_groups)
+
+    def test_close_notification_falls_back_when_gdbus_fails(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append(cmd[0])
+            return SimpleNamespace(returncode=1 if cmd[0] == "gdbus" else 0)
+
+        with mock.patch(
+            "gatekeeper.gui.main_window.shutil.which",
+            side_effect=lambda name: f"/usr/bin/{name}",
+        ), mock.patch(
+            "gatekeeper.gui.main_window.subprocess.run", side_effect=fake_run
+        ):
+            self.window._close_notification_id(77)
+        self.assertEqual(calls[:2], ["gdbus", "dbus-send"])
+
+    def test_mask_change_closes_active_notifications(self):
+        key = ("masked",)
+        self.window._active_notifications[key] = 55
+        self.window._notification_generations[key] = 3
+        closed = []
+        with mock.patch.object(
+            self.window, "_close_notification_id", side_effect=closed.append
+        ):
+            self.window._on_mask_changed(True)
+            _wait_until(self.app, lambda: 55 in closed)
+        self.assertNotIn(key, self.window._active_notifications)
+        self.assertEqual(self.window.mask_btn.text(), "Privacy mask: On")
+
+    # -- bypass ------------------------------------------------------------
+
+    def test_bypass_sets_interception_first_then_releases_snapshot_tokens(self):
+        fake = _FakeBypassController()
+        toasts = []
+        self.window.controller = fake
+        try:
+            self.window._status = {"connected": True, "firewall_running": True}
+            self.window._on_status_changed(self.window._status)
+            self.window.show_toast = lambda text, undo_callback=None, duration_ms=10000: toasts.append(text)
+
+            self.window._set_bypass(True)
+            self.assertEqual(fake.events, [("interception", False)])
+            self.assertFalse(self.window.bypass_btn.isEnabled())
+            self.assertFalse(self.window.tray_bypass_action.isEnabled())
+            self.assertIsNotNone(fake.callback)
+
+            # A new pending group arrives during the async transition.
+            fake.groups.append(
+                SimpleNamespace(group_key=("g3",), tokens=[4], count=1)
+            )
+            fake.callback(OperationResult(True))
+
+            self.assertEqual(fake.events[0], ("interception", False))
+            resolve_events = [e for e in fake.events if e[0] == "resolve"]
+            self.assertEqual([e[1] for e in resolve_events], [(1, 2), (3,)])
+            released = [t for e in resolve_events for t in e[1]]
+            self.assertNotIn(4, released)
+            self.assertTrue(any("3 waiting connections allowed once" in t for t in toasts))
+            self.assertTrue(any("1 new waiting connection" in t for t in toasts))
+            self.assertTrue(self.window.bypass_btn.isEnabled())
+            self.assertTrue(self.window.bypass_btn.isChecked())
+            self.assertEqual(
+                self.window.windowTitle(), "Gatekeeper — Bypassed — not checking"
+            )
+        finally:
+            self.window.controller = self.original_controller
+
+    def test_bypass_failure_does_not_release_pending(self):
+        fake = _FakeBypassController()
+        toasts = []
+        self.window.controller = fake
+        try:
+            self.window._status = {"connected": True, "firewall_running": True}
+            self.window._on_status_changed(self.window._status)
+            self.window.show_toast = lambda text, undo_callback=None, duration_ms=10000: toasts.append(text)
+            self.window._set_bypass(True)
+            fake.callback(OperationResult(False, "interception refused"))
+            self.assertEqual(
+                [e for e in fake.events if e[0] == "resolve"], []
+            )
+            self.assertTrue(
+                any(
+                    "Couldn't bypass Gatekeeper: interception refused" in t
+                    for t in toasts
+                )
+            )
+            self.assertTrue(self.window.bypass_btn.isEnabled())
+            self.assertFalse(self.window.bypass_btn.isChecked())
+        finally:
+            self.window.controller = self.original_controller
+
+    def test_status_ui_distinguishes_bypassed_from_disconnected(self):
+        self.window._on_status_changed(
+            {"connected": True, "firewall_running": False}
+        )
+        self.assertEqual(
+            self.window.windowTitle(), "Gatekeeper — Bypassed — not checking"
+        )
+        self.assertEqual(self.window.protection_pill.text(), "Bypassed — not checking")
+        self.assertEqual(self.window.protection_pill.objectName(), "StatusPillWarn")
+        self.assertEqual(
+            self.window.sidebar_status.text(), "Bypassed — not checking apps"
+        )
+        self.assertEqual(self.window.sidebar_status.objectName(), "StatusPillWarn")
+        self.assertEqual(
+            self.window.tray_status_action.text(), "Bypassed — not checking"
+        )
+        self.assertEqual(
+            self.window.tray_bypass_action.text(), "Restore protection"
+        )
+        self.assertTrue(self.window.bypass_btn.isEnabled())
+
+        self.window._on_status_changed(
+            {"connected": False, "firewall_running": False}
+        )
+        self.assertEqual(self.window.windowTitle(), "Gatekeeper — Protection off")
+        self.assertEqual(self.window.protection_pill.text(), "Protection off")
+        self.assertEqual(self.window.protection_pill.objectName(), "StatusPillOff")
+        self.assertEqual(
+            self.window.sidebar_status.text(), "Protection off — not connected"
+        )
+        self.assertEqual(
+            self.window.tray_status_action.text(), "Protection off — not connected"
+        )
+        self.assertFalse(self.window.bypass_btn.isEnabled())
+        self.assertFalse(self.window.tray_bypass_action.isEnabled())
+
+
+if __name__ == "__main__":
+    unittest.main()

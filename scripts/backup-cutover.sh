@@ -12,6 +12,9 @@ SCRIPT_NAME="$(basename "$0")"
 ASSUME_YES=0
 BACKUP_DIR=""
 
+log() { printf '[cutover] %s\n' "$*"; }
+die() { printf '[cutover] ERROR: %s\n' "$*" >&2; exit 1; }
+
 usage() {
   cat <<EOF
 Usage: $SCRIPT_NAME [--yes] [--backup-dir DIR]
@@ -65,9 +68,6 @@ mkdir -p "$LOG_DIR"
 chmod 0700 "$LOG_DIR"
 LOG_FILE="${LOG_DIR}/gatekeeper.log"
 SOCKET="${GATEKEEPER_SOCKET:-unix:///tmp/osui.sock}"
-
-log() { printf '[cutover] %s\n' "$*"; }
-die() { printf '[cutover] ERROR: %s\n' "$*" >&2; exit 1; }
 
 if ! SOCKET_PATH="$(/usr/bin/python3 - "$SOCKET" <<'PY'
 import sys
@@ -231,6 +231,18 @@ fi
 if [[ -n "$(stock_ui_pids)" ]]; then
   die "Could not stop the stock OpenSnitch UI."
 fi
+
+# From here on the stock UI is stopped: any failure must print consistent
+# recovery instructions, whether it exits via die, set -e, or a signal.
+cutover_failed() {
+  local status="$1"
+  if [[ "$status" -ne 0 ]]; then
+    log "WARNING: cutover failed after the stock OpenSnitch UI was stopped (exit ${status})."
+    log "Recovery: ${REPO_DIR}/scripts/rollback.sh --backup-dir \"${BACKUP_DIR}\""
+    log "Gatekeeper log: ${LOG_FILE}"
+  fi
+}
+trap 'cutover_failed $?' EXIT
 
 # Do not delete the socket blindly: Gatekeeper verifies stale sockets itself.
 if ! sock_state="$(socket_state)"; then

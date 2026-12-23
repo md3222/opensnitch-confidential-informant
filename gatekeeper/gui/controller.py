@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import logging
 import threading
 from concurrent import futures
@@ -22,6 +23,7 @@ from ..rules import (
     app_identifier_for_rule,
     build_rule,
     normalize_domain,
+    normalize_protocol,
     permission_for_connection,
     rule_has_dest_constraint,
 )
@@ -29,7 +31,8 @@ from ..services import (
     MAJOR_SERVICES,
     SERVICE_BY_KEY,
     build_service_block_rule,
-    rule_matches_service,
+    matching_service_rules,
+    service_rule_description,
 )
 from ..daemon_server import GatekeeperService, OperationResult, PendingInfo
 from .netwatch_model import ConnectionView, NetwatchWorker, Snapshot
@@ -66,6 +69,26 @@ class PendingGroup:
     @property
     def connection(self):
         return self.representative.connection
+
+
+def _canonical_ip(value: object) -> str:
+    raw = normalize_host(str(value or ""))
+    if not raw:
+        return ""
+    try:
+        address = ipaddress.ip_address(raw)
+    except ValueError:
+        return raw.casefold()
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return str(address)
+
+
+def _to_port(value: object) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
 
 
 def group_pending(entries: Iterable[PendingInfo]) -> list[PendingGroup]:
@@ -331,24 +354,49 @@ class GatekeeperController(QObject):
         proc = str(getattr(conn, "process_path", "") or "")
         if proc and view.app_path and proc != view.app_path:
             return False
-        dst_ip = normalize_host(str(getattr(conn, "dst_ip", "") or ""))
+        dst_ip = _canonical_ip(getattr(conn, "dst_ip", "") or "")
+        view_ip = _canonical_ip(getattr(view, "remote_host", "") or "")
         dst_host = normalize_domain(str(getattr(conn, "dst_host", "") or ""))
-        dst_port = int(getattr(conn, "dst_port", 0) or 0)
-        protocol = str(getattr(conn, "protocol", "") or "").lower()
-        view_host = normalize_host(view.remote_host or "")
-        view_dns = normalize_domain(view.dst_host or "")
-        if dst_ip and view_host and dst_ip != view_host:
+        view_dns = normalize_domain(str(getattr(view, "dst_host", "") or ""))
+        dst_port = _to_port(getattr(conn, "dst_port", 0))
+        view_port = _to_port(getattr(view, "remote_port", 0))
+        protocol = normalize_protocol(getattr(conn, "protocol", "") or "")
+        view_proto_raw = getattr(view, "proto", "") or ""
+        if not view_proto_raw:
+            view_fields = getattr(view, "fields", None)
+            if view_fields and hasattr(view_fields, "get"):
+                view_proto_raw = view_fields.get("protocol", "") or ""
+        view_proto = normalize_protocol(view_proto_raw)
+
+        ip_match = bool(dst_ip and view_ip and dst_ip == view_ip)
+        if dst_ip and view_ip and not ip_match:
             return False
-        if dst_host and view_dns and dst_host != view_dns:
+        if dst_port and view_port and dst_port != view_port:
             return False
-        if dst_host and not view_dns and not dst_ip and dst_host != view_host:
+        if protocol and view_proto and protocol != view_proto:
             return False
-        if dst_port and view.remote_port and dst_port != view.remote_port:
-            return False
-        if protocol and view.proto and protocol != view.proto.lower():
-            return False
-        # Require a meaningful endpoint match. A pending request with only a
-        # hostname must not mark every connection to the same port as waiting.
+        if not ip_match:
+            # Without an authoritative IP match (for example when the pending
+            # request has no destination IP), fall back to conservative
+            # hostname comparison.
+            if dst_host:
+                if view_dns:
+                    if dst_host != view_dns:
+                        return False
+                elif dst_host != normalize_domain(view_ip):
+                    return False
+            elif dst_ip:
+                # Pending request has an IP but the live row has no matching
+                # IP to confirm it against.
+                return False
+            else:
+                # No IP or hostname on the pending request: a bare port is not
+                # enough to identify a live connection safely.
+                return False
+        # When both sides carry the same destination IP, IP + port + protocol
+        # + process path are authoritative.  PTR names differ from DNS names
+        # (or one side may not have a PTR yet), so hostname differences must
+        # not reject the pending request.
         return bool(dst_ip or dst_host or dst_port)
 
     def pending_tokens_for_view(self, view: ConnectionView) -> list[int]:
@@ -488,16 +536,17 @@ class GatekeeperController(QObject):
         blocked: set[str] = set()
         rules = self._rules
         for service in MAJOR_SERVICES:
-            for rule in rules:
-                if rule.enabled and rule_matches_service(rule, service):
-                    blocked.add(service.key)
-                    break
+            if any(
+                rule.enabled
+                for rule in matching_service_rules(rules, service)
+            ):
+                blocked.add(service.key)
         return blocked
 
     def set_service_block_async(
         self, service_key: str, blocked: bool, callback=None
     ) -> None:
-        """Create or remove one visible, global deny rule for a service."""
+        """Create or remove visible, global deny rules for a service."""
         service = SERVICE_BY_KEY.get(str(service_key))
         if service is None:
             self._run_async(
@@ -509,22 +558,24 @@ class GatekeeperController(QObject):
         def fn() -> OperationResult:
             with self._rule_mutation_lock:
                 rules = self.service.get_rules()
-                existing = next(
-                    (r for r in rules if rule_matches_service(r, service)), None
-                )
+                matches = matching_service_rules(rules, service)
                 if blocked:
-                    if existing is not None:
-                        if existing.enabled and existing.action == ACTION_DENY:
-                            return OperationResult(True, rule=existing)
+                    active = [rule for rule in matches if rule.enabled]
+                    if active:
+                        return OperationResult(True, rule=clone(active[0]))
+                    if matches:
+                        existing = matches[0]
                         previous = clone(existing)
                         updated = clone(existing)
                         updated.enabled = True
                         updated.action = ACTION_DENY
                         updated.duration = DURATION_ALWAYS
-                        updated.description = f"All apps are blocked from {service.name} — Always"
+                        updated.description = service_rule_description(service)
                         res = self.service.edit_rule(updated)
                         if res.ok:
                             res.previous_rule = previous
+                            if res.rule is None:
+                                res.rule = clone(updated)
                         return res
                     rule = build_service_block_rule(
                         service, existing_names=[r.name for r in rules]
@@ -532,10 +583,38 @@ class GatekeeperController(QObject):
                     res = self.service.add_rule(rule)
                     if res.ok:
                         res.previous_rule = None
+                        if res.rule is None:
+                            res.rule = clone(rule)
                     return res
-                if existing is None:
-                    return OperationResult(True, rule=None)
-                return self.service.delete_rule(existing.name)
+
+                active = [rule for rule in matches if rule.enabled]
+                if not active:
+                    return OperationResult(True, rule=None, previous_rule=None)
+                deleted = []
+                for rule in active:
+                    res = self.service.delete_rule(rule.name)
+                    if not res.ok:
+                        # Roll back earlier deletions so a partial failure
+                        # never leaves the preset half-removed.
+                        for done_rule in reversed(deleted):
+                            try:
+                                self.service.restore_rule(done_rule)
+                            except Exception:
+                                LOG.exception("error restoring service rule %s", done_rule.name)
+                        return res
+                    full = getattr(res, "rule", None)
+                    deleted.append(clone(full if full is not None else rule))
+                result = OperationResult(
+                    True, rule=clone(deleted[0]), previous_rule=None
+                )
+                try:
+                    # Extra metadata for callers that can undo all removed
+                    # duplicate blocks; result.rule keeps the deterministic
+                    # first rule for the existing single-undo callers.
+                    result.deleted_rules = [clone(rule) for rule in deleted]
+                except Exception:
+                    pass
+                return result
 
         self._run_async(fn, callback)
 

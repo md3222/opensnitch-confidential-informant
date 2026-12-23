@@ -9,3 +9,5 @@ Terminal=false
 Categories=System;Security;Monitor;Network;
 Keywords=firewall;network;permissions;opensnitch;security;
 StartupNotify=true
+StartupWMClass=Gatekeeper
+X-GNOME-UsesNotifications=true

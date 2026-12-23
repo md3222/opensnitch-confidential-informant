@@ -61,12 +61,12 @@ done
 
 gatekeeper_pids() {
   {
-    pgrep -u "$(id -u)" -f '(^|/)python3([0-9]+(\.[0-9]+)?)? -m gatekeeper( |$)' 2>/dev/null || true
+    pgrep -u "$(id -u)" -f '(^|/)python3(\.[0-9]+|[0-9]+(\.[0-9]+)?)? -m gatekeeper( |$)' 2>/dev/null || true
     local pidfile="${HOME}/.cache/gatekeeper/gatekeeper.pid" pid=""
     if [[ -f "$pidfile" ]]; then
       pid="$(cat "$pidfile" 2>/dev/null || true)"
       if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-        if ps -p "$pid" -o args= 2>/dev/null | grep -q -- '-m gatekeeper'; then
+        if ps -p "$pid" -o args= 2>/dev/null | grep -Eq '(^|/)python3(\.[0-9]+|[0-9]+(\.[0-9]+)?)? -m gatekeeper( |$)'; then
           printf '%s\n' "$pid"
         fi
       fi

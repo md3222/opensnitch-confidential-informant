@@ -16,7 +16,7 @@ Depends: ${misc:Depends},
          python3-protobuf,
          python3-opensnitch-ui,
          iproute2
-Recommends: opensnitch, whois
+Recommends: opensnitch, whois, libnotify-bin, libglib2.0-bin
 Description: consumer-friendly OpenSnitch firewall UI
  Gatekeeper is a PyQt5 frontend for the OpenSnitch application firewall.
  It replaces the stock UI with plain-language connection prompts, frozen

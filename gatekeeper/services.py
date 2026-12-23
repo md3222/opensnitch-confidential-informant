@@ -254,3 +254,19 @@ def rule_matches_service(rule, service: MajorService) -> bool:
         )
     except Exception:
         return False
+
+
+def _service_rule_sort_key(rule) -> tuple[str, int]:
+    created = getattr(rule, "created", 0) or 0
+    try:
+        created_int = int(created)
+    except (TypeError, ValueError):
+        created_int = 0
+    return (str(getattr(rule, "name", "") or ""), created_int)
+
+
+def matching_service_rules(rules, service: MajorService) -> list:
+    """All rules matching *service*, in deterministic name order."""
+    matches = [rule for rule in rules if rule_matches_service(rule, service)]
+    matches.sort(key=_service_rule_sort_key)
+    return matches

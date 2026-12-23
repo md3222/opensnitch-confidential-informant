@@ -684,12 +684,62 @@ class RuleMatchingTests(unittest.TestCase):
 
         precedence_allow = ui_pb2.Rule()
         precedence_allow.CopyFrom(older_allow)
-        precedence_allow.name = "precedence-allow"
+        precedence_allow.name = "allow-precedence"
         precedence_allow.precedence = True
         rule, action = permission_for_connection(
             [precedence_allow, newer_deny], self.fields
         )
-        self.assertEqual(rule.name, "precedence-allow")
+        self.assertEqual(rule.name, "allow-precedence")
+        self.assertEqual(action, ACTION_ALLOW)
+
+        # Precedence depends on sorted name order like the daemon's
+        # FindFirstMatch: a deny sorting first still short-circuits.
+        later_precedence = ui_pb2.Rule()
+        later_precedence.CopyFrom(older_allow)
+        later_precedence.name = "zz-precedence-allow"
+        later_precedence.precedence = True
+        rule, action = permission_for_connection(
+            [later_precedence, newer_deny], self.fields
+        )
+        self.assertEqual(rule.name, newer_deny.name)
+        self.assertEqual(action, ACTION_DENY)
+
+        # A global deny beats a newer matching allow.
+        global_deny = ui_pb2.Rule(
+            name="aaa-deny-global",
+            enabled=True,
+            action=ACTION_DENY,
+            duration=DURATION_ALWAYS,
+            created=1,
+        )
+        global_deny.operator.type = RULE_TYPE_SIMPLE
+        global_deny.operator.operand = OPERAND_DEST_HOST
+        global_deny.operator.data = "www.example.com"
+        newer_allow = ui_pb2.Rule()
+        newer_allow.CopyFrom(older_allow)
+        newer_allow.name = "zzz-allow-newer"
+        newer_allow.created = 999999
+        rule, action = permission_for_connection(
+            [newer_allow, global_deny], self.fields
+        )
+        self.assertEqual(rule.name, "aaa-deny-global")
+        self.assertEqual(action, ACTION_DENY)
+
+        # Between multiple matching allows the last one by sorted name wins,
+        # not the newest created timestamp.
+        allow_a = ui_pb2.Rule()
+        allow_a.CopyFrom(older_allow)
+        allow_a.name = "aa-allow"
+        allow_a.created = 500
+        allow_z = ui_pb2.Rule()
+        allow_z.CopyFrom(older_allow)
+        allow_z.name = "zz-allow"
+        allow_z.created = 10
+        rule, action = permission_for_connection([allow_a, allow_z], self.fields)
+        self.assertEqual(rule.name, "zz-allow")
+        self.assertEqual(action, ACTION_ALLOW)
+        rule, action = permission_for_connection([allow_z, allow_a], self.fields)
+        self.assertEqual(rule.name, "zz-allow")
         self.assertEqual(action, ACTION_ALLOW)
 
         self.assertEqual(

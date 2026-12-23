@@ -72,7 +72,7 @@ ask firefox example.com
 
 ## Where it's going
 
-v0.1.0 is the first public release: the full replacement UI, frozen decisions, live speeds, privacy mask, plain-language rules, and safe cutover/rollback. Next up are onboarding with a user-editable essentials list, watch-only mode, history and bandwidth views, packaging, and Wayland tray validation.
+v0.1.0 is the first public release: the full replacement UI, frozen decisions, live speeds, privacy mask, plain-language rules, and safe cutover/rollback. Next up are onboarding with a user-editable essentials list, watch-only mode, history and bandwidth views, Flatpak/AUR packaging and Debian `.deb` polish, and Wayland tray validation.
 
 A security decision only means something when a person actually makes it. Gatekeeper is the long-overdue modern implementation of that idea: plain language, live feedback, honest status, and no automatic decisions behind your back.
 

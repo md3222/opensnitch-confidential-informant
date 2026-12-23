@@ -20,6 +20,8 @@ import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
+from ..appident import interpreter_identity
+
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from PyQt5.QtGui import QIcon
 
@@ -57,6 +59,11 @@ _BUILTIN_APPS: Dict[str, Tuple[str, str, str]] = {
     "wget": ("wget", "text-x-script", "Command-line web downloader"),
     "python": ("Python", "utilities-terminal", "Python interpreter"),
     "python3": ("Python", "utilities-terminal", "Python interpreter"),
+    "java": ("Java", "application-x-executable", "Java runtime"),
+    "javaw": ("Java", "application-x-executable", "Java runtime"),
+    "node": ("Node.js", "application-x-executable", "Node.js runtime"),
+    "nodejs": ("Node.js", "application-x-executable", "Node.js runtime"),
+    "electron": ("Electron", "application-x-executable", "Electron application runtime"),
     "kdeconnectd": ("KDE Connect", "phone", "Phone and device integration"),
     "avahi-daemon": ("Avahi", "network-workgroup", "Local network service discovery"),
     "dnsmasq": ("DNS/DHCP", "network-workgroup", "Local DNS and DHCP service"),
@@ -92,7 +99,7 @@ _WRAPPER_BASENAMES = frozenset(
 
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 _FIELD_CODE_RE = re.compile(r"%[fFuUdDnNickvm%]")
-_PYTHON_RE = re.compile(r"^python\d+(?:\.\d+)?$")
+_PYTHON_RE = re.compile(r"^python\d+(?:\.\d+)*$")
 
 
 @dataclass(frozen=True)
@@ -362,6 +369,13 @@ def _normalize_args(process_args: Sequence[str]) -> List[str]:
     if not process_args:
         return []
     try:
+        if isinstance(process_args, bytes):
+            process_args = process_args.decode("utf-8", "replace")
+        if isinstance(process_args, str):
+            try:
+                return shlex.split(process_args)
+            except Exception:
+                return process_args.split()
         return [str(a) if a is not None else "" for a in process_args]
     except Exception:
         try:
@@ -427,6 +441,22 @@ def app_info(process_path: str, process_args: Sequence[str] = ()) -> AppInfo:
     try:
         raw = effective_path.strip()
         basename = os.path.basename(raw).lower() if raw else ""
+
+        # Interpreters (java, python3, node, electron) host many unrelated
+        # applications; prefer the concrete identity derived from their args.
+        try:
+            identity = interpreter_identity(effective_path, args)
+        except Exception:
+            identity = None
+        if identity is not None:
+            ident_name, ident_description = identity
+            builtin = _builtin_for(basename)
+            return AppInfo(
+                name=ident_name,
+                icon_name=(builtin[1] if builtin else _DEFAULT_ICON),
+                description=ident_description or (builtin[2] if builtin else ""),
+                path=effective_path,
+            )
 
         desktop = _lookup_desktop(effective_path)
         builtin = _builtin_for(basename)

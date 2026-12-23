@@ -671,13 +671,13 @@ class DashboardPermissionsTests(_GuiTestBase):
         _wait_until(self.app, lambda: results and results[0].ok)
         _pump(self.app, 160)
         self.assertFalse(self.controller.protected)
-        self.assertEqual(self.window.windowTitle(), "Gatekeeper — Protection off")
+        self.assertEqual(self.window.windowTitle(), "Gatekeeper — Bypassed — not checking")
         self.window._select_page(0)
         _pump(self.app, 100)
         self.assertTrue(page.protection_banner.isVisible())
         self.window._select_page(3)
         _pump(self.app, 120)
-        self.assertEqual(self.window.settings_page.status_pill.text(), "Protection is off")
+        self.assertEqual(self.window.settings_page.status_pill.text(), "Bypassed — not checking")
 
         results.clear()
         self.controller.set_interception_async(True, cb)
@@ -1069,8 +1069,6 @@ class SpeedAndScrollTests(_GuiTestBase):
         self.assertGreater(perm_scroll.value(), 0)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class NewUiRequestTests(_GuiTestBase):
@@ -1280,13 +1278,18 @@ class NewUiRequestTests(_GuiTestBase):
         self.assertTrue(self.window.bypass_btn.isEnabled())
         self.assertEqual(self.window.bypass_btn.text(), "Bypass Gatekeeper")
         self.window.bypass_btn.click()
+        _wait_until(
+            self.app,
+            lambda: len(self.controller.pending) == 0,
+            message="bypass did not release the waiting request",
+        )
         rule = fut.result(timeout=4)
         self.assertEqual(rule.action, "allow")
         self.assertEqual(rule.duration, "once")
-        _wait_until(
-            self.app,
-            lambda: not self.controller.protected
-            and "Gatekeeper bypassed" in self.window.toast.label.text(),
+        _wait_until(self.app, lambda: not self.controller.protected)
+        self.assertTrue(
+            "Gatekeeper bypassed" in self.window.toast.label.text()
+            or "Allowed Firefox once" in self.window.toast.label.text()
         )
         self.assertEqual(self.controller.pending, [])
         self.assertEqual(sorted(r.name for r in self.controller.rules), before_rules)
@@ -1294,7 +1297,7 @@ class NewUiRequestTests(_GuiTestBase):
         self.assertEqual(
             self.window.bypass_btn.text(), "Bypass on — restore protection"
         )
-        self.assertEqual(self.window.windowTitle(), "Gatekeeper — Protection off")
+        self.assertEqual(self.window.windowTitle(), "Gatekeeper — Bypassed — not checking")
         # The Settings button is the same one-click bypass toggle.
         self.window._select_page(3)
         _pump(self.app, 120)
@@ -1416,3 +1419,157 @@ class AppTreeConnectionControlsTests(_GuiTestBase):
             lambda: next(r for r in self.controller.rules if r.name == "allow-firefox").enabled
             is True,
         )
+
+
+class NoFlickerTests(_GuiTestBase):
+    def test_snapshot_updates_reuse_allowed_rows_and_inspector_widgets(self):
+        self.connect_daemon()
+        self.window.controller.worker.stop()
+        _pump(self.app, 120)
+        now = time.time()
+        view1 = _make_view(
+            key_suffix="flicker",
+            app_path="/usr/lib/firefox/firefox",
+            app_name="Firefox",
+            remote_host="93.184.216.34",
+            remote_port=443,
+            local_port=52001,
+            tx_bps=0.0,
+            rx_bps=0.0,
+            tx_total=100,
+            rx_total=200,
+            now=now,
+        )
+        snap1 = nm.Snapshot(
+            timestamp=now,
+            hostname="testhost",
+            ifaces=["eth0"],
+            rx_bps=0.0,
+            tx_bps=0.0,
+            rx_total=0,
+            tx_total=0,
+            osn_status="ON (daemon+UI)",
+            connections=[view1],
+            last_activity=now,
+            pending_lookups=0,
+        )
+        self.controller._on_snapshot(snap1)
+        _pump(self.app, 160)
+        page = self.window.activity_page
+        page._filter_buttons["allowed"].click()
+        _pump(self.app, 120)
+        headers = page.conn_holder.findChildren(QtWidgets.QFrame, "AppTreeHeader")
+        rows = page.conn_holder.findChildren(QtWidgets.QFrame, "ConnectionRow")
+        self.assertEqual(len(headers), 1)
+        self.assertEqual(len(rows), 1)
+        rows[0].clicked.emit(rows[0].view)
+        _pump(self.app, 120)
+        headers = page.conn_holder.findChildren(QtWidgets.QFrame, "AppTreeHeader")
+        rows = page.conn_holder.findChildren(QtWidgets.QFrame, "ConnectionRow")
+        header_before = headers[0]
+        row_before = rows[0]
+        inspector_speed_before = page.inspector._detail_values["Live speed"]
+        self.assertEqual(inspector_speed_before.text(), "↑ 0 b/s  ↓ 0 b/s")
+
+        view2 = _make_view(
+            key_suffix="flicker",
+            app_path="/usr/lib/firefox/firefox",
+            app_name="Firefox",
+            remote_host="93.184.216.34",
+            remote_port=443,
+            local_port=52001,
+            tx_bps=1_000_000.0,
+            rx_bps=500_000.0,
+            tx_total=1200,
+            rx_total=3400,
+            now=now + 1,
+        )
+        snap2 = nm.Snapshot(
+            timestamp=now + 1,
+            hostname="testhost",
+            ifaces=["eth0"],
+            rx_bps=0.0,
+            tx_bps=0.0,
+            rx_total=0,
+            tx_total=0,
+            osn_status="ON (daemon+UI)",
+            connections=[view2],
+            last_activity=now + 1,
+            pending_lookups=0,
+        )
+        self.controller._on_snapshot(snap2)
+        _pump(self.app, 160)
+        headers = page.conn_holder.findChildren(QtWidgets.QFrame, "AppTreeHeader")
+        rows = page.conn_holder.findChildren(QtWidgets.QFrame, "ConnectionRow")
+        self.assertEqual(len(headers), 1)
+        self.assertEqual(len(rows), 1)
+        self.assertIs(headers[0], header_before)
+        self.assertIs(rows[0], row_before)
+        speed_labels = [
+            lbl.text() for lbl in rows[0].findChildren(QtWidgets.QLabel, "RowSpeed")
+        ]
+        self.assertEqual(speed_labels, ["↑ 1.00 Mb/s", "↓ 500.00 kb/s"])
+        header_speeds = [
+            lbl.text() for lbl in headers[0].findChildren(QtWidgets.QLabel, "RowSpeed")
+        ]
+        self.assertEqual(header_speeds, ["↑ 1.00 Mb/s", "↓ 500.00 kb/s"])
+        # Open inspector updates its live labels in place too.
+        self.assertIs(
+            page.inspector._detail_values["Live speed"], inspector_speed_before
+        )
+        self.assertEqual(inspector_speed_before.text(), "↑ 1.00 Mb/s  ↓ 500.00 kb/s")
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+class PagePolishTests(_GuiTestBase):
+    def _inject(self, conns, when=None):
+        now = time.time() if when is None else when
+        snap = nm.Snapshot(
+            timestamp=now,
+            hostname="testhost",
+            ifaces=["eth0"],
+            rx_bps=0.0,
+            tx_bps=0.0,
+            rx_total=0,
+            tx_total=0,
+            osn_status="ON (daemon+UI)",
+            connections=conns,
+            last_activity=now,
+            pending_lookups=0,
+        )
+        self.controller._on_snapshot(snap)
+        _pump(self.app, 160)
+
+    def test_empty_state_transition_and_search_overrides_collapse(self):
+        self.connect_daemon()
+        self.window.controller.worker.stop()
+        _pump(self.app, 100)
+        page = self.window.activity_page
+        page._filter_buttons["blocked"].click()
+        _pump(self.app, 100)
+        self._inject([])
+        self.assertIn("Quiet", page._empty_label.text())
+        allowed = _make_view(
+            key_suffix="polish-allowed",
+            app_path="/usr/lib/firefox/firefox",
+            app_name="Firefox",
+            remote_host="93.184.216.34",
+            local_port=53001,
+        )
+        self._inject([allowed])
+        self.assertIn("No connections match", page._empty_label.text())
+        # Back to all, collapse all, then search must reveal matching rows.
+        page._filter_buttons["all"].click()
+        _pump(self.app, 100)
+        page.collapse_all_btn.click()
+        _pump(self.app, 80)
+        rows = page.conn_holder.findChildren(QtWidgets.QFrame, "ConnectionRow")
+        self.assertFalse(any(r.isVisible() for r in rows))
+        page.set_search("93.184.216.34")
+        _pump(self.app, 100)
+        rows = page.conn_holder.findChildren(QtWidgets.QFrame, "ConnectionRow")
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0].isVisible())

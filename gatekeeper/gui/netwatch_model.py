@@ -256,9 +256,13 @@ class ConnectionView:
 
     @property
     def dst_host(self) -> str:
-        if self.destination.ptr_state == "ok" and self.destination.ptr_text:
-            return normalize_domain(self.destination.ptr_text)
-        return ""
+        # PTR/WHOIS text is a display-only hint, not a verified DNS hostname.
+        # Only a real known host name stored in fields counts as dst_host.
+        try:
+            fields = self.fields if isinstance(self.fields, dict) else {}
+            return normalize_domain(str(fields.get("dst_host", "") or ""))
+        except Exception:
+            return ""
 
     @property
     def raw_destination_label(self) -> str:
@@ -334,6 +338,62 @@ def _extract_proc(conn, proc_details_for_label=None, parse_proc_label_pids=None)
     if comm in ("?", ""):
         comm = ""
     return pid, comm, exe, command, user, uid
+
+
+def _merge_reciprocal_loopback_rows(rows: list[ConnectionView]) -> list[ConnectionView]:
+    """Collapse the two kernel sockets of a loopback TCP connection into one row.
+
+    Client and server sockets both appear as TCP ESTAB entries with swapped
+    endpoints.  Keep the preferred row (category outbound/client side) and
+    drop its mirror image so counters and grouping are not doubled.
+    """
+    if len(rows) < 2:
+        return rows
+    groups: dict[tuple, list[int]] = {}
+    for index, row in enumerate(rows):
+        try:
+            if str(row.proto).lower() != "tcp" or str(row.state).upper() != "ESTAB":
+                continue
+            if not row.is_loopback:
+                continue
+            if not (
+                netcommon.is_loopback_host(row.local_host)
+                and netcommon.is_loopback_host(row.remote_host)
+            ):
+                continue
+            local = (
+                netcommon.normalize_host(str(row.local_host or "")).lower(),
+                int(row.local_port),
+            )
+            remote = (
+                netcommon.normalize_host(str(row.remote_host or "")).lower(),
+                int(row.remote_port),
+            )
+            pair_key = (local, remote) if local <= remote else (remote, local)
+        except Exception:
+            continue
+        groups.setdefault(pair_key, []).append(index)
+
+    category_rank = {
+        "outbound": 0,
+        "inbound": 1,
+        "other": 2,
+        "inbound_listen": 3,
+    }
+    drop: set[int] = set()
+    for indices in groups.values():
+        if len(indices) < 2:
+            continue
+        keep = min(
+            indices,
+            key=lambda idx: (category_rank.get(str(rows[idx].category), 4), idx),
+        )
+        for idx in indices:
+            if idx != keep:
+                drop.add(idx)
+    if not drop:
+        return rows
+    return [row for idx, row in enumerate(rows) if idx not in drop]
 
 
 class NetwatchWorker:
@@ -416,7 +476,6 @@ class NetwatchWorker:
     def _build_snapshot(self, groups: dict, now: float | None = None) -> Snapshot:
         now = time.time() if now is None else float(now)
         rows: list[ConnectionView] = []
-        seen: set[tuple] = set()
         proc_fn = getattr(netcommon, "proc_details_for_label", None)
         pids_fn = getattr(netcommon, "parse_proc_label_pids", None)
 
@@ -432,7 +491,6 @@ class NetwatchWorker:
                 if key not in self._known:
                     self._known[key] = now
                 first = self._known[key]
-                seen.add(key)
                 pid, comm, exe, command, user, uid = _extract_proc(conn, proc_fn, pids_fn)
                 ident = exe or comm or "?"
                 if not exe:
@@ -485,7 +543,10 @@ class NetwatchWorker:
                     "src_ip": netcommon.normalize_host(conn.local.host),
                     "src_port": local_port,
                     "dst_ip": netcommon.normalize_host(conn.remote.host),
-                    "dst_host": dest.ptr_text if dest.ptr_state == "ok" else "",
+                    # PTR text is only a display hint (often an ISP/hosting
+                    # reverse name); it is not a verified destination hostname
+                    # for matching or host-scoped permissions.
+                    "dst_host": "",
                     "dst_port": remote_port,
                     "user_id": uid,
                     "process_id": pid,
@@ -557,9 +618,17 @@ class NetwatchWorker:
                     )
                 )
 
+        # A loopback TCP connection appears twice in `ss`: once for the client
+        # socket and once for the server's accepted socket, with endpoints
+        # swapped.  Keep one logical row (prefer the outbound/client side).
+        rows = _merge_reciprocal_loopback_rows(rows)
+
+        final_keys = {row.key for row in rows}
         for key in list(self._known):
-            if key not in seen:
+            if key not in final_keys:
                 del self._known[key]
+        for key in list(self._byte_samples):
+            if key not in final_keys:
                 self._byte_samples.pop(key, None)
         if rows:
             self._last_activity = now

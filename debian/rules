@@ -6,9 +6,8 @@ PKGDIR := debian/opensnitch-ui-gatekeeper
 	dh $@
 
 override_dh_auto_install:
-	find gatekeeper -name '__pycache__' -type d -prune -exec rm -rf {} +
-	install -d $(PKGDIR)/usr/lib/python3/dist-packages/gatekeeper
-	cp -a gatekeeper/. $(PKGDIR)/usr/lib/python3/dist-packages/gatekeeper/
+	install -d $(PKGDIR)/usr/lib/python3/dist-packages
+	find gatekeeper -type d -name '__pycache__' -prune -o -type f ! -name '*.pyc' -exec cp -a --parents {} $(PKGDIR)/usr/lib/python3/dist-packages/ \;
 	install -d $(PKGDIR)/usr/bin
 	install -m 0755 packaging/gatekeeper $(PKGDIR)/usr/bin/gatekeeper
 	install -Dm0644 scripts/gatekeeper.desktop $(PKGDIR)/usr/share/applications/gatekeeper.desktop

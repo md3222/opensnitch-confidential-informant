@@ -16,6 +16,7 @@ from ..proto_bridge import (
     DURATION_UNTIL_RESTART,
     clone,
 )
+from ..appident import app_identity_key
 from ..services import MAJOR_SERVICES, SERVICE_BY_KEY
 from ..rules import (
     SCOPE_APP,
@@ -146,6 +147,10 @@ class ActivityPage(QtWidgets.QWidget):
         self._tree_overrides: dict[str, bool] = {}
         self._last_expanded: dict[str, bool] = {}
         self._group_keys: list[str] = []
+        self._conn_structure_sig = None
+        self._rows_by_key: dict = {}
+        self._headers_by_group: dict = {}
+        self._empty_label = None
         self._decision_dialog = None
         self._build_ui()
         self.controller.snapshot_changed.connect(self._on_snapshot)
@@ -271,6 +276,7 @@ class ActivityPage(QtWidgets.QWidget):
 
     def set_search(self, text: str) -> None:
         self._search = (text or "").strip()
+        self.conn_scroll.verticalScrollBar().setValue(0)
         self._rebuild_pending()
         self._rebuild_connections()
 
@@ -278,6 +284,7 @@ class ActivityPage(QtWidgets.QWidget):
         self._filter = key
         for k, btn in self._filter_buttons.items():
             btn.setChecked(k == key)
+        self.conn_scroll.verticalScrollBar().setValue(0)
         self._rebuild_connections()
 
     def _on_status_changed(self, status: dict) -> None:
@@ -628,9 +635,95 @@ class ActivityPage(QtWidgets.QWidget):
                 continue
             filtered.append(view)
 
+        now = time.time()
+        grouped: dict[str, list[ConnectionView]] = {}
+        for view in filtered:
+            if view.app_path:
+                args = view.process_command.split() if view.process_command else []
+                ident_key = app_identity_key(view.app_path, args, view.app_name)
+                group_key = f"app:{ident_key}"
+            else:
+                # One quiet, collapsed bucket for system/root traffic
+                # instead of a wall of "unknown process" rows.
+                group_key = "system-background"
+            grouped.setdefault(group_key, []).append(view)
+        ordered_keys = [k for k in grouped if k != "system-background"]
+        if "system-background" in grouped:
+            ordered_keys.append("system-background")
+        expanded_by_group: dict[str, bool] = {}
+        force_expand = bool(self._search) or self._filter != "all"
+        for group_key in ordered_keys:
+            views = grouped[group_key]
+            if force_expand or any(v.key == self._selected_key for v in views):
+                expanded_by_group[group_key] = True
+            else:
+                expanded_by_group[group_key] = self._tree_overrides.get(
+                    group_key, False
+                )
+
+        structure_sig = (
+            self._filter,
+            self._search,
+            mask,
+            self._selected_key,
+            bool(conns),
+            bool(filtered),
+            tuple((view.key, statuses[view.key]) for view in filtered),
+            tuple((key, expanded_by_group[key]) for key in ordered_keys),
+            tuple(
+                (
+                    view.app_name,
+                    view.is_remote_access,
+                    view.is_listening,
+                    view.is_inbound,
+                    view.direction,
+                )
+                for view in filtered
+            ),
+        )
+
+        # Snapshot updates arrive every second (speeds, last-seen, WHOIS
+        # enrichment).  Keep the existing widgets and update their text in
+        # place when the structure hasn't changed; rebuilding the whole tree
+        # every second caused visible flashing.
+        if (
+            structure_sig == self._conn_structure_sig
+            and self._conn_structure_sig is not None
+        ):
+            latest = {view.key: view for view in filtered}
+            for key, row in self._rows_by_key.items():
+                view = latest.get(key)
+                if view is not None:
+                    row.update_live(view, now)
+            for group_key, header in self._headers_by_group.items():
+                views = grouped.get(group_key)
+                if views:
+                    header.update_live(views)
+            if not conns and self._empty_label is not None:
+                last = ""
+                if snap is not None:
+                    last = time.strftime(
+                        "%H:%M:%S", time.localtime(snap.last_activity)
+                    )
+                text = (
+                    "Loading connections…"
+                    if snap is None
+                    else f"Quiet — no apps online. Last activity: {last}"
+                )
+                if self._empty_label.text() != text:
+                    self._empty_label.setText(text)
+            if self._selected_key is not None:
+                selected = latest.get(self._selected_key)
+                if selected is not None:
+                    self._refresh_inspector(selected, force=force_inspector)
+            return
+
+        self._conn_structure_sig = structure_sig
         scroll_pos = self.conn_scroll.verticalScrollBar().value()
         clear_layout(self.conn_layout)
-        now = time.time()
+        self._rows_by_key = {}
+        self._headers_by_group = {}
+        self._empty_label = None
         selected_view = None
         if not conns:
             last = ""
@@ -641,6 +734,7 @@ class ActivityPage(QtWidgets.QWidget):
             empty.setObjectName("EmptyState")
             empty.setAlignment(Qt.AlignCenter)
             empty.setWordWrap(True)
+            self._empty_label = empty
             self.conn_layout.addWidget(empty)
             self.conn_layout.addStretch(1)
         elif not filtered:
@@ -648,32 +742,15 @@ class ActivityPage(QtWidgets.QWidget):
             empty.setObjectName("EmptyState")
             empty.setAlignment(Qt.AlignCenter)
             empty.setWordWrap(True)
+            self._empty_label = empty
             self.conn_layout.addWidget(empty)
             self.conn_layout.addStretch(1)
         else:
-            grouped: dict[str, list[ConnectionView]] = {}
-            for view in filtered:
-                if view.app_path:
-                    group_key = f"app:{view.app_path}"
-                else:
-                    # One quiet, collapsed bucket for system/root traffic
-                    # instead of a wall of "unknown process" rows.
-                    group_key = "system-background"
-                grouped.setdefault(group_key, []).append(view)
-            ordered_keys = [k for k in grouped if k != "system-background"]
-            if "system-background" in grouped:
-                ordered_keys.append("system-background")
             self._group_keys = ordered_keys
-            self._last_expanded = {}
+            self._last_expanded = expanded_by_group
             for group_key in ordered_keys:
                 views = grouped[group_key]
-                default_expanded = (
-                    bool(self._search)
-                    or self._filter != "all"
-                    or any(v.key == self._selected_key for v in views)
-                )
-                expanded = self._tree_overrides.get(group_key, default_expanded)
-                self._last_expanded[group_key] = expanded
+                expanded = expanded_by_group[group_key]
                 header = AppTreeHeader(
                     group_key,
                     views,
@@ -687,6 +764,7 @@ class ActivityPage(QtWidgets.QWidget):
                     ),
                 )
                 header.toggled.connect(self._on_tree_toggled)
+                self._headers_by_group[group_key] = header
                 self.conn_layout.addWidget(header)
                 child_holder = QtWidgets.QWidget()
                 child_layout = QtWidgets.QVBoxLayout(child_holder)
@@ -705,6 +783,7 @@ class ActivityPage(QtWidgets.QWidget):
                     )
                     row.clicked.connect(self._on_row_clicked)
                     child_layout.addWidget(row)
+                    self._rows_by_key[view.key] = row
                     if view.key == self._selected_key:
                         selected_view = view
                 child_holder.setVisible(expanded)
@@ -732,15 +811,14 @@ class ActivityPage(QtWidgets.QWidget):
             display_destination(view, self.controller.mask),
             display_service(view, self.controller.mask),
             len(self.controller.rules),
-            round(view.tx_bps, 3),
-            round(view.rx_bps, 3),
-            view.tx_total,
-            view.rx_total,
         )
 
     def _refresh_inspector(self, view: ConnectionView, force: bool = False) -> None:
         sig = self._inspector_signature(view)
         if not force and sig == self._inspector_sig and self.inspector.view is not None:
+            # Speeds/transferred totals update every second; change the label
+            # text in place instead of rebuilding the whole drawer.
+            self.inspector.update_live(view)
             return
         self._inspector_sig = sig
         self.inspector.set_connection(view)
@@ -913,6 +991,7 @@ class AppsPage(QtWidgets.QWidget):
 
     def set_search(self, text: str) -> None:
         self._search = (text or "").strip()
+        self.scroll.verticalScrollBar().setValue(0)
         self._rebuild()
 
     def _on_snapshot(self, snap: Snapshot) -> None:
@@ -962,11 +1041,7 @@ class AppsPage(QtWidgets.QWidget):
             tuple(
                 (
                     v.key,
-                    round(v.tx_bps, 1),
-                    round(v.rx_bps, 1),
-                    v.tx_total,
-                    v.rx_total,
-                    v.destination.plain,
+                    display_destination(v, self.controller.mask),
                     v.direction,
                 )
                 for v in data["live"]
@@ -976,6 +1051,10 @@ class AppsPage(QtWidgets.QWidget):
         if force or detail_sig != self._drawer_sig:
             self._drawer_sig = detail_sig
             self.drawer.set_app(data, self.controller.mask)
+        else:
+            # Speeds update every second; refresh only those labels so the
+            # drawer doesn't destroy buttons/focus or flicker.
+            self.drawer.update_live(data, self.controller.mask)
 
     def _on_pending(self, _p, _m) -> None:
         self._rebuild()
@@ -992,10 +1071,15 @@ class AppsPage(QtWidgets.QWidget):
         apps: dict[str, dict] = {}
 
         def ensure(identifier: str, display_ident: str = "", args=()):
-            if identifier not in apps:
-                info = app_info(display_ident or identifier, list(args))
-                apps[identifier] = {
-                    "key": identifier,
+            info = app_info(display_ident or identifier, list(args))
+            key = (
+                app_identity_key(identifier, list(args), info.name)
+                if identifier
+                else identifier
+            )
+            if key not in apps:
+                apps[key] = {
+                    "key": key,
                     "identifier": identifier,
                     "icon_ident": display_ident or identifier,
                     "args": list(args),
@@ -1005,7 +1089,7 @@ class AppsPage(QtWidgets.QWidget):
                     "live": [],
                     "pending_count": 0,
                 }
-            return apps[identifier]
+            return apps[key]
 
         for rule in controller.rules:
             ident = app_identifier_for_rule(rule)
@@ -1198,17 +1282,40 @@ class AppsPage(QtWidgets.QWidget):
             text = f"• {dest} · {service} — {label}"
             control = None
             if view.app_path and not view.is_inbound and not view.is_listening:
+                matched_rule, matched_action = permission_for_connection(
+                    self.controller.rules, view.fields
+                )
+                connection_specific_block = bool(
+                    kind == "blocked"
+                    and matched_rule is not None
+                    and matched_action == ACTION_DENY
+                    and app_identifier_for_rule(matched_rule) == view.app_path
+                    and rule_has_dest_constraint(matched_rule)
+                )
                 control = QtWidgets.QCheckBox("Block")
                 control.setChecked(kind == "blocked")
-                control.setToolTip(
-                    "Tick to block this app's connection to this destination; "
-                    "untick to remove the block"
-                )
-                control.toggled.connect(
-                    lambda checked, v=view, c=control: self._on_connection_block_toggled(
-                        v, checked, c
+                if kind == "blocked" and not connection_specific_block:
+                    control.setEnabled(False)
+                    if matched_rule is not None and not app_identifier_for_rule(matched_rule):
+                        control.setToolTip(
+                            "Blocked by a global server block. Change it in "
+                            "Settings → Block major servers."
+                        )
+                    else:
+                        control.setToolTip(
+                            "Blocked by an app-wide or imported permission. "
+                            "Change it on the app row or in Permissions."
+                        )
+                else:
+                    control.setToolTip(
+                        "Tick to block this app's connection to this destination; "
+                        "untick to remove the connection block"
                     )
-                )
+                    control.toggled.connect(
+                        lambda checked, v=view, c=control: self._on_connection_block_toggled(
+                            v, checked, c
+                        )
+                    )
             self._add_child_row(layout, text, control)
             shown += 1
 
@@ -1327,19 +1434,13 @@ class AppsPage(QtWidgets.QWidget):
             self._rebuild()
             return
         if not rule_has_dest_constraint(rule):
-            def done_app(res):
-                self._rebuild()
-                if not res.ok:
-                    _toast_message(
-                        self.toast,
-                        f"Couldn't unblock: {res.error or 'unknown error'}",
-                        None,
-                        7000,
-                    )
-                else:
-                    _toast_message(self.toast, f"Unblocked {app_name}", None, 4000)
-
-            self.controller.set_app_permission_async(ident, "waiting", done_app)
+            _toast_message(
+                self.toast,
+                "This connection is blocked by an app-wide permission; change it on the app row or in Permissions.",
+                None,
+                7000,
+            )
+            self._rebuild()
             return
 
         def done_delete(res):
@@ -1536,6 +1637,7 @@ class PermissionsPage(QtWidgets.QWidget):
 
     def set_search(self, text: str) -> None:
         self._search = (text or "").strip()
+        self.scroll.verticalScrollBar().setValue(0)
         self._rebuild()
 
     def _rule_search_parts(self, rule) -> list:
@@ -1724,28 +1826,6 @@ class SettingsPage(QtWidgets.QWidget):
         self._toggle_on = False
         layout.addWidget(card)
 
-        # Mode card
-        card, cl = self._section_card("When an app asks for internet")
-        self.mode_ask = QtWidgets.QRadioButton("Ask me about new apps (recommended)")
-        self.mode_ask.setChecked(True)
-        cl.addWidget(self.mode_ask)
-        self.mode_watch = QtWidgets.QRadioButton("Watch only — never blocks")
-        self.mode_watch.setEnabled(False)
-        self.mode_watch.setToolTip(
-            "Watch-only mode needs an explicit OpenSnitch daemon policy change and is not enabled yet."
-        )
-        cl.addWidget(self.mode_watch)
-        mode_note = QtWidgets.QLabel(
-            "Gatekeeper does not change OpenSnitch's default policy or configuration. "
-            "A pending connection always waits for your explicit decision; nothing is "
-            "automatically allowed or blocked while you are away. Watch-only mode is "
-            "not enabled yet because it needs an explicit daemon policy design."
-        )
-        mode_note.setObjectName("MutedLabel")
-        mode_note.setWordWrap(True)
-        cl.addWidget(mode_note)
-        layout.addWidget(card)
-
         # Block major servers card
         card, cl = self._section_card("Block major servers")
         block_note = QtWidgets.QLabel(
@@ -1862,19 +1942,38 @@ class SettingsPage(QtWidgets.QWidget):
                 rule = res.rule
                 undo = None
                 if rule is not None:
-                    rule_name = rule.name
+                    if getattr(res, "previous_rule", None) is not None:
+                        previous = clone(res.previous_rule)
 
-                    def undo():
-                        def restored(res2):
-                            if self.toast:
-                                _toast_message(
-                                    self.toast,
-                                    "Block removed" if res2.ok else f"Couldn't undo: {res2.error or 'unknown error'}",
-                                    None,
-                                    4000 if res2.ok else 7000,
-                                )
+                        def undo():
+                            def restored(res2):
+                                self._sync_service_checks()
+                                if self.toast:
+                                    _toast_message(
+                                        self.toast,
+                                        "Previous block state restored"
+                                        if res2.ok
+                                        else f"Couldn't undo: {res2.error or 'unknown error'}",
+                                        None,
+                                        4000 if res2.ok else 7000,
+                                    )
 
-                        self.controller.delete_rule_async(rule_name, restored)
+                            self.controller.restore_rule_async(previous, restored)
+                    else:
+                        rule_name = rule.name
+
+                        def undo():
+                            def restored(res2):
+                                self._sync_service_checks()
+                                if self.toast:
+                                    _toast_message(
+                                        self.toast,
+                                        "Block removed" if res2.ok else f"Couldn't undo: {res2.error or 'unknown error'}",
+                                        None,
+                                        4000 if res2.ok else 7000,
+                                    )
+
+                            self.controller.delete_rule_async(rule_name, restored)
             else:
                 msg = f"Unblocked {service.name}"
                 rule = res.rule
@@ -1911,8 +2010,8 @@ class SettingsPage(QtWidgets.QWidget):
                 "OpenSnitch is checking outgoing connections and apps will wait for your answer."
             )
         elif connected:
-            self.status_pill.setText("Protection is off")
-            self.status_pill.setObjectName("StatusPillOff")
+            self.status_pill.setText("Bypassed — not checking")
+            self.status_pill.setObjectName("StatusPillWarn")
             self.toggle_btn.setText("Restore protection")
             self.status_body.setText(
                 "Gatekeeper is bypassed — OpenSnitch is connected but interception is paused. "

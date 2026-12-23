@@ -740,13 +740,6 @@ class PendingCard(QtWidgets.QFrame):
             outer.addLayout(row)
             return
 
-        paused = QtWidgets.QLabel(
-            "This connection is paused until you answer. The app may not work until you choose."
-        )
-        paused.setObjectName("InfoBox")
-        paused.setWordWrap(True)
-        outer.addWidget(paused)
-
         # Options (scope + block duration)
         self._options_widget = QtWidgets.QWidget()
         options_layout = QtWidgets.QVBoxLayout(self._options_widget)
@@ -793,10 +786,10 @@ class PendingCard(QtWidgets.QFrame):
         button_holder = QtWidgets.QWidget()
         button_row = FlowLayout(button_holder, 8, 6)
         allow_once = QtWidgets.QPushButton("Allow once")
-        allow_once.setObjectName("SecondaryButton")
+        allow_once.setObjectName("PrimaryButton")
         allow_once.setToolTip("Let this connection through one time")
         always_allow = QtWidgets.QPushButton("Always allow")
-        always_allow.setObjectName("PrimaryButton")
+        always_allow.setObjectName("SecondaryButton")
         always_allow.setToolTip("Remember this permission until you remove it")
         block = QtWidgets.QPushButton("Block")
         block.setObjectName("DangerButton")
@@ -1009,10 +1002,10 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         button_row = QtWidgets.QHBoxLayout()
         button_row.setSpacing(8)
         self._allow_once = QtWidgets.QPushButton("Allow once")
-        self._allow_once.setObjectName("SecondaryButton")
+        self._allow_once.setObjectName("PrimaryButton")
         self._allow_once.setToolTip("Let this connection through one time")
         self._always_allow = QtWidgets.QPushButton("Always allow")
-        self._always_allow.setObjectName("PrimaryButton")
+        self._always_allow.setObjectName("SecondaryButton")
         self._always_allow.setToolTip("Remember this permission until you remove it")
         self._block = QtWidgets.QPushButton("Block")
         self._block.setObjectName("DangerButton")
@@ -1141,6 +1134,7 @@ class AppTreeHeader(QtWidgets.QFrame):
         super().__init__(parent)
         self.group_key = group_key
         self.views = list(views)
+        self.mask = bool(mask)
         self.setObjectName("AppTreeHeader")
         self.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.setCursor(Qt.PointingHandCursor)
@@ -1169,10 +1163,14 @@ class AppTreeHeader(QtWidgets.QFrame):
         app_label = QtWidgets.QLabel(title or first.app_name)
         app_label.setObjectName("RowTitle")
         top.addWidget(app_label)
-        count_badge = make_badge(
-            f"{len(self.views)} connection" + ("s" if len(self.views) != 1 else ""),
-            "neutral",
-        )
+        active_n = sum(1 for v in self.views if not v.is_listening)
+        listening_n = len(self.views) - active_n
+        count_bits = []
+        if active_n:
+            count_bits.append(f"{active_n} active")
+        if listening_n:
+            count_bits.append(f"{listening_n} listening")
+        count_badge = make_badge(" · ".join(count_bits) or "0 active", "neutral")
         top.addWidget(count_badge)
         counts = {"waiting": 0, "allowed": 0, "blocked": 0, "neutral": 0}
         for view in self.views:
@@ -1189,15 +1187,9 @@ class AppTreeHeader(QtWidgets.QFrame):
             top.addWidget(make_badge("Remote access", "blocked"))
         top.addStretch(1)
         text_col.addLayout(top)
-        dest_bits = []
-        for view in self.views[:3]:
-            bit = display_destination(view, mask)
-            if bit not in dest_bits:
-                dest_bits.append(bit)
-        if len(self.views) > 3:
-            dest_bits.append(f"+{len(self.views) - 3} more")
-        summary = ElidedLabel(" · ".join(dest_bits) if dest_bits else "No live destination")
+        summary = ElidedLabel(self._summary_text(self.views, mask))
         summary.setObjectName("RowSubtitle")
+        self.summary_label = summary
         text_col.addWidget(summary)
         layout.addLayout(text_col, 1)
         with_counters = [v for v in self.views if getattr(v, "has_traffic_counters", False)]
@@ -1216,11 +1208,45 @@ class AppTreeHeader(QtWidgets.QFrame):
         down_label = QtWidgets.QLabel(down_text)
         down_label.setObjectName("RowSpeed")
         down_label.setAlignment(Qt.AlignRight)
+        self.up_label = up_label
+        self.down_label = down_label
         speed_col.addWidget(up_label)
         speed_col.addWidget(down_label)
         layout.addLayout(speed_col)
         for label in self.findChildren(QtWidgets.QLabel):
             label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+    @staticmethod
+    def _summary_text(views, mask: bool) -> str:
+        unique_bits = []
+        for view in views:
+            bit = display_destination(view, mask)
+            if bit not in unique_bits:
+                unique_bits.append(bit)
+        shown = unique_bits[:3]
+        if len(unique_bits) > 3:
+            shown.append(f"+{len(unique_bits) - 3} more")
+        return " · ".join(shown) if shown else "No live destination"
+
+    @staticmethod
+    def _speed_texts(views) -> tuple[str, str]:
+        with_counters = [v for v in views if getattr(v, "has_traffic_counters", False)]
+        if not with_counters:
+            return "↑ —", "↓ —"
+        up_total = sum(max(0.0, float(v.tx_bps or 0.0)) for v in with_counters)
+        down_total = sum(max(0.0, float(v.rx_bps or 0.0)) for v in with_counters)
+        return f"↑ {netcommon.fmt_rate(up_total)}", f"↓ {netcommon.fmt_rate(down_total)}"
+
+    def update_live(self, views) -> None:
+        self.views = list(views)
+        summary = self._summary_text(self.views, self.mask)
+        if self.summary_label.full_text() != summary:
+            self.summary_label.set_full_text(summary)
+        up_text, down_text = self._speed_texts(self.views)
+        if self.up_label.text() != up_text:
+            self.up_label.setText(up_text)
+        if self.down_label.text() != down_text:
+            self.down_label.setText(down_text)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -1308,6 +1334,7 @@ class ConnectionRow(QtWidgets.QFrame):
         service = display_service(view, mask)
         bottom = ElidedLabel(f"{dest}  ·  {service}")
         bottom.setObjectName("RowSubtitle" if show_app else "RowTitle")
+        self._bottom_label = bottom
         text_col.addWidget(bottom)
         if view.is_listening:
             direction_text = "Listening · info only"
@@ -1317,6 +1344,8 @@ class ConnectionRow(QtWidgets.QFrame):
             direction_text = view.direction
         meta_line = ElidedLabel(f"{direction_text} · {format_last_seen(view, now)}")
         meta_line.setObjectName("MutedLabel")
+        self._meta_label = meta_line
+        self.mask = bool(mask)
         text_col.addWidget(meta_line)
         layout.addLayout(text_col, 1)
         up_text, down_text, speed_tip = connection_speed_texts(view)
@@ -1330,9 +1359,35 @@ class ConnectionRow(QtWidgets.QFrame):
         down_label.setObjectName("RowSpeed")
         down_label.setAlignment(Qt.AlignRight)
         down_label.setToolTip(speed_tip)
+        self._up_label = up_label
+        self._down_label = down_label
         speed_col.addWidget(up_label)
         speed_col.addWidget(down_label)
         layout.addLayout(speed_col)
+
+    def update_live(self, view: ConnectionView, now: float | None = None) -> None:
+        self.view = view
+        dest = display_destination(view, self.mask)
+        service = display_service(view, self.mask)
+        bottom_text = f"{dest}  ·  {service}"
+        if self._bottom_label.full_text() != bottom_text:
+            self._bottom_label.set_full_text(bottom_text)
+        if view.is_listening:
+            direction_text = "Listening · info only"
+        elif view.is_inbound:
+            direction_text = "Receiving · info only"
+        else:
+            direction_text = view.direction
+        meta_text = f"{direction_text} · {format_last_seen(view, now)}"
+        if self._meta_label.full_text() != meta_text:
+            self._meta_label.set_full_text(meta_text)
+        up_text, down_text, speed_tip = connection_speed_texts(view)
+        if self._up_label.text() != up_text:
+            self._up_label.setText(up_text)
+        if self._down_label.text() != down_text:
+            self._down_label.setText(down_text)
+        self._up_label.setToolTip(speed_tip)
+        self._down_label.setToolTip(speed_tip)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -1473,9 +1528,9 @@ class InspectorDrawer(QtWidgets.QFrame):
             buttons.setHorizontalSpacing(6)
             buttons.setVerticalSpacing(6)
             allow_once = QtWidgets.QPushButton("Allow once")
-            allow_once.setObjectName("SecondaryButton")
+            allow_once.setObjectName("PrimaryButton")
             always_allow = QtWidgets.QPushButton("Always allow")
-            always_allow.setObjectName("PrimaryButton")
+            always_allow.setObjectName("SecondaryButton")
             block = QtWidgets.QPushButton("Block")
             block.setObjectName("DangerButton")
             self._action_buttons = [allow_once, always_allow, block]
@@ -1506,18 +1561,28 @@ class InspectorDrawer(QtWidgets.QFrame):
             block.clicked.connect(
                 lambda: self._emit_decision(view, "deny", DURATION_ALWAYS, scope())
             )
-            explain = QtWidgets.QLabel(
-                "Allow once lets just this connection through. Always allow remembers "
-                "the permission until you remove it in Permissions. Block stops this "
-                "app for this destination; you can undo it for 10 seconds or remove it later."
-            )
+            explain = QtWidgets.QLabel("")
             explain.setObjectName("InfoBox")
             explain.setWordWrap(True)
+
+            def _update_explain(_index: int = 0) -> None:
+                scope_val = scope_combo.currentData() or SCOPE_APP
+                scope_label = describe_scope(scope_val).lower()
+                explain.setText(
+                    "Allow once lets just this connection through. Always allow remembers "
+                    f"the permission ({scope_label}) until you remove it in Permissions. "
+                    f"Block stops this app ({scope_label}); you can undo it for 10 seconds "
+                    "or remove it later."
+                )
+
+            _update_explain()
+            scope_combo.currentIndexChanged.connect(_update_explain)
             self._content.addWidget(explain)
 
         details_title = QtWidgets.QLabel("Details")
         details_title.setObjectName("SectionTitle")
         self._content.addWidget(details_title)
+        self._detail_values = {}
         for label, value in _technical_details_for_view(view, mask):
             grid_row = QtWidgets.QHBoxLayout()
             grid_row.setSpacing(6)
@@ -1533,6 +1598,8 @@ class InspectorDrawer(QtWidgets.QFrame):
             grid_row.addWidget(key, 0, Qt.AlignTop)
             grid_row.addWidget(val, 1)
             self._content.addLayout(grid_row)
+            if label in ("Live speed", "Transferred"):
+                self._detail_values[label] = val
         what = QtWidgets.QLabel(
             "What is this? Gatekeeper shows what your apps are doing on the "
             "network. Permissions you create here are sent to OpenSnitch's "
@@ -1544,6 +1611,29 @@ class InspectorDrawer(QtWidgets.QFrame):
         self._content.addWidget(what)
         self.setVisible(True)
         preserve_scroll(self._scroll, scroll_pos)
+
+    def update_live(self, view: ConnectionView) -> None:
+        """Refresh just speed/transferred labels without rebuilding the drawer."""
+        self.view = view
+        labels = getattr(self, "_detail_values", {})
+        if "Live speed" in labels:
+            if view.has_traffic_counters:
+                up, down, _tip = connection_speed_texts(view)
+                text = f"{up}  {down}"
+            else:
+                text = "Not available for this connection type"
+            if labels["Live speed"].text() != text:
+                labels["Live speed"].setText(text)
+        if "Transferred" in labels:
+            if view.has_traffic_counters:
+                text = (
+                    f"Sent {netcommon.fmt_bytes(view.tx_total)} · "
+                    f"Received {netcommon.fmt_bytes(view.rx_total)}"
+                )
+            else:
+                text = "Not available"
+            if labels["Transferred"].text() != text:
+                labels["Transferred"].setText(text)
 
     def _emit_decision(self, view, action, duration, scope) -> None:
         # Prevent double-clicks from queueing duplicate async rule creation;
@@ -1688,8 +1778,14 @@ class AppCard(QtWidgets.QFrame):
             badge_text, kind = "Asks each time", "neutral"
         name_row.addWidget(make_badge(badge_text, kind))
         subtitle_bits = []
-        if app_data["live"]:
-            subtitle_bits.append(f"{len(app_data['live'])} active")
+        live_views = list(app_data.get("live") or [])
+        if live_views:
+            active_n = sum(1 for v in live_views if not v.is_listening)
+            listening_n = len(live_views) - active_n
+            if active_n:
+                subtitle_bits.append(f"{active_n} active")
+            if listening_n:
+                subtitle_bits.append(f"{listening_n} listening")
         if app_data["rules"]:
             count = len(app_data["rules"])
             subtitle_bits.append(f"{count} permission" + ("s" if count != 1 else ""))
@@ -1796,6 +1892,23 @@ class AppDetailDrawer(QtWidgets.QFrame):
         scroll.setWidget(holder)
         root.addWidget(scroll, 1)
 
+    @staticmethod
+    def _set_live_label(label, view, mask: bool) -> None:
+        up_text, down_text, _tip = connection_speed_texts(view)
+        text = (
+            f"• {display_destination(view, mask)} — {view.direction} · "
+            f"{up_text} {down_text}"
+        )
+        if label.text() != text:
+            label.setText(text)
+
+    def update_live(self, app_data: dict, mask: bool) -> None:
+        labels = getattr(self, "_live_labels", {})
+        for view in app_data.get("live", [])[:8]:
+            label = labels.get(view.key)
+            if label is not None:
+                self._set_live_label(label, view, mask)
+
     def _on_close(self):
         self.setVisible(False)
         self.closed.emit()
@@ -1841,14 +1954,15 @@ class AppDetailDrawer(QtWidgets.QFrame):
         live_title = QtWidgets.QLabel("Requests now")
         live_title.setObjectName("SectionTitle")
         self._content.addWidget(live_title)
+        self._live_labels = {}
+        self._live_mask = bool(mask)
         if app_data["live"]:
             for view in app_data["live"][:8]:
                 up_text, down_text, _tip = connection_speed_texts(view)
-                line = QtWidgets.QLabel(
-                    f"• {display_destination(view, mask)} — {view.direction} · "
-                    f"{up_text} {down_text}"
-                )
+                line = QtWidgets.QLabel()
                 line.setWordWrap(True)
+                self._live_labels[view.key] = line
+                self._set_live_label(line, view, mask)
                 self._content.addWidget(line)
         else:
             empty = QtWidgets.QLabel("No active requests.")
@@ -1941,27 +2055,13 @@ class WelcomeDialog(QtWidgets.QDialog):
         copy.setObjectName("InfoBox")
         layout.addWidget(copy)
 
-        mode_group = QtWidgets.QGroupBox("Protection mode")
-        mode_layout = QtWidgets.QVBoxLayout(mode_group)
-        self.ask_radio = QtWidgets.QRadioButton("Ask me about new apps (recommended)")
-        self.ask_radio.setChecked(True)
-        mode_layout.addWidget(self.ask_radio)
-        self.watch_radio = QtWidgets.QRadioButton("Watch only — never blocks")
-        self.watch_radio.setEnabled(False)
-        self.watch_radio.setToolTip(
-            "Watch-only mode needs an explicit OpenSnitch daemon policy change and "
-            "is not enabled yet. Gatekeeper never decides automatically for you."
+        promise = QtWidgets.QLabel(
+            "New connections always ask. Nothing is allowed or blocked while you "
+            "are away unless you choose it."
         )
-        mode_layout.addWidget(self.watch_radio)
-        note = QtWidgets.QLabel(
-            "Watch-only mode needs an explicit daemon policy change, so it is not "
-            "enabled yet. Gatekeeper will not silently change OpenSnitch's policy "
-            "or decide for you."
-        )
-        note.setObjectName("MutedLabel")
-        note.setWordWrap(True)
-        mode_layout.addWidget(note)
-        layout.addWidget(mode_group)
+        promise.setObjectName("MutedLabel")
+        promise.setWordWrap(True)
+        layout.addWidget(promise)
 
         carry = QtWidgets.QLabel(
             "Your existing OpenSnitch permissions were imported and are shown under "

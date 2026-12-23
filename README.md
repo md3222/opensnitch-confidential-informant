@@ -6,7 +6,7 @@
 
 ![Gatekeeper Activity view](docs/screenshots/activity.png)
 
-> **96 automated tests passing** · Python 3 · PyQt5 · gRPC · OpenSnitch 1.6.9 protocol  
+> **148 automated tests passing** · Python 3 · PyQt5 · gRPC · OpenSnitch 1.6.9 protocol
 > Built to run on KDE/X11 today, with a TUI companion (`netwatch`) and staged cutover/rollback tooling.
 
 ---
@@ -125,10 +125,12 @@ The socket is locked down: verified stale sockets only, user ownership enforced,
 
 ```bash
 cd gatekeeper
-QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
+./scripts/test.sh -v
 ```
 
-Current suite: **96 tests**, covering:
+The wrapper sets `PYTHONPATH` to the repository root, `QT_QPA_PLATFORM=offscreen` and `PYTHONDONTWRITEBYTECODE=1` before running `python3 -m unittest discover -s tests`.
+
+Current suite: **148 tests**, covering:
 
 - shared netwatch parsing/grouping/WHOIS/PTR/`/proc` helpers (`test_netcommon`)
 - rule construction, validation, plain-English descriptions and matching (`test_rules`)
@@ -136,6 +138,9 @@ Current suite: **96 tests**, covering:
 - GUI support modules and palette-aware theme (`test_gui_support`)
 - offscreen GUI integration: pending groups, explicit decisions/undo, filters, scope selector, privacy mask, permission toggle/remove/undo, apps master controls, protection pause/restore, live speed rows, scroll preservation, hidden system processes read-only (`test_gui`)
 - review regressions: early cancellation races, destination-list rules, masked details/Advanced mode, canonical app target selection, speed parsing/rates (`test_regressions`)
+- interpreter app identity, PTR/hostname separation and reciprocal loopback dedupe (`test_appident`)
+- rule resolution aligned with OpenSnitch, matcher dispatch, domain suffix hardening, pending/live matching and duplicate presets (`test_core_fixes`)
+- notification lifecycle, stale/summary clicks, tray fallback and bypass ordering/state (`test_notifications`)
 
 Manual GUI testing without touching the real firewall:
 
@@ -200,7 +205,7 @@ gatekeeper/
     theme.py          palette-aware QSS (follows KDE light/dark)
 scripts/
   gatekeeper, gatekeeper.desktop, install-local.sh
-  backup-cutover.sh, rollback.sh
+  backup-cutover.sh, rollback.sh, test.sh
 tools/mock_daemon.py
 packaging/
   gatekeeper          # system launcher for packaged installs
@@ -226,7 +231,7 @@ Phase 9 polish ideas from [`PLAN.md`](PLAN.md):
 - History/bandwidth views, traffic charts, network profiles
 - Import/export and a full advanced rule editor
 - Inbound/listener management only with explicit admin confirmation and firewall design
-- Packaging (`.deb`/Flatpak/AUR) and Wayland tray validation
+- Flatpak/AUR packaging, Debian `.deb` polish, and Wayland tray validation
 
 ---
 

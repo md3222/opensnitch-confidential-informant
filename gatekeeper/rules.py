@@ -33,8 +33,12 @@ from .proto_bridge import (
     OPERAND_PROCESS_ID,
     OPERAND_PROCESS_PATH,
     OPERAND_PROTOCOL,
+    OPERAND_SOURCE_IP,
+    OPERAND_SOURCE_NETWORK,
+    OPERAND_SOURCE_PORT,
     OPERAND_USER_ID,
     RULE_TYPE_LIST,
+    RULE_TYPE_NETWORK,
     RULE_TYPE_REGEXP,
     RULE_TYPE_SIMPLE,
     UI_DURATIONS,
@@ -237,7 +241,33 @@ def normalize_domain(host: str) -> str:
     return host
 
 
-_COMMON_SECOND_LEVEL = {"co", "com", "org", "net", "gov", "ac", "edu", "ne", "or", "go"}
+_COMMON_SECOND_LEVEL = {
+    "ac",
+    "biz",
+    "co",
+    "com",
+    "edu",
+    "go",
+    "gob",
+    "gouv",
+    "gov",
+    "id",
+    "in",
+    "info",
+    "ltd",
+    "me",
+    "mil",
+    "ne",
+    "net",
+    "nhs",
+    "nic",
+    "nom",
+    "or",
+    "org",
+    "plc",
+    "sch",
+    "web",
+}
 
 # Domains where every subdomain belongs to a different customer (GitHub Pages,
 # Heroku, App Engine, etc.). Treating the suffix as a registrable domain would
@@ -246,28 +276,256 @@ _COMMON_SECOND_LEVEL = {"co", "com", "org", "net", "gov", "ac", "edu", "ne", "or
 _SHARED_HOSTING_SUFFIXES = {
     "github.io",
     "gitlab.io",
+    "bitbucket.io",
     "herokuapp.com",
+    "herokussl.com",
     "appspot.com",
     "blogspot.com",
+    "blogspot.co.uk",
     "wordpress.com",
+    "tumblr.com",
+    "notion.site",
     "netlify.app",
     "vercel.app",
     "pages.dev",
     "workers.dev",
     "azurewebsites.net",
+    "azureedge.net",
+    "azurestaticapps.net",
+    "cloudapp.net",
+    "trafficmanager.net",
+    "windows.net",
     "cloudfront.net",
+    "cloudfunctions.net",
     "amazonaws.com",
+    "storage.googleapis.com",
     "fly.dev",
     "onrender.com",
     "glitch.me",
     "repl.co",
+    "replit.app",
+    "replit.dev",
     "ngrok.io",
+    "ngrok.app",
+    "ngrok.dev",
+    "ngrok-free.app",
+    "ngrok-free.dev",
     "trycloudflare.com",
+    "loca.lt",
+    "localtunnel.me",
     "web.app",
     "firebaseapp.com",
+    "railway.app",
+    "up.railway.app",
+    "koyeb.app",
+    "deno.dev",
+    "val.run",
+    "csb.app",
     "surge.sh",
     "now.sh",
+    "r2.dev",
+    "ondigitalocean.app",
+    "webflow.io",
+    "ghost.io",
+    "readthedocs.io",
+    "readthedocs.org",
+    "gitbook.io",
+    "wixsite.com",
+    "weebly.com",
+    "jimdofree.com",
+    "tilda.ws",
+    "substack.com",
+    "hashnode.dev",
+    "neocities.org",
+    "itch.io",
+    "carrd.co",
+    "myshopify.com",
+    "bigcartel.com",
+    "pythonanywhere.com",
+    "akamaized.net",
 }
+
+# Multi-label public suffixes that are not covered by the generic
+# "<common-second-level>.<ccTLD>" heuristic below.  The system PSL (or
+# libpsl, when present) supplies many more; this embedded set keeps behaviour
+# conservative everywhere.
+_KNOWN_PUBLIC_SECOND_LEVEL_SUFFIXES = {
+    "kiev.ua",
+    "kyiv.ua",
+    "lviv.ua",
+    "odessa.ua",
+    "in.ua",
+    "biz.ua",
+    "pp.ua",
+    "com.ua",
+    "net.ua",
+    "org.ua",
+    "gov.ua",
+    "edu.ua",
+    "msk.ru",
+    "spb.ru",
+    "perm.ru",
+    "nov.ru",
+    "org.ru",
+    "net.ru",
+    "pp.ru",
+    "com.ru",
+    "spb.su",
+    "msk.su",
+    "co.uk",
+    "org.uk",
+    "me.uk",
+    "ac.uk",
+    "gov.uk",
+    "ltd.uk",
+    "plc.uk",
+    "net.uk",
+    "sch.uk",
+    "nhs.uk",
+}
+
+_PSL_FILE_PATHS = (
+    "/usr/share/publicsuffix/public_suffix_list.dat",
+    "/usr/share/publicsuffix/effective_tld_names.dat",
+    "/usr/share/libpsl/public_suffix_list.dat",
+    "/var/lib/publicsuffix/public_suffix_list.dat",
+)
+_psl_loaded = False
+_psl_exact: frozenset[str] = frozenset()
+_psl_wildcard: frozenset[str] = frozenset()
+_psl_exception: frozenset[str] = frozenset()
+
+_libpsl_checked = False
+_libpsl = None
+_libpsl_ctx = None
+
+
+def _load_system_psl() -> None:
+    global _psl_loaded, _psl_exact, _psl_wildcard, _psl_exception
+    if _psl_loaded:
+        return
+    exact: set[str] = set()
+    wildcard: set[str] = set()
+    exception: set[str] = set()
+    for filename in _PSL_FILE_PATHS:
+        try:
+            with open(filename, "r", encoding="utf-8") as fh:
+                for raw in fh:
+                    line = raw.strip()
+                    if not line or line.startswith("//"):
+                        continue
+                    line = line.split()[0].strip().lower().rstrip(".")
+                    if not line:
+                        continue
+                    if line.startswith("!"):
+                        exception.add(line[1:])
+                    elif line.startswith("*."):
+                        wildcard.add(line[2:])
+                    else:
+                        exact.add(line)
+        except OSError:
+            continue
+        if exact or wildcard or exception:
+            break
+    _psl_exact = frozenset(exact)
+    _psl_wildcard = frozenset(wildcard)
+    _psl_exception = frozenset(exception)
+    _psl_loaded = True
+
+
+def _registrable_from_psl_file(host: str) -> str | None:
+    _load_system_psl()
+    if not (_psl_exact or _psl_wildcard or _psl_exception):
+        return None
+    labels = host.split(".")
+    exp_len = 0
+    for idx in range(len(labels)):
+        candidate = ".".join(labels[idx:])
+        if candidate in _psl_exception:
+            exp_len = max(exp_len, len(labels) - idx)
+    if exp_len:
+        suffix_labels = exp_len - 1
+        if suffix_labels <= 0 or len(labels) <= suffix_labels:
+            return host
+        return ".".join(labels[-(suffix_labels + 1) :])
+    best = 0
+    for idx in range(len(labels)):
+        candidate = ".".join(labels[idx:])
+        if candidate in _psl_exact:
+            best = max(best, len(labels) - idx)
+        if candidate in _psl_wildcard and idx > 0:
+            best = max(best, len(labels) - idx + 1)
+    if best <= 0:
+        return None
+    if len(labels) <= best:
+        return host
+    return ".".join(labels[-(best + 1) :])
+
+
+def _registrable_from_libpsl(host: str) -> str | None:
+    global _libpsl_checked, _libpsl, _libpsl_ctx
+    if not _libpsl_checked:
+        _libpsl_checked = True
+        try:
+            import ctypes
+            import ctypes.util
+
+            library = ctypes.util.find_library("psl")
+            if library:
+                lib = ctypes.CDLL(library)
+                lib.psl_builtin.restype = ctypes.c_void_p
+                lib.psl_registrable_domain.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.c_char_p,
+                ]
+                lib.psl_registrable_domain.restype = ctypes.c_char_p
+                ctx = lib.psl_builtin()
+                if ctx:
+                    _libpsl = lib
+                    _libpsl_ctx = ctx
+        except Exception:
+            _libpsl = None
+            _libpsl_ctx = None
+    if _libpsl is None or _libpsl_ctx is None:
+        return None
+    try:
+        raw = _libpsl.psl_registrable_domain(_libpsl_ctx, host.encode("utf-8"))
+        if not raw:
+            return None
+        result = raw.decode("utf-8", "replace").strip().lower().rstrip(".")
+        if result and (result == host or host.endswith("." + result)):
+            return result
+    except Exception:
+        pass
+    return None
+
+
+def _is_shared_hosting_suffix(host: str) -> bool:
+    for suffix in _SHARED_HOSTING_SUFFIXES:
+        if host == suffix or host.endswith("." + suffix):
+            return True
+    labels = host.split(".")
+    # Blogger uses country-specific private suffixes such as blogspot.co.uk,
+    # blogspot.de, blogspot.com.br, ...; every tenant gets its own subdomain.
+    if len(labels) >= 3 and "blogspot" in labels[1:]:
+        return True
+    return False
+
+
+def _base_domain_fallback(host: str, labels: list[str]) -> str:
+    if len(labels) >= 3:
+        suffix2 = ".".join(labels[-2:])
+        if suffix2 in _KNOWN_PUBLIC_SECOND_LEVEL_SUFFIXES:
+            return ".".join(labels[-3:])
+    tld = labels[-1]
+    is_cc_tld = len(tld) == 2 or tld.startswith("xn--")
+    if len(labels) >= 3 and is_cc_tld and labels[-2] in _COMMON_SECOND_LEVEL:
+        return ".".join(labels[-3:])
+    # Unknown multi-label suffix below a ccTLD: refusing to guess avoids
+    # granting a parent shared by unrelated registrants. Scope to this host.
+    if len(labels) >= 4 and is_cc_tld:
+        return host
+    return ".".join(labels[-2:])
 
 
 def base_domain(host: str) -> str:
@@ -282,12 +540,16 @@ def base_domain(host: str) -> str:
     labels = [label for label in host.split(".") if label]
     if len(labels) <= 2:
         return ".".join(labels)
-    for suffix in _SHARED_HOSTING_SUFFIXES:
-        if host == suffix or host.endswith("." + suffix):
+    if _is_shared_hosting_suffix(host):
+        return host
+    psl_base = _registrable_from_psl_file(host)
+    if psl_base is None:
+        psl_base = _registrable_from_libpsl(host)
+    if psl_base:
+        if _is_shared_hosting_suffix(psl_base):
             return host
-    if len(labels) >= 3 and len(labels[-1]) == 2 and labels[-2] in _COMMON_SECOND_LEVEL:
-        return ".".join(labels[-3:])
-    return ".".join(labels[-2:])
+        return psl_base
+    return _base_domain_fallback(host, labels)
 
 
 def _human_host_operator(op) -> str:
@@ -380,6 +642,52 @@ def rule_description(rule) -> str:
     return rule.description or rule_sentence(rule)
 
 
+def normalize_protocol(value: object) -> str:
+    """Normalise IP-family protocol names the GUI and daemon exchange."""
+    proto = str(value or "").strip().lower()
+    if proto == "tcp6":
+        return "tcp"
+    if proto == "udp6":
+        return "udp"
+    return proto
+
+
+def _regex_search(pattern: object, value: str) -> bool:
+    try:
+        return re.search(str(pattern), value, re.IGNORECASE) is not None
+    except (re.error, TypeError):
+        # Malformed or non-Python (RE2-only) patterns are treated as
+        # non-matching instead of crashing status rendering.
+        return False
+
+
+def _casefold_equal(left: object, right: object) -> bool:
+    return str(left).casefold() == str(right).casefold()
+
+
+def _normalize_ip_text(value: object) -> str:
+    raw = _strip_brackets(str(value).strip())
+    try:
+        address = ipaddress.ip_address(raw)
+    except ValueError:
+        return raw.casefold()
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return str(address)
+
+
+def _network_matches(data: object, value: str) -> bool | None:
+    try:
+        network = ipaddress.ip_network(str(data).strip(), strict=False)
+    except ValueError:
+        return False
+    try:
+        address = ipaddress.ip_address(_strip_brackets(str(value).strip()))
+    except ValueError:
+        return None
+    return address in network
+
+
 def rule_matches_fields(rule, fields: Mapping[str, object]) -> bool | None:
     """Tri-state match of an app rule against connection fields.
 
@@ -388,6 +696,54 @@ def rule_matches_fields(rule, fields: Mapping[str, object]) -> bool | None:
     """
     if not rule.enabled:
         return False
+
+    def text_field(key: str) -> str | None:
+        value = fields.get(key)
+        if value is None:
+            return None
+        text = str(value)
+        return text if text != "" else None
+
+    def normalized_ip_field(key: str) -> str | None:
+        text = text_field(key)
+        return _normalize_ip_text(text) if text is not None else None
+
+    def match_text(value: str | None, op) -> bool | None:
+        if value is None:
+            return None
+        if op.type == RULE_TYPE_REGEXP:
+            return _regex_search(op.data, value)
+        if op.type == RULE_TYPE_NETWORK:
+            return None
+        return _casefold_equal(value, op.data)
+
+    def match_ip(value: str | None, op) -> bool | None:
+        if value is None:
+            return None
+        if op.type == RULE_TYPE_NETWORK or (
+            op.type != RULE_TYPE_REGEXP and "/" in str(op.data)
+        ):
+            return _network_matches(op.data, value)
+        if op.type == RULE_TYPE_REGEXP:
+            return _regex_search(op.data, value)
+        return _casefold_equal(value, _normalize_ip_text(op.data))
+
+    def match_port(value: object, op) -> bool | None:
+        if value is None or value == "" or value == 0:
+            return None
+        text = str(value)
+        if op.type == RULE_TYPE_REGEXP:
+            return _regex_search(op.data, text)
+        if op.type == RULE_TYPE_NETWORK:
+            return None
+        return _casefold_equal(text, op.data)
+
+    def match_network(value: str | None, op) -> bool | None:
+        if value is None:
+            return None
+        if op.type == RULE_TYPE_REGEXP:
+            return _regex_search(op.data, value)
+        return _network_matches(op.data, value)
 
     def match_op(op) -> bool | None:
         if op.type == RULE_TYPE_LIST or len(op.list) > 0:
@@ -400,50 +756,45 @@ def rule_matches_fields(rule, fields: Mapping[str, object]) -> bool | None:
                 return True
             return None
         operand = op.operand
-        data = op.data
         if operand == OPERAND_PROCESS_PATH:
-            value = str(fields.get("process_path") or "")
-            return value == data if value else None
+            return match_text(text_field("process_path"), op)
         if operand == OPERAND_PROCESS_COMMAND:
-            value = str(fields.get("process_command") or "")
-            return value == data if value else None
+            return match_text(text_field("process_command"), op)
         if operand == OPERAND_PROCESS_ID:
-            value = fields.get("process_id")
-            return str(value) == data if value not in (None, "") else None
+            return match_text(text_field("process_id"), op)
         if operand == OPERAND_USER_ID:
-            value = fields.get("user_id")
-            return str(value) == data if value not in (None, "") else None
+            return match_text(text_field("user_id"), op)
         if operand == OPERAND_DEST_IP:
-            value = str(fields.get("dst_ip") or "")
-            if not value:
-                return None
-            return value == data
+            return match_ip(normalized_ip_field("dst_ip"), op)
         if operand == OPERAND_DEST_HOST:
             value = normalize_domain(str(fields.get("dst_host") or ""))
             if not value:
                 return None
             if op.type == RULE_TYPE_REGEXP:
-                try:
-                    return re.search(data, value, re.IGNORECASE) is not None
-                except (re.error, TypeError):
-                    # Malformed or non-Python (RE2-only) patterns are treated
-                    # as non-matching instead of crashing status rendering.
-                    return False
-            return value == normalize_domain(data)
+                return _regex_search(op.data, value)
+            if op.type == RULE_TYPE_NETWORK:
+                return _network_matches(op.data, value)
+            return _casefold_equal(value, normalize_domain(str(op.data)))
         if operand == OPERAND_DEST_PORT:
-            value = fields.get("dst_port")
-            return str(value) == data if value not in (None, "", 0) else None
+            return match_port(fields.get("dst_port"), op)
         if operand == OPERAND_PROTOCOL:
-            value = str(fields.get("protocol") or "").lower()
-            return value == data.lower() if value else None
+            value = text_field("protocol")
+            if value is None:
+                return None
+            value = normalize_protocol(value)
+            if op.type == RULE_TYPE_REGEXP:
+                return _regex_search(op.data, value)
+            if op.type == RULE_TYPE_NETWORK:
+                return None
+            return _casefold_equal(value, normalize_protocol(op.data))
         if operand == OPERAND_DEST_NETWORK:
-            value = str(fields.get("dst_ip") or "")
-            if not value:
-                return None
-            try:
-                return ipaddress.ip_address(value) in ipaddress.ip_network(data, strict=False)
-            except ValueError:
-                return None
+            return match_network(normalized_ip_field("dst_ip"), op)
+        if operand == OPERAND_SOURCE_IP:
+            return match_ip(normalized_ip_field("src_ip"), op)
+        if operand == OPERAND_SOURCE_PORT:
+            return match_port(fields.get("src_port"), op)
+        if operand == OPERAND_SOURCE_NETWORK:
+            return match_network(normalized_ip_field("src_ip"), op)
         return None
 
     return match_op(rule.operator)
@@ -503,17 +854,29 @@ def _strip_brackets(host: str) -> str:
 
 
 def permission_for_connection(rules: Sequence[object], fields: Mapping[str, object]):
-    """Return (rule, action) for the matching enabled permission, or (None, None)."""
-    candidates = []
-    for rule in rules:
-        result = rule_matches_fields(rule, fields)
-        if result is True:
-            candidates.append(rule)
-    if not candidates:
-        return None, None
-    # Prefer explicit precedence rules, then allow/deny specificity as listed.
-    candidates.sort(key=lambda r: (bool(r.precedence), r.created), reverse=True)
-    return candidates[0], candidates[0].action
+    """Return (rule, action) matching OpenSnitch 1.6.9 FindFirstMatch.
+
+    Enabled rules are evaluated in name order.  The last matching ordinary
+    rule wins unless a matching deny/reject or precedence rule is encountered,
+    which immediately short-circuits evaluation.
+    """
+    ordered = sorted(
+        (r for r in rules if getattr(r, "enabled", False)),
+        key=lambda r: str(getattr(r, "name", "") or ""),
+    )
+    match = None
+    for rule in ordered:
+        if rule_matches_fields(rule, fields) is not True:
+            continue
+        match = rule
+        action = str(getattr(rule, "action", "") or "")
+        if action in (ACTION_DENY, ACTION_REJECT) or bool(
+            getattr(rule, "precedence", False)
+        ):
+            return rule, action
+    if match is not None:
+        return match, str(getattr(match, "action", "") or "")
+    return None, None
 
 
 # ---------------------------------------------------------------------------

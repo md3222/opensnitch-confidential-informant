@@ -25,10 +25,13 @@ from .widgets import (
 )
 
 LOG = logging.getLogger("gatekeeper.ui")
+_SUMMARY_NOTIFICATION_KEY = ("__summary__",)
 
 
 class MainWindow(QtWidgets.QMainWindow):
     notification_activated = pyqtSignal(object)
+    notification_spawn_failed = pyqtSignal(object, object, object)
+    notification_closed = pyqtSignal(object, object, object)
 
     def __init__(
         self,
@@ -48,6 +51,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self._status = controller.status
         self._active_notifications: dict = {}
         self._notification_lock = threading.Lock()
+        self._notification_generations: dict = {}
+        self._notification_seq = 0
+        self._summary_group_keys: set = set()
+        self._mask_state = bool(controller.mask)
+        self._bypass_in_flight = False
         self.setWindowTitle("Gatekeeper")
         self.setWindowIcon(icons.tray_icon(0, controller.protected))
         self.resize(1200, 720)
@@ -59,6 +67,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.controller.mask_changed.connect(self._on_mask_changed)
         self.controller.alert_received.connect(self._on_alert)
         self.notification_activated.connect(self._on_notification_activated)
+        self.notification_spawn_failed.connect(self._on_notification_spawn_failed)
+        self.notification_closed.connect(self._on_notification_closed)
         self._on_status_changed(controller.status)
         self._on_pending_changed(controller.pending, controller.missed)
         self._on_mask_changed(controller.mask)
@@ -271,64 +281,99 @@ class MainWindow(QtWidgets.QMainWindow):
     # -- mask --------------------------------------------------------------
 
     def _on_mask_changed(self, mask: bool) -> None:
+        mask = bool(mask)
+        changed = mask != self._mask_state
+        self._mask_state = mask
         self.mask_btn.blockSignals(True)
-        self.mask_btn.setChecked(bool(mask))
+        self.mask_btn.setChecked(mask)
         self.mask_btn.setText("Privacy mask: On" if mask else "Privacy mask: Off")
         self.mask_btn.blockSignals(False)
+        if changed:
+            # Notification bodies include destinations unless the mask is on.
+            # Close the old ones and re-issue them with the new wording.
+            self._close_all_notifications()
+            if self.controller.pending_groups():
+                self._on_pending_changed(
+                    self.controller.pending, self.controller.missed
+                )
 
     def _on_mask_button_clicked(self) -> None:
         self.controller.set_mask(self.mask_btn.isChecked())
 
     # -- status / protection ----------------------------------------------
 
+    def _protection_state(self) -> str:
+        connected = bool(self._status.get("connected"))
+        fw = bool(self._status.get("firewall_running"))
+        if connected and fw:
+            return "protected"
+        if connected:
+            return "bypassed"
+        return "disconnected"
+
+    def _sync_bypass_controls(self) -> None:
+        connected = bool(self._status.get("connected"))
+        enabled = bool(connected and not self._bypass_in_flight)
+        if hasattr(self, "bypass_btn"):
+            self.bypass_btn.setEnabled(enabled)
+        if hasattr(self, "tray_bypass_action"):
+            self.tray_bypass_action.setEnabled(enabled)
+        settings_page = getattr(self, "settings_page", None)
+        toggle_btn = getattr(settings_page, "toggle_btn", None)
+        if toggle_btn is not None:
+            toggle_btn.setEnabled(enabled)
+
+    def _apply_local_interception_state(self, enabled: bool) -> None:
+        """Reflect an acknowledged interception change immediately."""
+        self._status = dict(self._status)
+        self._status["firewall_running"] = bool(enabled)
+        self._status["protected"] = bool(
+            self._status.get("connected") and enabled
+        )
+
     def _on_status_changed(self, status: dict) -> None:
         self._status = dict(status)
-        connected = bool(status.get("connected"))
-        fw = bool(status.get("firewall_running"))
-        protected = connected and fw
-        if protected:
+        state = self._protection_state()
+        if state == "protected":
             text = "Protection on"
             obj = "StatusPillOn"
             tip = "Protection is on. Click to pause protection (asks for confirmation)."
-        elif connected:
-            text = "Protection off"
-            obj = "StatusPillOff"
-            tip = "OpenSnitch is connected but interception is paused. Click to turn it back on."
+            sidebar_text = "Protection on"
+            sidebar_obj = "MutedLabel"
+        elif state == "bypassed":
+            text = "Bypassed — not checking"
+            obj = "StatusPillWarn"
+            tip = (
+                "OpenSnitch is connected but interception is paused (Gatekeeper "
+                "is bypassed). Click to restore protection."
+            )
+            sidebar_text = "Bypassed — not checking apps"
+            sidebar_obj = "StatusPillWarn"
         else:
             text = "Protection off"
             obj = "StatusPillOff"
             tip = "Not connected to OpenSnitch's protection service. Click for details."
+            sidebar_text = "Protection off — not connected"
+            sidebar_obj = "DangerLabel"
         self.protection_pill.setText(text)
         self.protection_pill.setObjectName(obj)
         self.protection_pill.setToolTip(tip)
         self.protection_pill.style().unpolish(self.protection_pill)
         self.protection_pill.style().polish(self.protection_pill)
-        if protected:
+        if state == "protected":
             self.bypass_btn.setChecked(False)
             self.bypass_btn.setText("Bypass Gatekeeper")
-        elif connected:
+        elif state == "bypassed":
             self.bypass_btn.setChecked(True)
             self.bypass_btn.setText("Bypass on — restore protection")
         else:
             self.bypass_btn.setChecked(False)
             self.bypass_btn.setText("Bypass Gatekeeper")
-        self.bypass_btn.setEnabled(connected)
-        if hasattr(self, "tray_bypass_action"):
-            self.tray_bypass_action.setEnabled(connected)
-            self.tray_bypass_action.setText(
-                "Restore protection"
-                if (connected and not fw)
-                else "Bypass Gatekeeper (allow everything)"
-            )
-        self.sidebar_status.setText(
-            "Protection on" if protected else (
-                "Gatekeeper bypassed — not checking apps" if connected
-                else "Protection off — not checking apps"
-            )
-        )
-        self.sidebar_status.setObjectName("MutedLabel" if protected else "DangerLabel")
+        self.sidebar_status.setText(sidebar_text)
+        self.sidebar_status.setObjectName(sidebar_obj)
         self.sidebar_status.style().unpolish(self.sidebar_status)
         self.sidebar_status.style().polish(self.sidebar_status)
+        self._sync_bypass_controls()
         self._refresh_tray_and_title()
 
     def _on_protection_pill_clicked(self) -> None:
@@ -342,6 +387,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.restart_protection()
 
     def _on_bypass_clicked(self) -> None:
+        if self._bypass_in_flight:
+            return
         connected = bool(self._status.get("connected"))
         fw = bool(self._status.get("firewall_running"))
         if connected and fw:
@@ -352,29 +399,69 @@ class MainWindow(QtWidgets.QMainWindow):
             self._on_status_changed(self._status)
             self.restart_protection()
 
+    def _begin_bypass_transition(self) -> None:
+        self._bypass_in_flight = True
+        self._sync_bypass_controls()
+
+    def _end_bypass_transition(self) -> None:
+        self._bypass_in_flight = False
+        self._sync_bypass_controls()
+
+    @staticmethod
+    def _group_connection_count(group) -> int:
+        try:
+            count = int(getattr(group, "count", 0) or 0)
+        except Exception:
+            count = 0
+        if count:
+            return count
+        try:
+            return len(getattr(group, "tokens", None) or ())
+        except Exception:
+            return 0
+
     def _set_bypass(self, enabled: bool) -> None:
-        """One-step bypass: allow waiting requests once and pause interception."""
+        """One-step bypass: pause interception first, then release waiting requests."""
+        if self._bypass_in_flight:
+            return
         if not enabled:
             if not bool(self._status.get("connected")):
                 self.restart_protection()
                 return
+            if bool(self._status.get("firewall_running")):
+                self._on_status_changed(self._status)
+                self.show_toast("Protection is already on", None, 4000)
+                return
 
             def restore_done(res):
-                self._on_status_changed(self._status)
-                if res.ok:
-                    self.show_toast(
-                        "Protection restored — Gatekeeper is checking connections again",
-                        None,
-                        5000,
-                    )
-                else:
-                    self.show_toast(
-                        f"Couldn't restore protection: {res.error or 'unknown error'}",
-                        None,
-                        7000,
-                    )
+                try:
+                    if res.ok:
+                        self._apply_local_interception_state(True)
+                    self._on_status_changed(self._status)
+                    if res.ok:
+                        self.show_toast(
+                            "Protection restored — Gatekeeper is checking connections again",
+                            None,
+                            5000,
+                        )
+                    else:
+                        self.show_toast(
+                            f"Couldn't restore protection: {res.error or 'unknown error'}",
+                            None,
+                            7000,
+                        )
+                finally:
+                    self._end_bypass_transition()
 
-            self.controller.set_interception_async(True, restore_done)
+            self._begin_bypass_transition()
+            try:
+                self.controller.set_interception_async(True, restore_done)
+            except Exception as exc:
+                self._end_bypass_transition()
+                self._on_status_changed(self._status)
+                self.show_toast(
+                    f"Couldn't restore protection: {exc}", None, 7000
+                )
             return
         if not bool(self._status.get("connected")):
             self._on_status_changed(self._status)
@@ -384,32 +471,123 @@ class MainWindow(QtWidgets.QMainWindow):
                 6000,
             )
             return
-        released = 0
-        for group in list(self.controller.pending_groups()):
-            res = self.controller.resolve_pending(
-                group.tokens, "allow", DURATION_ONCE, scope="app"
-            )
-            if res.ok:
-                released += 1
+
+        # Only release requests that were already waiting when the user asked
+        # for bypass. Requests arriving during the async switch are left alone.
+        snapshot: dict = {}
+        for group in self.controller.pending_groups():
+            raw_tokens = getattr(group, "tokens", None) or []
+            try:
+                tokens = tuple(sorted({int(t) for t in raw_tokens}))
+            except Exception:
+                tokens = ()
+            snapshot[group.group_key] = tokens
 
         def bypass_done(res):
-            self._on_status_changed(self._status)
-            if res.ok:
+            try:
+                if not res.ok:
+                    self._on_status_changed(self._status)
+                    self.show_toast(
+                        f"Couldn't bypass Gatekeeper: {res.error or 'unknown error'}",
+                        None,
+                        7000,
+                    )
+                    return
+                self._apply_local_interception_state(False)
+
+                released = 0
+                failed = 0
+                errors: list[str] = []
+                current_groups = {
+                    g.group_key: g for g in self.controller.pending_groups()
+                }
+                for group_key, snapshot_tokens in snapshot.items():
+                    current = current_groups.get(group_key)
+                    if current is None:
+                        continue
+                    try:
+                        current_tokens = {
+                            int(t)
+                            for t in (getattr(current, "tokens", None) or [])
+                        }
+                    except Exception:
+                        current_tokens = set()
+                    tokens = [t for t in snapshot_tokens if t in current_tokens]
+                    if not tokens:
+                        continue
+                    try:
+                        result = self.controller.resolve_pending(
+                            tokens, "allow", DURATION_ONCE, scope="app"
+                        )
+                    except Exception as exc:
+                        result = None
+                        err = str(exc)
+                    else:
+                        err = getattr(result, "error", None)
+                    if result is not None and getattr(result, "ok", False):
+                        released += len(tokens)
+                    else:
+                        failed += len(tokens)
+                        if err:
+                            errors.append(str(err))
+
+                # Count requests that arrived during the transition and were
+                # deliberately left waiting for an explicit decision.
+                new_waiting = 0
+                for group in self.controller.pending_groups():
+                    try:
+                        current_tokens = {
+                            int(t)
+                            for t in (getattr(group, "tokens", None) or [])
+                        }
+                    except Exception:
+                        current_tokens = set()
+                    snapshot_tokens = snapshot.get(group.group_key)
+                    if snapshot_tokens is None:
+                        count = len(current_tokens)
+                        if not count:
+                            count = self._group_connection_count(group)
+                        new_waiting += count
+                    else:
+                        new_waiting += len(
+                            current_tokens - set(snapshot_tokens)
+                        )
+
                 msg = "Gatekeeper bypassed — every app can connect without asking"
                 if released:
                     msg += (
-                        f" ({released} waiting request"
+                        f" ({released} waiting connection"
                         f"{'s' if released != 1 else ''} allowed once)"
                     )
-                self.show_toast(msg, None, 7000)
-            else:
+                if failed:
+                    detail = errors[0] if errors else "unknown error"
+                    msg += (
+                        f". {failed} waiting connection"
+                        f"{'s' if failed != 1 else ''} could not be allowed once: "
+                        f"{detail}"
+                    )
+                if new_waiting:
+                    msg += (
+                        f". {new_waiting} new waiting connection"
+                        f"{'s' if new_waiting != 1 else ''} arrived during the "
+                        "switch and was left for you to decide"
+                    )
+                self._on_status_changed(self._status)
                 self.show_toast(
-                    f"Couldn't bypass Gatekeeper: {res.error or 'unknown error'}",
-                    None,
-                    7000,
+                    msg, None, 10000 if (failed or new_waiting) else 7000
                 )
+            finally:
+                self._end_bypass_transition()
 
-        self.controller.set_interception_async(False, bypass_done)
+        self._begin_bypass_transition()
+        try:
+            self.controller.set_interception_async(False, bypass_done)
+        except Exception as exc:
+            self._end_bypass_transition()
+            self._on_status_changed(self._status)
+            self.show_toast(
+                f"Couldn't bypass Gatekeeper: {exc}", None, 7000
+            )
 
     def request_protection_state(self, turn_on: bool) -> None:
         if turn_on:
@@ -571,43 +749,104 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _refresh_tray_and_title(self) -> None:
         groups = self._pending_groups_count
-        protected = bool(self._status.get("connected")) and bool(
-            self._status.get("firewall_running")
-        )
+        state = self._protection_state()
+        protected = state == "protected"
         icon = icons.tray_icon(groups, protected=protected)
+        if state == "protected":
+            status_text = "Protection is on"
+        elif state == "bypassed":
+            status_text = "Bypassed — not checking"
+        else:
+            status_text = "Protection off — not connected"
         if groups:
             unit = "decision" if groups == 1 else "decisions"
             title = f"(!) Gatekeeper — {groups} {unit} waiting"
-            tooltip = f"(!) Gatekeeper — {groups} {unit} waiting"
-        elif protected:
+            if state == "bypassed":
+                title += " — Bypassed — not checking"
+            elif state == "disconnected":
+                title += " — Protection off — not connected"
+            tooltip = title
+        elif state == "protected":
             title = "Gatekeeper — Protection on"
-            tooltip = "Gatekeeper — Protection on"
+            tooltip = title
+        elif state == "bypassed":
+            title = "Gatekeeper — Bypassed — not checking"
+            tooltip = title
         else:
             title = "Gatekeeper — Protection off"
-            tooltip = "Gatekeeper — Protection off"
+            tooltip = title
         self.setWindowTitle(title)
         self.setWindowIcon(icon)
         self.tray.setIcon(icon)
         self.tray.setToolTip(tooltip)
-        self.tray_status_action.setText(
-            "Protection is on" if protected else "Protection is off"
-        )
+        self.tray_status_action.setText(status_text)
         if hasattr(self, "tray_bypass_action"):
-            connected = bool(self._status.get("connected"))
-            self.tray_bypass_action.setEnabled(connected)
             self.tray_bypass_action.setText(
                 "Restore protection"
-                if (connected and not bool(self._status.get("firewall_running")))
+                if state == "bypassed"
                 else "Bypass Gatekeeper (allow everything)"
             )
+        self._sync_bypass_controls()
         self.tray_decide_action.setVisible(groups > 0)
         if groups:
             self.tray_decide_action.setText(f"Decide waiting requests ({groups})…")
 
+    @staticmethod
+    def _fallback_notification_text(args: list, fallback=None) -> tuple[str, str]:
+        if fallback is not None:
+            try:
+                title, body = fallback
+                return str(title), str(body)
+            except Exception:
+                pass
+        separator = None
+        try:
+            separator = args.index("--")
+        except (AttributeError, ValueError):
+            separator = None
+        if separator is not None:
+            tail = [str(part) for part in args[separator + 1 :]]
+            if len(tail) >= 2:
+                return tail[0], tail[1]
+            if len(tail) == 1:
+                return tail[0], ""
+        if len(args) >= 2:
+            return str(args[-2]), str(args[-1])
+        if len(args) == 1:
+            return str(args[0]), ""
+        return "Gatekeeper — decision waiting", ""
+
     def _notify_pending_groups(self, new_groups: list, total_groups: int, frozen: int) -> None:
         if QApplication.platformName() == "offscreen":
             return
-        if len(new_groups) == 1:
+        is_summary = len(new_groups) != 1
+        if is_summary:
+            try:
+                current_keys = {
+                    g.group_key for g in self.controller.pending_groups()
+                }
+            except Exception:
+                current_keys = set()
+            if not current_keys:
+                current_keys = {g.group_key for g in new_groups}
+            close_ids: list[int] = []
+            with self._notification_lock:
+                self._summary_group_keys = set(current_keys)
+                # The summary now speaks for all waiting groups; do not leave
+                # older per-group pointers beside it.
+                for key in list(
+                    set(self._notification_generations)
+                    | set(self._active_notifications)
+                ):
+                    if key == _SUMMARY_NOTIFICATION_KEY or key not in current_keys:
+                        continue
+                    self._notification_generations.pop(key, None)
+                    nid = self._active_notifications.pop(key, None)
+                    if nid is not None:
+                        close_ids.append(int(nid))
+            for nid in close_ids:
+                self._close_notification_async(nid)
+        if not is_summary:
             group = new_groups[0]
             conn = group.representative.connection
             path = str(getattr(conn, "process_path", "") or "")
@@ -639,7 +878,7 @@ class MainWindow(QtWidgets.QMainWindow):
             )
         title = "Gatekeeper — decision waiting"
         icon_path = icons.notification_icon_path()
-        group_key = new_groups[0].group_key if len(new_groups) == 1 else ("__summary__",)
+        group_key = new_groups[0].group_key if not is_summary else _SUMMARY_NOTIFICATION_KEY
         if shutil.which("notify-send"):
             args = ["notify-send", "-u", "critical", "-t", "0", "-a", "Gatekeeper"]
             if icon_path:
@@ -649,61 +888,160 @@ class MainWindow(QtWidgets.QMainWindow):
             if shutil.which("stdbuf"):
                 args = ["stdbuf", "-oL"] + args
             try:
-                self._spawn_notification(args, group_key)
+                self._spawn_notification(args, group_key, (title, body))
                 return
-            except OSError:
-                pass
+            except Exception as exc:
+                LOG.debug("notification spawn failed, using tray: %s", exc)
         self.tray.showMessage(title, body, icons.tray_icon(1, True), 0)
 
-    def _spawn_notification(self, args: list, group_key) -> None:
+    def _spawn_notification(self, args: list, group_key, fallback=None) -> None:
         """Run notify-send, remember its id, and take action clicks off-thread."""
+        title, body = self._fallback_notification_text(args, fallback)
+        with self._notification_lock:
+            self._notification_seq += 1
+            generation = self._notification_seq
+            self._notification_generations[group_key] = generation
+            old_nid = self._active_notifications.pop(group_key, None)
+        if old_nid is not None:
+            self._close_notification_async(old_nid)
+
         def worker():
+            proc = None
             try:
-                proc = subprocess.Popen(
-                    args,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL,
-                    text=True,
-                    bufsize=1,
-                )
-            except OSError:
-                return
-            nid = None
-            try:
-                first = (proc.stdout.readline() or "").strip() if proc.stdout else ""
                 try:
-                    nid = int(first)
-                except (TypeError, ValueError):
-                    nid = None
-                if nid is not None and group_key is not None:
-                    with self._notification_lock:
-                        self._active_notifications[group_key] = nid
-                action = ""
-                if proc.stdout is not None:
-                    for line in proc.stdout:
-                        line = line.strip()
-                        if line:
-                            action = line
-                try:
-                    proc.wait(timeout=1)
-                except Exception:
-                    pass
-                with self._notification_lock:
-                    if group_key is not None and self._active_notifications.get(group_key) == nid:
-                        self._active_notifications.pop(group_key, None)
-                if action and nid is not None:
+                    proc = subprocess.Popen(
+                        args,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL,
+                        text=True,
+                        bufsize=1,
+                    )
+                except Exception as exc:
+                    LOG.debug("notify-send could not start: %s", exc)
                     try:
-                        self.notification_activated.emit(group_key)
+                        self.notification_spawn_failed.emit(
+                            group_key, generation, (title, body)
+                        )
                     except RuntimeError:
                         pass
-            finally:
+                    return
+                nid = None
                 try:
-                    if proc.poll() is None:
-                        proc.terminate()
-                except Exception:
-                    pass
+                    first = (
+                        (proc.stdout.readline() or "").strip()
+                        if proc.stdout
+                        else ""
+                    )
+                    try:
+                        nid = int(first)
+                    except (TypeError, ValueError):
+                        nid = None
+                    is_current = False
+                    if nid is not None:
+                        with self._notification_lock:
+                            is_current = (
+                                self._notification_generations.get(group_key)
+                                == generation
+                            )
+                            if is_current:
+                                self._active_notifications[group_key] = nid
+                        if not is_current:
+                            # A resolved/cancelled/superseded notification's id
+                            # arrived late: close it right away and never store it.
+                            self._close_notification_id(nid)
+                    else:
+                        with self._notification_lock:
+                            is_current = (
+                                self._notification_generations.get(group_key)
+                                == generation
+                            )
+                    action = ""
+                    if proc.stdout is not None:
+                        for line in proc.stdout:
+                            line = line.strip()
+                            if line:
+                                action = line
+                    try:
+                        proc.wait(timeout=1)
+                    except Exception:
+                        pass
+                    with self._notification_lock:
+                        still_current = (
+                            self._notification_generations.get(group_key)
+                            == generation
+                        )
+                        if (
+                            still_current
+                            and nid is not None
+                            and self._active_notifications.get(group_key) == nid
+                        ):
+                            self._active_notifications.pop(group_key, None)
+                    if still_current:
+                        if action and nid is not None:
+                            try:
+                                self.notification_activated.emit(group_key)
+                            except RuntimeError:
+                                pass
+                        try:
+                            self.notification_closed.emit(
+                                group_key,
+                                generation,
+                                bool(action and nid is not None),
+                            )
+                        except RuntimeError:
+                            pass
+                finally:
+                    try:
+                        if proc.poll() is None:
+                            proc.terminate()
+                    except Exception:
+                        pass
+            except Exception:
+                LOG.exception("notification worker failed")
 
-        threading.Thread(target=worker, daemon=True).start()
+        def start_worker():
+            threading.Thread(
+                target=worker, daemon=True, name="gatekeeper-notify-send"
+            ).start()
+
+        try:
+            start_worker()
+        except Exception:
+            self._on_notification_spawn_failed(
+                group_key, generation, (title, body)
+            )
+
+    def _on_notification_spawn_failed(self, group_key, generation, fallback) -> None:
+        with self._notification_lock:
+            if self._notification_generations.get(group_key) != generation:
+                return
+            self._notification_generations.pop(group_key, None)
+            if group_key == _SUMMARY_NOTIFICATION_KEY:
+                self._summary_group_keys = set()
+        title, body = self._fallback_notification_text([], fallback)
+        try:
+            self.tray.showMessage(title, body, icons.tray_icon(1, True), 0)
+        except Exception:
+            LOG.exception("tray notification fallback failed")
+
+    def _on_notification_closed(self, group_key, generation, had_action) -> None:
+        if group_key != _SUMMARY_NOTIFICATION_KEY:
+            return
+        with self._notification_lock:
+            if self._notification_generations.get(group_key) != generation:
+                return
+            self._notification_generations.pop(group_key, None)
+            self._active_notifications.pop(group_key, None)
+            self._summary_group_keys = set()
+        # The summary pointer is gone. Clear its coverage so any remaining
+        # waiting groups can be re-notified on the next change or mask refresh.
+        try:
+            current_keys = {
+                g.group_key for g in self.controller.pending_groups()
+            }
+        except Exception:
+            current_keys = set()
+        self._notified_groups.difference_update(current_keys)
 
     def _close_notification_id(self, nid: int) -> None:
         if shutil.which("gdbus"):
@@ -715,10 +1053,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 str(int(nid)),
             ]
             try:
-                subprocess.run(
-                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2
+                res = subprocess.run(
+                    cmd,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2,
                 )
-                return
+                if res.returncode == 0:
+                    return
             except Exception:
                 pass
         try:
@@ -737,23 +1079,80 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:
             pass
 
+    def _close_notification_async(self, nid: int) -> None:
+        if nid is None:
+            return
+        try:
+            threading.Thread(
+                target=self._close_notification_id,
+                args=(int(nid),),
+                daemon=True,
+                name="gatekeeper-close-notification",
+            ).start()
+        except Exception:
+            LOG.debug("could not start notification close thread", exc_info=True)
+
     def _close_stale_notifications(self, current_keys: set) -> None:
+        current_keys = set(current_keys)
+        stale_ids: list[int] = []
         with self._notification_lock:
-            stale = [
-                (key, nid)
-                for key, nid in self._active_notifications.items()
-                if key not in current_keys
-            ]
-            for key, _nid in stale:
-                self._active_notifications.pop(key, None)
-        for _key, nid in stale:
-            self._close_notification_id(nid)
+            for key in list(
+                set(self._notification_generations)
+                | set(self._active_notifications)
+            ):
+                if key == _SUMMARY_NOTIFICATION_KEY:
+                    continue
+                if key not in current_keys:
+                    self._notification_generations.pop(key, None)
+                    nid = self._active_notifications.pop(key, None)
+                    if nid is not None:
+                        stale_ids.append(int(nid))
+            has_summary = (
+                _SUMMARY_NOTIFICATION_KEY in self._notification_generations
+                or _SUMMARY_NOTIFICATION_KEY in self._active_notifications
+            )
+            summary_valid = bool(
+                has_summary
+                and len(current_keys) > 1
+                and self._summary_group_keys == current_keys
+            )
+            if has_summary and not summary_valid:
+                self._notification_generations.pop(
+                    _SUMMARY_NOTIFICATION_KEY, None
+                )
+                nid = self._active_notifications.pop(
+                    _SUMMARY_NOTIFICATION_KEY, None
+                )
+                if nid is not None:
+                    stale_ids.append(int(nid))
+                self._summary_group_keys = set()
+                # Closing/replacing a multi-group summary frees its groups to
+                # be re-notified (individually or as a fresh summary).
+                self._notified_groups.difference_update(current_keys)
+            self._notified_groups.intersection_update(current_keys)
+        for nid in stale_ids:
+            self._close_notification_async(nid)
 
     def _close_all_notifications(self) -> None:
         self._close_stale_notifications(set())
+        with self._notification_lock:
+            self._summary_group_keys = set()
 
     def _on_notification_activated(self, group_key) -> None:
         self.open_window(go_activity=True)
+        if group_key is None or group_key == _SUMMARY_NOTIFICATION_KEY:
+            # Tray fallbacks and multi-group summaries open the waiting queue
+            # on Activity, never an arbitrary group's decision dialog.
+            return
+        try:
+            current_keys = {
+                g.group_key for g in self.controller.pending_groups()
+            }
+        except Exception:
+            current_keys = set()
+        if group_key not in current_keys:
+            # Stale action click: focus Activity only, never open another one.
+            return
         self.activity_page.open_decision_dialog(group_key)
 
     def _on_tray_activated(self, reason) -> None:
