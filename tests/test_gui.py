@@ -1071,3 +1071,348 @@ class SpeedAndScrollTests(_GuiTestBase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NewUiRequestTests(_GuiTestBase):
+    def _inject(self, conns):
+        now = time.time()
+        snap = nm.Snapshot(
+            timestamp=now,
+            hostname="testhost",
+            ifaces=["eth0"],
+            rx_bps=0.0,
+            tx_bps=0.0,
+            rx_total=0,
+            tx_total=0,
+            osn_status="ON (daemon+UI)",
+            connections=conns,
+            last_activity=now,
+            pending_lookups=0,
+        )
+        self.controller._on_snapshot(snap)
+        _pump(self.app, 180)
+
+    def test_activity_apps_are_a_collapsible_tree(self):
+        self.window.controller.worker.stop()
+        _pump(self.app, 100)
+        ff1 = _make_view(
+            key_suffix="tree-ff1",
+            app_path="/usr/lib/firefox/firefox",
+            app_name="Firefox",
+            remote_host="93.184.216.34",
+            local_port=51001,
+        )
+        ff2 = _make_view(
+            key_suffix="tree-ff2",
+            app_path="/usr/lib/firefox/firefox",
+            app_name="Firefox",
+            remote_host="93.184.216.35",
+            local_port=51002,
+        )
+        kr = _make_view(
+            key_suffix="tree-kr",
+            app_path="/usr/bin/krunner",
+            app_name="KRunner",
+            remote_host="93.184.216.36",
+            local_port=51003,
+        )
+        self._inject([ff1, ff2, kr])
+        page = self.window.activity_page
+        headers = page.conn_holder.findChildren(QtWidgets.QFrame, "AppTreeHeader")
+        self.assertEqual(len(headers), 2)
+        self.assertEqual(sorted(h.group_key for h in headers), [
+            "app:/usr/bin/krunner",
+            "app:/usr/lib/firefox/firefox",
+        ])
+        # Connections are still present, but grouped and collapsed by default.
+        rows = page.conn_holder.findChildren(QtWidgets.QFrame, "ConnectionRow")
+        self.assertEqual(len(rows), 3)
+        self.assertFalse(any(r.isVisible() for r in rows))
+        ff_header = next(h for h in headers if "firefox" in h.group_key)
+        ff_header.toggled.emit(ff_header.group_key)
+        _pump(self.app, 100)
+        rows = page.conn_holder.findChildren(QtWidgets.QFrame, "ConnectionRow")
+        visible = [r for r in rows if r.isVisible()]
+        self.assertEqual(len(visible), 2)
+        self.assertTrue(all("Firefox" in r.view.app_name for r in visible))
+        # Expand all / collapse all controls.
+        page.expand_all_btn.click()
+        _pump(self.app, 80)
+        rows = page.conn_holder.findChildren(QtWidgets.QFrame, "ConnectionRow")
+        self.assertTrue(all(r.isVisible() for r in rows))
+        page.collapse_all_btn.click()
+        _pump(self.app, 80)
+        rows = page.conn_holder.findChildren(QtWidgets.QFrame, "ConnectionRow")
+        self.assertFalse(any(r.isVisible() for r in rows))
+
+    def test_apps_page_exposes_inline_tree_children(self):
+        self.window.controller.worker.stop()
+        _pump(self.app, 100)
+        ff = _make_view(
+            key_suffix="apps-tree-ff",
+            app_path="/usr/lib/firefox/firefox",
+            app_name="Firefox",
+            remote_host="93.184.216.34",
+            local_port=51100,
+        )
+        self._inject([ff])
+        self.window._select_page(1)
+        _pump(self.app, 120)
+        page = self.window.apps_page
+        cards = page.findChildren(QtWidgets.QFrame, "AppCard")
+        card = next(c for c in cards if c.app_data["name"] == "Firefox")
+        self.assertIsInstance(card.expand_button, QtWidgets.QToolButton)
+        self.assertFalse(card.expanded)
+        children = page.findChildren(QtWidgets.QWidget, "AppTreeChildren")
+        self.assertTrue(children)
+        self.assertTrue(all(not c.isVisible() for c in children))
+        card.expand_button.click()
+        _pump(self.app, 120)
+        cards = page.findChildren(QtWidgets.QFrame, "AppCard")
+        card = next(c for c in cards if c.app_data["name"] == "Firefox")
+        self.assertTrue(card.expanded)
+        children = page.findChildren(QtWidgets.QWidget, "AppTreeChildren")
+        self.assertTrue(any(c.isVisible() for c in children))
+        labels = [
+            lbl.text()
+            for c in children
+            for lbl in c.findChildren(QtWidgets.QLabel)
+        ]
+        self.assertTrue(any("Example Corp" in t for t in labels))
+
+    def test_clicking_alert_opens_allow_block_dialog_and_clears_alert(self):
+        daemon = self.connect_daemon()
+        fut = daemon.send_askrule(make_connection("firefox", "example.com"))
+        _wait_until(self.app, lambda: len(self.controller.pending) == 1)
+        _pump(self.app, 140)
+        page = self.window.activity_page
+        card = page._pending_cards[0]
+        card.activated.emit()
+        _pump(self.app, 100)
+        dialog = page._decision_dialog
+        self.assertIsNotNone(dialog)
+        self.assertTrue(dialog.isVisible())
+        buttons = {b.text(): b for b in dialog.findChildren(QtWidgets.QPushButton)}
+        self.assertIn("Allow once", buttons)
+        self.assertIn("Always allow", buttons)
+        self.assertIn("Block", buttons)
+        self.assertIn("Keep waiting", buttons)
+        buttons["Always allow"].click()
+        # Alert disappears immediately, without waiting for the daemon RPC.
+        self.assertEqual(self.controller.pending, [])
+        self.assertEqual(page._pending_cards, [])
+        self.assertFalse(page.pending_banner.isVisible())
+        rule = fut.result(timeout=4)
+        self.assertEqual(rule.action, ACTION_ALLOW)
+        self.assertEqual(rule.duration, DURATION_ALWAYS)
+        _wait_until(
+            self.app,
+            lambda: any(r.name == rule.name for r in self.controller.rules),
+        )
+
+    def test_pending_banner_click_opens_decision_dialog(self):
+        daemon = self.connect_daemon()
+        fut = daemon.send_askrule(make_connection("firefox", "example.org"))
+        _wait_until(self.app, lambda: len(self.controller.pending) == 1)
+        _pump(self.app, 120)
+        page = self.window.activity_page
+        page.pending_banner.clicked.emit()
+        _pump(self.app, 80)
+        dialog = page._decision_dialog
+        self.assertIsNotNone(dialog)
+        buttons = {b.text(): b for b in dialog.findChildren(QtWidgets.QPushButton)}
+        buttons["Block"].click()
+        self.assertEqual(page._pending_cards, [])
+        rule = fut.result(timeout=4)
+        self.assertEqual(rule.action, "deny")
+        self.assertEqual(rule.duration, DURATION_ALWAYS)
+
+    def test_block_major_server_checkboxes_create_visible_rules(self):
+        daemon = self.connect_daemon()
+        self.window._select_page(3)
+        _pump(self.app, 120)
+        settings = self.window.settings_page
+        self.assertIn("google", settings.service_checks)
+        self.assertFalse(settings.service_checks["google"].isChecked())
+        settings.service_checks["google"].click()
+        _wait_until(
+            self.app,
+            lambda: any(r.name == "block-major-google" for r in self.controller.rules),
+        )
+        rule = next(r for r in self.controller.rules if r.name == "block-major-google")
+        self.assertEqual(rule.action, "deny")
+        self.assertEqual(rule.duration, DURATION_ALWAYS)
+        self.assertTrue(rule.enabled)
+        self.assertEqual(rule.operator.operand, "dest.host")
+        self.assertEqual(rule.operator.type, "regexp")
+        self.assertIn(r"google\.com", rule.operator.data)
+        self.assertIn(r"youtube\.com", rule.operator.data)
+        _wait_until(self.app, lambda: "block-major-google" in daemon.rules_snapshot())
+        _wait_until(self.app, lambda: settings.service_checks["google"].isChecked())
+        # It is a normal visible permission, phrased for all apps.
+        self.window._select_page(2)
+        _pump(self.app, 120)
+        labels = [
+            lbl.text()
+            for lbl in self.window.permissions_page.findChildren(QtWidgets.QLabel)
+        ]
+        self.assertTrue(
+            any("All apps are blocked from Google & YouTube" in t for t in labels)
+        )
+        # Unchecking removes it again.
+        self.window._select_page(3)
+        _pump(self.app, 100)
+        settings = self.window.settings_page
+        settings.service_checks["google"].click()
+        _wait_until(
+            self.app,
+            lambda: all(r.name != "block-major-google" for r in self.controller.rules),
+        )
+        _wait_until(self.app, lambda: "block-major-google" not in daemon.rules_snapshot())
+        self.assertFalse(settings.service_checks["google"].isChecked())
+
+    def test_bypass_button_releases_pending_and_restores_protection(self):
+        daemon = self.connect_daemon()
+        fut = daemon.send_askrule(make_connection("firefox", "example.com"))
+        _wait_until(self.app, lambda: len(self.controller.pending) == 1)
+        _pump(self.app, 120)
+        before_rules = sorted(r.name for r in self.controller.rules)
+        self.assertTrue(self.window.bypass_btn.isEnabled())
+        self.assertEqual(self.window.bypass_btn.text(), "Bypass Gatekeeper")
+        self.window.bypass_btn.click()
+        rule = fut.result(timeout=4)
+        self.assertEqual(rule.action, "allow")
+        self.assertEqual(rule.duration, "once")
+        _wait_until(
+            self.app,
+            lambda: not self.controller.protected
+            and "Gatekeeper bypassed" in self.window.toast.label.text(),
+        )
+        self.assertEqual(self.controller.pending, [])
+        self.assertEqual(sorted(r.name for r in self.controller.rules), before_rules)
+        self.assertTrue(self.window.bypass_btn.isChecked())
+        self.assertEqual(
+            self.window.bypass_btn.text(), "Bypass on — restore protection"
+        )
+        self.assertEqual(self.window.windowTitle(), "Gatekeeper — Protection off")
+        # The Settings button is the same one-click bypass toggle.
+        self.window._select_page(3)
+        _pump(self.app, 120)
+        settings = self.window.settings_page
+        self.assertEqual(settings.toggle_btn.text(), "Restore protection")
+        settings.toggle_btn.click()
+        _wait_until(self.app, lambda: self.controller.protected)
+        _pump(self.app, 120)
+        self.assertFalse(self.window.bypass_btn.isChecked())
+        self.assertEqual(self.window.bypass_btn.text(), "Bypass Gatekeeper")
+        self.assertEqual(
+            settings.toggle_btn.text(), "Bypass Gatekeeper (allow everything)"
+        )
+        self.assertEqual(self.window.windowTitle(), "Gatekeeper — Protection on")
+
+
+class AppTreeConnectionControlsTests(_GuiTestBase):
+    def test_app_tree_connection_block_unblock_and_permission_toggle(self):
+        daemon = self.connect_daemon()
+        self.window.controller.worker.stop()
+        _pump(self.app, 120)
+        view = _make_view(
+            key_suffix="tree-block",
+            app_path="/usr/lib/firefox/firefox",
+            app_name="Firefox",
+            remote_host="93.184.216.34",
+            remote_port=443,
+            proto="tcp",
+            process_pid=4242,
+        )
+        now = time.time()
+        snap = nm.Snapshot(
+            timestamp=now,
+            hostname="testhost",
+            ifaces=["eth0"],
+            rx_bps=0.0,
+            tx_bps=0.0,
+            rx_total=0,
+            tx_total=0,
+            osn_status="ON (daemon+UI)",
+            connections=[view],
+            last_activity=now,
+            pending_lookups=0,
+        )
+        self.controller._on_snapshot(snap)
+        _pump(self.app, 160)
+        self.window._select_page(1)
+        _pump(self.app, 120)
+        page = self.window.apps_page
+        card = next(
+            c
+            for c in page.findChildren(QtWidgets.QFrame, "AppCard")
+            if c.app_data["name"] == "Firefox"
+        )
+        card.expand_button.click()
+        _pump(self.app, 140)
+        children = page.findChildren(QtWidgets.QWidget, "AppTreeChildren")
+        checks = [
+            cb for c in children for cb in c.findChildren(QtWidgets.QCheckBox)
+        ]
+        block_check = next(cb for cb in checks if cb.text() == "Block")
+        self.assertFalse(block_check.isChecked())
+        block_check.click()
+        _wait_until(
+            self.app,
+            lambda: any(
+                r.name.startswith("deny-always-list-93-184-216-34-443-tcp")
+                for r in self.controller.rules
+            ),
+        )
+        new_rule = next(
+            r
+            for r in self.controller.rules
+            if r.name.startswith("deny-always-list-93-184-216-34-443-tcp")
+        )
+        self.assertEqual(new_rule.action, "deny")
+        self.assertEqual(new_rule.duration, DURATION_ALWAYS)
+        _wait_until(self.app, lambda: new_rule.name in daemon.rules_snapshot())
+        _pump(self.app, 140)
+        children = page.findChildren(QtWidgets.QWidget, "AppTreeChildren")
+        checks = [
+            cb for c in children for cb in c.findChildren(QtWidgets.QCheckBox)
+        ]
+        block_check = next(cb for cb in checks if cb.text() == "Block")
+        self.assertTrue(block_check.isChecked())
+        # Unticking removes the connection block again.
+        block_check.click()
+        _wait_until(
+            self.app,
+            lambda: all(r.name != new_rule.name for r in self.controller.rules),
+        )
+        _wait_until(self.app, lambda: new_rule.name not in daemon.rules_snapshot())
+        _pump(self.app, 140)
+        children = page.findChildren(QtWidgets.QWidget, "AppTreeChildren")
+        checks = [
+            cb for c in children for cb in c.findChildren(QtWidgets.QCheckBox)
+        ]
+        block_check = next(cb for cb in checks if cb.text() == "Block")
+        self.assertFalse(block_check.isChecked())
+        # Permission rows inside the tree also have an on/off checkbox.
+        on_check = next((cb for cb in checks if cb.text() == "On"), None)
+        self.assertIsNotNone(on_check)
+        on_check.click()
+        _wait_until(
+            self.app,
+            lambda: next(r for r in self.controller.rules if r.name == "allow-firefox").enabled
+            is False,
+        )
+        _pump(self.app, 140)
+        children = page.findChildren(QtWidgets.QWidget, "AppTreeChildren")
+        checks = [
+            cb for c in children for cb in c.findChildren(QtWidgets.QCheckBox)
+        ]
+        on_check = next(cb for cb in checks if cb.text() == "On")
+        self.assertFalse(on_check.isChecked())
+        on_check.click()
+        _wait_until(
+            self.app,
+            lambda: next(r for r in self.controller.rules if r.name == "allow-firefox").enabled
+            is True,
+        )

@@ -263,8 +263,8 @@ QToolTip {
     background-color: ${card_bg};
     color: ${text};
     border: 1px solid ${border};
-    border-radius: 10px;
-    padding: 12px;
+    border-radius: 8px;
+    padding: 4px 8px;
 }
 #AppCard:hover {
     background-color: ${card_hover_bg};
@@ -447,6 +447,34 @@ QLabel[group="session"], QPushButton[group="session"], QToolButton[group="sessio
     border: 2px solid ${highlight};
 }
 #FilterChip:disabled {
+    background-color: ${disabled_bg};
+    color: ${disabled_text};
+    border-color: ${border};
+}
+#CompactChip {
+    background-color: ${base};
+    color: ${text};
+    border: 1px solid ${border_strong};
+    border-radius: 10px;
+    padding: 2px 8px;
+}
+#CompactChip:hover {
+    background-color: ${hover_bg};
+    border-color: ${highlight};
+}
+#CompactChip:checked {
+    background-color: ${checked_bg};
+    border: 1px solid ${checked_border};
+    color: ${window_text};
+    font-weight: bold;
+}
+#CompactChip:checked:hover {
+    background-color: ${checked_hover_bg};
+}
+#CompactChip:focus {
+    border: 2px solid ${highlight};
+}
+#CompactChip:disabled {
     background-color: ${disabled_bg};
     color: ${disabled_text};
     border-color: ${border};
@@ -850,14 +878,33 @@ QStackedWidget {
     border: 1px solid ${border};
     border-radius: 8px;
 }
-#ConnectionRow, #PermissionRow {
+#ConnectionRow, #AppTreeHeader, #PermissionRow {
     background-color: ${card_bg};
     border: 1px solid ${border};
     border-radius: 8px;
 }
-#ConnectionRow:hover, #PermissionRow:hover {
+#ConnectionRow:hover, #AppTreeHeader:hover, #PermissionRow:hover {
     background-color: ${card_hover_bg};
     border-color: ${highlight};
+}
+#AppTreeHeader #TreeChevron {
+    color: ${muted_text};
+    font-weight: bold;
+}
+#AppTreeChildren, #AppChildLabel {
+    background-color: transparent;
+    color: ${muted_text};
+}
+#TreeToggle {
+    color: ${muted_text};
+    border: none;
+    background-color: transparent;
+    font-weight: bold;
+}
+#TreeToggle:hover {
+    color: ${text};
+    background-color: ${hover_bg};
+    border-radius: 4px;
 }
 #ConnectionRow[selected="true"] {
     background-color: ${checked_bg};

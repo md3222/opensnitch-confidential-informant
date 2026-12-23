@@ -6,15 +6,17 @@ import logging
 import os
 import shutil
 import subprocess
+import threading
 import time
 
 from PyQt5 import QtCore, QtWidgets
-from PyQt5.QtCore import Qt
+from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QApplication
 
 from . import icons
 from .appinfo import app_info
 from .controller import GatekeeperController, group_pending
+from ..proto_bridge import DURATION_ONCE
 from .pages import ActivityPage, AppsPage, PermissionsPage, SettingsPage
 from .widgets import (
     AdvancedDialog,
@@ -26,6 +28,8 @@ LOG = logging.getLogger("gatekeeper.ui")
 
 
 class MainWindow(QtWidgets.QMainWindow):
+    notification_activated = pyqtSignal(object)
+
     def __init__(
         self,
         controller: GatekeeperController,
@@ -42,6 +46,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._notified_groups: set = set()
         self._pending_groups_count = 0
         self._status = controller.status
+        self._active_notifications: dict = {}
+        self._notification_lock = threading.Lock()
         self.setWindowTitle("Gatekeeper")
         self.setWindowIcon(icons.tray_icon(0, controller.protected))
         self.resize(1200, 720)
@@ -52,6 +58,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.controller.pending_changed.connect(self._on_pending_changed)
         self.controller.mask_changed.connect(self._on_mask_changed)
         self.controller.alert_received.connect(self._on_alert)
+        self.notification_activated.connect(self._on_notification_activated)
         self._on_status_changed(controller.status)
         self._on_pending_changed(controller.pending, controller.missed)
         self._on_mask_changed(controller.mask)
@@ -84,6 +91,19 @@ class MainWindow(QtWidgets.QMainWindow):
         self.protection_pill.setAutoDefault(False)
         self.protection_pill.clicked.connect(self._on_protection_pill_clicked)
         hl.addWidget(self.protection_pill)
+
+        self.bypass_btn = QtWidgets.QPushButton("Bypass Gatekeeper")
+        self.bypass_btn.setObjectName("FilterChip")
+        self.bypass_btn.setCheckable(True)
+        self.bypass_btn.setAutoDefault(False)
+        self.bypass_btn.setCursor(Qt.PointingHandCursor)
+        self.bypass_btn.setToolTip(
+            "Immediately let all connections through: releases waiting alerts as "
+            "Allow once and pauses OpenSnitch interception until you restore "
+            "protection. Existing permissions are kept."
+        )
+        self.bypass_btn.clicked.connect(self._on_bypass_clicked)
+        hl.addWidget(self.bypass_btn)
         hl.addStretch(1)
 
         self.search = QtWidgets.QLineEdit()
@@ -160,7 +180,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.activity_page = ActivityPage(self.controller, toast_cb)
         self.apps_page = AppsPage(self.controller, toast_cb)
         self.permissions_page = PermissionsPage(self.controller, toast_cb)
-        self.settings_page = SettingsPage(self.controller)
+        self.settings_page = SettingsPage(self.controller, toast_cb)
         self.pages = [
             self.activity_page,
             self.apps_page,
@@ -180,7 +200,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.settings_page.details_requested.connect(self._show_protection_details)
         self.settings_page.show_welcome_requested.connect(lambda: self.show_welcome(force=True))
         self.settings_page.toggle_protection_requested.connect(
-            lambda currently_on: self.request_protection_state(not currently_on)
+            lambda protected_now: self._set_bypass(bool(protected_now))
         )
 
         self._select_page(0, focus=False)
@@ -191,6 +211,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tray_menu = QtWidgets.QMenu()
         self.tray_status_action = self.tray_menu.addAction("Protection is off")
         self.tray_status_action.setEnabled(False)
+        self.tray_bypass_action = self.tray_menu.addAction("Bypass Gatekeeper")
+        self.tray_bypass_action.triggered.connect(self._on_bypass_clicked)
         self.tray_menu.addSeparator()
         open_action = self.tray_menu.addAction("Open Gatekeeper")
         open_action.triggered.connect(lambda: self.open_window(go_activity=True))
@@ -202,6 +224,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tray_quit_action.triggered.connect(self.request_quit)
         self.tray.setContextMenu(self.tray_menu)
         self.tray.activated.connect(self._on_tray_activated)
+        self.tray.messageClicked.connect(
+            lambda: self._on_notification_activated(None)
+        )
         self.tray.show()
 
     # -- navigation / search ----------------------------------------------
@@ -215,8 +240,9 @@ class MainWindow(QtWidgets.QMainWindow):
             self.pages[index].setFocus()
 
     def _open_waiting(self) -> None:
-        self._select_page(0)
         self.open_window(go_activity=True)
+        if self.controller.pending_groups():
+            self.activity_page.open_decision_dialog()
 
     def _on_search_changed(self, text: str) -> None:
         for page in (self.activity_page, self.apps_page, self.permissions_page):
@@ -277,8 +303,28 @@ class MainWindow(QtWidgets.QMainWindow):
         self.protection_pill.setToolTip(tip)
         self.protection_pill.style().unpolish(self.protection_pill)
         self.protection_pill.style().polish(self.protection_pill)
+        if protected:
+            self.bypass_btn.setChecked(False)
+            self.bypass_btn.setText("Bypass Gatekeeper")
+        elif connected:
+            self.bypass_btn.setChecked(True)
+            self.bypass_btn.setText("Bypass on — restore protection")
+        else:
+            self.bypass_btn.setChecked(False)
+            self.bypass_btn.setText("Bypass Gatekeeper")
+        self.bypass_btn.setEnabled(connected)
+        if hasattr(self, "tray_bypass_action"):
+            self.tray_bypass_action.setEnabled(connected)
+            self.tray_bypass_action.setText(
+                "Restore protection"
+                if (connected and not fw)
+                else "Bypass Gatekeeper (allow everything)"
+            )
         self.sidebar_status.setText(
-            "Protection on" if protected else "Protection off — not checking apps"
+            "Protection on" if protected else (
+                "Gatekeeper bypassed — not checking apps" if connected
+                else "Protection off — not checking apps"
+            )
         )
         self.sidebar_status.setObjectName("MutedLabel" if protected else "DangerLabel")
         self.sidebar_status.style().unpolish(self.sidebar_status)
@@ -294,6 +340,76 @@ class MainWindow(QtWidgets.QMainWindow):
             self.request_protection_state(True)
         else:
             self.restart_protection()
+
+    def _on_bypass_clicked(self) -> None:
+        connected = bool(self._status.get("connected"))
+        fw = bool(self._status.get("firewall_running"))
+        if connected and fw:
+            self._set_bypass(True)
+        elif connected and not fw:
+            self._set_bypass(False)
+        else:
+            self._on_status_changed(self._status)
+            self.restart_protection()
+
+    def _set_bypass(self, enabled: bool) -> None:
+        """One-step bypass: allow waiting requests once and pause interception."""
+        if not enabled:
+            if not bool(self._status.get("connected")):
+                self.restart_protection()
+                return
+
+            def restore_done(res):
+                self._on_status_changed(self._status)
+                if res.ok:
+                    self.show_toast(
+                        "Protection restored — Gatekeeper is checking connections again",
+                        None,
+                        5000,
+                    )
+                else:
+                    self.show_toast(
+                        f"Couldn't restore protection: {res.error or 'unknown error'}",
+                        None,
+                        7000,
+                    )
+
+            self.controller.set_interception_async(True, restore_done)
+            return
+        if not bool(self._status.get("connected")):
+            self._on_status_changed(self._status)
+            self.show_toast(
+                "Gatekeeper is not connected to OpenSnitch's protection service",
+                None,
+                6000,
+            )
+            return
+        released = 0
+        for group in list(self.controller.pending_groups()):
+            res = self.controller.resolve_pending(
+                group.tokens, "allow", DURATION_ONCE, scope="app"
+            )
+            if res.ok:
+                released += 1
+
+        def bypass_done(res):
+            self._on_status_changed(self._status)
+            if res.ok:
+                msg = "Gatekeeper bypassed — every app can connect without asking"
+                if released:
+                    msg += (
+                        f" ({released} waiting request"
+                        f"{'s' if released != 1 else ''} allowed once)"
+                    )
+                self.show_toast(msg, None, 7000)
+            else:
+                self.show_toast(
+                    f"Couldn't bypass Gatekeeper: {res.error or 'unknown error'}",
+                    None,
+                    7000,
+                )
+
+        self.controller.set_interception_async(False, bypass_done)
 
     def request_protection_state(self, turn_on: bool) -> None:
         if turn_on:
@@ -444,6 +560,7 @@ class MainWindow(QtWidgets.QMainWindow):
         groups = group_pending(pending)
         self._pending_groups_count = len(groups)
         current_keys = {g.group_key for g in groups}
+        self._close_stale_notifications(current_keys)
         new_groups = [g for g in groups if g.group_key not in self._notified_groups]
         self._notified_groups = current_keys
         self._refresh_tray_and_title()
@@ -475,6 +592,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tray_status_action.setText(
             "Protection is on" if protected else "Protection is off"
         )
+        if hasattr(self, "tray_bypass_action"):
+            connected = bool(self._status.get("connected"))
+            self.tray_bypass_action.setEnabled(connected)
+            self.tray_bypass_action.setText(
+                "Restore protection"
+                if (connected and not bool(self._status.get("firewall_running")))
+                else "Bypass Gatekeeper (allow everything)"
+            )
         self.tray_decide_action.setVisible(groups > 0)
         if groups:
             self.tray_decide_action.setText(f"Decide waiting requests ({groups})…")
@@ -488,7 +613,7 @@ class MainWindow(QtWidgets.QMainWindow):
             path = str(getattr(conn, "process_path", "") or "")
             args = list(getattr(conn, "process_args", []) or [])
             info = app_info(path, args) if path else None
-            app_name = info.name if info else "An app"
+            app_name = info.name if info else "Background process"
             if self.controller.mask:
                 dest = "Hidden destination"
             else:
@@ -514,21 +639,122 @@ class MainWindow(QtWidgets.QMainWindow):
             )
         title = "Gatekeeper — decision waiting"
         icon_path = icons.notification_icon_path()
+        group_key = new_groups[0].group_key if len(new_groups) == 1 else ("__summary__",)
         if shutil.which("notify-send"):
             args = ["notify-send", "-u", "critical", "-t", "0", "-a", "Gatekeeper"]
             if icon_path:
                 args.extend(["-i", str(icon_path)])
+            args.extend(["-p", "-A", "default=Review and decide"])
             args.extend(["--", title, body])
+            if shutil.which("stdbuf"):
+                args = ["stdbuf", "-oL"] + args
             try:
-                subprocess.Popen(
-                    args,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
+                self._spawn_notification(args, group_key)
                 return
             except OSError:
                 pass
         self.tray.showMessage(title, body, icons.tray_icon(1, True), 0)
+
+    def _spawn_notification(self, args: list, group_key) -> None:
+        """Run notify-send, remember its id, and take action clicks off-thread."""
+        def worker():
+            try:
+                proc = subprocess.Popen(
+                    args,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+            except OSError:
+                return
+            nid = None
+            try:
+                first = (proc.stdout.readline() or "").strip() if proc.stdout else ""
+                try:
+                    nid = int(first)
+                except (TypeError, ValueError):
+                    nid = None
+                if nid is not None and group_key is not None:
+                    with self._notification_lock:
+                        self._active_notifications[group_key] = nid
+                action = ""
+                if proc.stdout is not None:
+                    for line in proc.stdout:
+                        line = line.strip()
+                        if line:
+                            action = line
+                try:
+                    proc.wait(timeout=1)
+                except Exception:
+                    pass
+                with self._notification_lock:
+                    if group_key is not None and self._active_notifications.get(group_key) == nid:
+                        self._active_notifications.pop(group_key, None)
+                if action and nid is not None:
+                    try:
+                        self.notification_activated.emit(group_key)
+                    except RuntimeError:
+                        pass
+            finally:
+                try:
+                    if proc.poll() is None:
+                        proc.terminate()
+                except Exception:
+                    pass
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _close_notification_id(self, nid: int) -> None:
+        if shutil.which("gdbus"):
+            cmd = [
+                "gdbus", "call", "--session",
+                "--dest", "org.freedesktop.Notifications",
+                "--object-path", "/org/freedesktop/Notifications",
+                "--method", "org.freedesktop.Notifications.CloseNotification",
+                str(int(nid)),
+            ]
+            try:
+                subprocess.run(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2
+                )
+                return
+            except Exception:
+                pass
+        try:
+            subprocess.run(
+                [
+                    "dbus-send", "--session", "--type=method_call",
+                    "--dest=org.freedesktop.Notifications",
+                    "/org/freedesktop/Notifications",
+                    "org.freedesktop.Notifications.CloseNotification",
+                    f"uint32:{int(nid)}",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+        except Exception:
+            pass
+
+    def _close_stale_notifications(self, current_keys: set) -> None:
+        with self._notification_lock:
+            stale = [
+                (key, nid)
+                for key, nid in self._active_notifications.items()
+                if key not in current_keys
+            ]
+            for key, _nid in stale:
+                self._active_notifications.pop(key, None)
+        for _key, nid in stale:
+            self._close_notification_id(nid)
+
+    def _close_all_notifications(self) -> None:
+        self._close_stale_notifications(set())
+
+    def _on_notification_activated(self, group_key) -> None:
+        self.open_window(go_activity=True)
+        self.activity_page.open_decision_dialog(group_key)
 
     def _on_tray_activated(self, reason) -> None:
         if reason in (
@@ -663,12 +889,14 @@ class MainWindow(QtWidgets.QMainWindow):
             if clicked is not quit_btn:
                 return
         self._force_quit = True
+        self._close_all_notifications()
         self.tray.hide()
         self.controller.shutdown()
         self.app.quit()
 
     def shutdown(self) -> None:
         self._force_quit = True
+        self._close_all_notifications()
         try:
             self.tray.hide()
         except Exception:

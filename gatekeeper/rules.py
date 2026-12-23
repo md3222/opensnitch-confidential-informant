@@ -345,8 +345,24 @@ def _target_phrase(rule) -> str:
 
 def rule_sentence(rule) -> str:
     """Human-readable sentence for a rule, e.g. 'Firefox can use the internet — Always'."""
-    app = friendly_app_name(app_identifier_for_rule(rule))
+    ident = app_identifier_for_rule(rule)
+    if not ident and getattr(rule, "description", ""):
+        # Global destination rules (for example the block-major-server
+        # presets) carry a hand-written, plain-language description.
+        return rule.description
     target = _target_phrase(rule)
+    if not ident:
+        app = "All apps"
+        if rule.action == ACTION_ALLOW:
+            text = f"{app} can reach {target}" if target else f"{app} can use the internet"
+        else:
+            text = (
+                f"{app} are blocked from reaching {target}"
+                if target
+                else f"{app} are blocked from using the internet"
+            )
+        return f"{text} — {duration_label(rule.duration)}"
+    app = friendly_app_name(ident)
     if rule.action == ACTION_ALLOW:
         if target:
             text = f"{app} can reach {target}"

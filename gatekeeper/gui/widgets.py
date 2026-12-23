@@ -90,15 +90,18 @@ def format_last_seen(view: ConnectionView, now: float | None = None) -> str:
 def masked_rule_sentence(rule, mask: bool) -> str:
     if not mask:
         return rule_sentence(rule)
-    app = friendly_app_name(app_identifier_for_rule(rule))
+    ident = app_identifier_for_rule(rule)
+    is_global = not ident
+    app = "All apps" if is_global else friendly_app_name(ident)
     has_dest = rule_has_dest_constraint(rule)
     if rule.action == ACTION_ALLOW:
         verb = "can reach a hidden destination" if has_dest else "can use the internet"
     else:
+        blocked = "are blocked" if is_global else "is blocked"
         verb = (
-            "is blocked from reaching a hidden destination"
+            f"{blocked} from reaching a hidden destination"
             if has_dest
-            else "is blocked from using the internet"
+            else f"{blocked} from using the internet"
         )
     return f"{app} {verb} — {duration_label(rule.duration)}"
 
@@ -164,8 +167,8 @@ def _technical_details_for_proto(connection, controller, mask: bool) -> list[tup
     local_ep = f"{getattr(connection, 'src_ip', '') or '?'}:{getattr(connection, 'src_port', 0) or 0}"
     remote_ep = f"{dst_host + ' ' if dst_host else ''}{dst_ip or '?'}:{dst_port}"
     return [
-        ("App", friendly_app_name(proc_path)),
-        ("Process path", proc_path or "Unknown"),
+        ("App", friendly_app_name(proc_path) if proc_path else "Background process"),
+        ("Process path", proc_path or "Not available"),
         ("Command", "Hidden details" if mask else (" ".join(proc_args) or "Not available")),
         ("Process ID", str(getattr(connection, "process_id", 0) or "Unknown")),
         ("User", f"uid {getattr(connection, 'user_id', '')}"),
@@ -540,9 +543,13 @@ class ToastBar(QtWidgets.QFrame):
 
 
 class PendingBanner(QtWidgets.QFrame):
+    clicked = pyqtSignal()
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("PendingBanner")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Click to open the Allow / Block decision")
         layout = QtWidgets.QHBoxLayout(self)
         layout.setContentsMargins(16, 12, 16, 12)
         layout.setSpacing(12)
@@ -574,10 +581,16 @@ class PendingBanner(QtWidgets.QFrame):
             title += f" ({frozen} paused connections)"
         self.title.setText(title)
 
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(event)
+
 
 class PendingCard(QtWidgets.QFrame):
     decided = pyqtSignal(list, str, str, str)
     park_toggled = pyqtSignal(tuple)
+    activated = pyqtSignal()
 
     def __init__(
         self,
@@ -594,7 +607,13 @@ class PendingCard(QtWidgets.QFrame):
         self.mask = bool(mask)
         self.setObjectName("PendingCard")
         self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Click anywhere on this alert to bring up Allow / Block")
         self._build()
+        # Text labels should not swallow the click; buttons and combos keep
+        # their own mouse handling.
+        for label in self.findChildren(QtWidgets.QLabel):
+            label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
 
     # -- helpers -----------------------------------------------------------
 
@@ -879,6 +898,182 @@ class PendingCard(QtWidgets.QFrame):
         outer.addWidget(self._details_widget)
         whats_btn.toggled.connect(self._details_widget.setVisible)
 
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.activated.emit()
+        super().mousePressEvent(event)
+
+
+class PendingDecisionDialog(QtWidgets.QDialog):
+    """Compact modal Allow / Block prompt opened by clicking an alert."""
+
+    decided = pyqtSignal(list, str, str, str)
+
+    def __init__(self, controller, group, mask: bool = False, parent=None):
+        super().__init__(parent)
+        self.controller = controller
+        self.group = group
+        self.mask = bool(mask)
+        self._busy = False
+        self.setWindowTitle("Allow or block this connection?")
+        self.setModal(True)
+        self.setMinimumWidth(500)
+        conn = group.representative.connection
+        path = str(getattr(conn, "process_path", "") or "")
+        args = list(getattr(conn, "process_args", []) or [])
+        if not path and args:
+            path = args[0]
+        info = app_info(path, args) if path else app_info("", [])
+        app_name = info.name if path else "Background process"
+
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(22, 18, 22, 18)
+        outer.setSpacing(12)
+
+        header = QtWidgets.QHBoxLayout()
+        header.setSpacing(12)
+        alert_icon = QtWidgets.QLabel()
+        alert_icon.setPixmap(icons.exclamation_pixmap(30))
+        header.addWidget(alert_icon, 0, Qt.AlignTop)
+        app_icon_label = QtWidgets.QLabel()
+        app_icon_label.setPixmap(app_icon(path, args, 42).pixmap(42, 42))
+        header.addWidget(app_icon_label, 0, Qt.AlignTop)
+        text_col = QtWidgets.QVBoxLayout()
+        text_col.setSpacing(3)
+        if group.count > 1:
+            title_text = f"{app_name} has tried {group.count} times"
+        else:
+            title_text = f"{app_name} wants to connect"
+        title = QtWidgets.QLabel(title_text)
+        title.setObjectName("PendingTitle")
+        title.setWordWrap(True)
+        text_col.addWidget(title)
+        if self.mask:
+            dest_text = "Hidden destination"
+        else:
+            try:
+                dest_text = controller.resolver.describe_connection(conn, False)
+            except Exception:
+                dest_text = (
+                    str(getattr(conn, "dst_host", "") or "")
+                    or str(getattr(conn, "dst_ip", "") or "")
+                    or "Unknown destination"
+                )
+        dest = QtWidgets.QLabel(f"To: {dest_text}")
+        dest.setObjectName("PendingDestination")
+        dest.setWordWrap(True)
+        text_col.addWidget(dest)
+        proto = str(getattr(conn, "protocol", "") or "").lower()
+        port = str(getattr(conn, "dst_port", 0) or "")
+        _kind, label, purpose = netcommon.port_service(proto, port)
+        service_text = "Hidden details" if self.mask else (f"{label} — {purpose}" if purpose else label)
+        service = QtWidgets.QLabel(service_text)
+        service.setObjectName("MutedLabel")
+        service.setWordWrap(True)
+        text_col.addWidget(service)
+        since = time.strftime("%H:%M:%S", time.localtime(group.created))
+        waiting = QtWidgets.QLabel(
+            f"Waiting since {since} · paused until you answer"
+        )
+        waiting.setObjectName("MutedLabel")
+        waiting.setWordWrap(True)
+        text_col.addWidget(waiting)
+        header.addLayout(text_col, 1)
+        outer.addLayout(header)
+
+        choices = _scope_choices_for_proto(conn, self.mask)
+        scope_row = QtWidgets.QHBoxLayout()
+        scope_label = QtWidgets.QLabel("Applies to:")
+        scope_label.setObjectName("MutedLabel")
+        scope_row.addWidget(scope_label)
+        self._scope_combo = QtWidgets.QComboBox()
+        self._scope_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._scope_combo.setMinimumContentsLength(10)
+        self._scope_combo.setSizePolicy(
+            QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed
+        )
+        for choice_label, scope in choices:
+            self._scope_combo.addItem(choice_label, scope)
+        scope_row.addWidget(self._scope_combo, 1)
+        outer.addLayout(scope_row)
+        self._scope_detail = QtWidgets.QLabel(
+            _scope_detail_for_proto(SCOPE_APP, conn, self.mask)
+        )
+        self._scope_detail.setObjectName("MutedLabel")
+        self._scope_detail.setWordWrap(True)
+        outer.addWidget(self._scope_detail)
+        self._scope_combo.currentIndexChanged.connect(self._on_scope_changed)
+
+        button_row = QtWidgets.QHBoxLayout()
+        button_row.setSpacing(8)
+        self._allow_once = QtWidgets.QPushButton("Allow once")
+        self._allow_once.setObjectName("SecondaryButton")
+        self._allow_once.setToolTip("Let this connection through one time")
+        self._always_allow = QtWidgets.QPushButton("Always allow")
+        self._always_allow.setObjectName("PrimaryButton")
+        self._always_allow.setToolTip("Remember this permission until you remove it")
+        self._block = QtWidgets.QPushButton("Block")
+        self._block.setObjectName("DangerButton")
+        self._block.setToolTip("Block this app; you can undo or remove this permission later")
+        self._buttons = [self._allow_once, self._always_allow, self._block]
+        for btn in self._buttons:
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
+            btn.setMinimumHeight(38)
+            btn.setSizePolicy(
+                QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed
+            )
+        button_row.addWidget(self._allow_once)
+        button_row.addWidget(self._always_allow)
+        button_row.addWidget(self._block)
+        outer.addLayout(button_row)
+
+        bottom = QtWidgets.QHBoxLayout()
+        note = QtWidgets.QLabel("Nothing is decided until you choose.")
+        note.setObjectName("MutedLabel")
+        note.setWordWrap(True)
+        bottom.addWidget(note, 1)
+        later = QtWidgets.QPushButton("Keep waiting")
+        later.setObjectName("GhostButton")
+        later.setAutoDefault(False)
+        later.setToolTip("Close this alert; the request stays paused and waiting")
+        later.clicked.connect(self.reject)
+        bottom.addWidget(later)
+        outer.addLayout(bottom)
+
+        self._allow_once.clicked.connect(
+            lambda: self._choose("allow", DURATION_ONCE)
+        )
+        self._always_allow.clicked.connect(
+            lambda: self._choose("allow", DURATION_ALWAYS)
+        )
+        self._block.clicked.connect(
+            lambda: self._choose("deny", DURATION_ALWAYS)
+        )
+
+    def _on_scope_changed(self, _index: int) -> None:
+        scope = self._scope_combo.currentData() or SCOPE_APP
+        conn = self.group.representative.connection
+        self._scope_detail.setText(
+            _scope_detail_for_proto(scope, conn, self.mask)
+        )
+
+    def _choose(self, action: str, duration: str) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        for btn in self._buttons:
+            btn.setEnabled(False)
+        scope = self._scope_combo.currentData() or SCOPE_APP
+        self.decided.emit(list(self.group.tokens), action, duration, scope)
+
+    def reset_busy(self) -> None:
+        self._busy = False
+        for btn in self._buttons:
+            btn.setEnabled(True)
+
 
 class ProtectionBanner(QtWidgets.QFrame):
     restart_requested = pyqtSignal()
@@ -928,6 +1123,144 @@ class ProtectionBanner(QtWidgets.QFrame):
 # ---------------------------------------------------------------------------
 
 
+class AppTreeHeader(QtWidgets.QFrame):
+    """Collapsible parent row grouping all live connections of one app."""
+
+    toggled = pyqtSignal(str)
+
+    def __init__(
+        self,
+        group_key: str,
+        views: list,
+        statuses: dict,
+        expanded: bool,
+        mask: bool,
+        title: str = "",
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.group_key = group_key
+        self.views = list(views)
+        self.setObjectName("AppTreeHeader")
+        self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Click to show or hide this app's connections")
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(9)
+        first = self.views[0]
+        chevron = QtWidgets.QLabel("▾" if expanded else "▸")
+        chevron.setObjectName("TreeChevron")
+        chevron.setFixedWidth(14)
+        layout.addWidget(chevron, 0, Qt.AlignVCenter)
+        icon_label = QtWidgets.QLabel()
+        icon_label.setPixmap(
+            app_icon(
+                first.app_path or first.app_name,
+                first.process_command.split() if first.process_command else [],
+                32,
+            ).pixmap(32, 32)
+        )
+        layout.addWidget(icon_label, 0, Qt.AlignVCenter)
+        text_col = QtWidgets.QVBoxLayout()
+        text_col.setSpacing(2)
+        top = QtWidgets.QHBoxLayout()
+        top.setSpacing(6)
+        app_label = QtWidgets.QLabel(title or first.app_name)
+        app_label.setObjectName("RowTitle")
+        top.addWidget(app_label)
+        count_badge = make_badge(
+            f"{len(self.views)} connection" + ("s" if len(self.views) != 1 else ""),
+            "neutral",
+        )
+        top.addWidget(count_badge)
+        counts = {"waiting": 0, "allowed": 0, "blocked": 0, "neutral": 0}
+        for view in self.views:
+            _label, kind = statuses.get(view.key, ("", "neutral"))
+            counts[kind if kind in counts else "neutral"] += 1
+        for kind, label in (
+            ("waiting", "waiting"),
+            ("allowed", "allowed"),
+            ("blocked", "blocked"),
+        ):
+            if counts[kind]:
+                top.addWidget(make_badge(f"{counts[kind]} {label}", kind))
+        if any(v.is_remote_access for v in self.views):
+            top.addWidget(make_badge("Remote access", "blocked"))
+        top.addStretch(1)
+        text_col.addLayout(top)
+        dest_bits = []
+        for view in self.views[:3]:
+            bit = display_destination(view, mask)
+            if bit not in dest_bits:
+                dest_bits.append(bit)
+        if len(self.views) > 3:
+            dest_bits.append(f"+{len(self.views) - 3} more")
+        summary = ElidedLabel(" · ".join(dest_bits) if dest_bits else "No live destination")
+        summary.setObjectName("RowSubtitle")
+        text_col.addWidget(summary)
+        layout.addLayout(text_col, 1)
+        with_counters = [v for v in self.views if getattr(v, "has_traffic_counters", False)]
+        if with_counters:
+            up_total = sum(max(0.0, float(v.tx_bps or 0.0)) for v in with_counters)
+            down_total = sum(max(0.0, float(v.rx_bps or 0.0)) for v in with_counters)
+            up_text = f"↑ {netcommon.fmt_rate(up_total)}"
+            down_text = f"↓ {netcommon.fmt_rate(down_total)}"
+        else:
+            up_text, down_text = "↑ —", "↓ —"
+        speed_col = QtWidgets.QVBoxLayout()
+        speed_col.setSpacing(2)
+        up_label = QtWidgets.QLabel(up_text)
+        up_label.setObjectName("RowSpeed")
+        up_label.setAlignment(Qt.AlignRight)
+        down_label = QtWidgets.QLabel(down_text)
+        down_label.setObjectName("RowSpeed")
+        down_label.setAlignment(Qt.AlignRight)
+        speed_col.addWidget(up_label)
+        speed_col.addWidget(down_label)
+        layout.addLayout(speed_col)
+        for label in self.findChildren(QtWidgets.QLabel):
+            label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.toggled.emit(self.group_key)
+        super().mousePressEvent(event)
+
+
+class TreeSectionHeader(QtWidgets.QFrame):
+    """Simple collapsible section header used to tuck system rows away."""
+
+    toggled = pyqtSignal(bool)
+
+    def __init__(self, title: str, count: int, expanded: bool = False, parent=None):
+        super().__init__(parent)
+        self.expanded = bool(expanded)
+        self.setObjectName("AppTreeHeader")
+        self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("Click to show or hide this section")
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(9)
+        chevron = QtWidgets.QLabel("▾" if self.expanded else "▸")
+        chevron.setObjectName("TreeChevron")
+        chevron.setFixedWidth(14)
+        layout.addWidget(chevron, 0, Qt.AlignVCenter)
+        label = QtWidgets.QLabel(title)
+        label.setObjectName("RowTitle")
+        layout.addWidget(label)
+        layout.addWidget(make_badge(f"{count} item" + ("s" if count != 1 else ""), "neutral"))
+        layout.addStretch(1)
+        for lbl in self.findChildren(QtWidgets.QLabel):
+            lbl.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.toggled.emit(not self.expanded)
+        super().mousePressEvent(event)
+
+
 class ConnectionRow(QtWidgets.QFrame):
     clicked = pyqtSignal(object)
 
@@ -939,6 +1272,7 @@ class ConnectionRow(QtWidgets.QFrame):
         mask: bool,
         selected: bool = False,
         now: float | None = None,
+        show_app: bool = True,
         parent=None,
     ):
         super().__init__(parent)
@@ -950,19 +1284,21 @@ class ConnectionRow(QtWidgets.QFrame):
             self.setProperty("selected", True)
             self.setStyleSheet("QFrame#ConnectionRow[selected=\"true\"] { border: 2px solid palette(highlight); }")
         layout = QtWidgets.QHBoxLayout(self)
-        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setContentsMargins(12, 8 if show_app else 7, 12, 8 if show_app else 7)
         layout.setSpacing(10)
-        icon_label = QtWidgets.QLabel()
-        icon_label.setPixmap(
-            app_icon(view.app_path or view.app_name, view.process_command.split() if view.process_command else [], 34).pixmap(34, 34)
-        )
-        layout.addWidget(icon_label, 0, Qt.AlignVCenter)
+        if show_app:
+            icon_label = QtWidgets.QLabel()
+            icon_label.setPixmap(
+                app_icon(view.app_path or view.app_name, view.process_command.split() if view.process_command else [], 34).pixmap(34, 34)
+            )
+            layout.addWidget(icon_label, 0, Qt.AlignVCenter)
         text_col = QtWidgets.QVBoxLayout()
         text_col.setSpacing(2)
         top = QtWidgets.QHBoxLayout()
-        app_label = QtWidgets.QLabel(view.app_name)
-        app_label.setObjectName("RowTitle")
-        top.addWidget(app_label)
+        if show_app:
+            app_label = QtWidgets.QLabel(view.app_name)
+            app_label.setObjectName("RowTitle")
+            top.addWidget(app_label)
         if view.is_remote_access:
             top.addWidget(make_badge("Remote access", "blocked"))
         top.addWidget(make_badge(status_label, status_kind))
@@ -971,7 +1307,7 @@ class ConnectionRow(QtWidgets.QFrame):
         dest = display_destination(view, mask)
         service = display_service(view, mask)
         bottom = ElidedLabel(f"{dest}  ·  {service}")
-        bottom.setObjectName("RowSubtitle")
+        bottom.setObjectName("RowSubtitle" if show_app else "RowTitle")
         text_col.addWidget(bottom)
         if view.is_listening:
             direction_text = "Listening · info only"
@@ -1296,22 +1632,45 @@ class PermissionRow(QtWidgets.QFrame):
 class AppCard(QtWidgets.QFrame):
     clicked = pyqtSignal(object)
     master_requested = pyqtSignal(str, str)
+    expand_toggled = pyqtSignal(str)
 
-    def __init__(self, app_data: dict, parent=None):
+    def __init__(self, app_data: dict, expanded: bool = False, parent=None):
         super().__init__(parent)
         self.app_data = app_data
+        self.expanded = bool(expanded)
         self.setObjectName("AppCard")
         self.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.setCursor(Qt.PointingHandCursor)
         layout = QtWidgets.QHBoxLayout(self)
-        layout.setContentsMargins(14, 10, 14, 10)
-        layout.setSpacing(12)
+        layout.setContentsMargins(4, 4, 8, 4)
+        layout.setSpacing(6)
+        has_children = bool(
+            app_data.get("live")
+            or app_data.get("rules")
+            or app_data.get("pending_count")
+        )
+        self.expand_button = QtWidgets.QToolButton()
+        self.expand_button.setObjectName("TreeToggle")
+        self.expand_button.setText("▾" if self.expanded else "▸")
+        self.expand_button.setAutoRaise(True)
+        self.expand_button.setFixedWidth(18)
+        self.expand_button.setFixedHeight(22)
+        self.expand_button.setToolTip(
+            "Hide details" if self.expanded else "Show connections and permissions"
+        )
+        if has_children:
+            self.expand_button.clicked.connect(
+                lambda: self.expand_toggled.emit(str(app_data.get("key", "")))
+            )
+        else:
+            self.expand_button.setEnabled(False)
+            self.expand_button.setVisible(False)
+        layout.addWidget(self.expand_button, 0, Qt.AlignVCenter)
         icon_label = QtWidgets.QLabel()
-        icon_label.setPixmap(app_icon(app_data["icon_ident"], app_data.get("args", []), 42).pixmap(42, 42))
+        icon_label.setPixmap(app_icon(app_data["icon_ident"], app_data.get("args", []), 28).pixmap(28, 28))
         layout.addWidget(icon_label, 0, Qt.AlignVCenter)
-        text_col = QtWidgets.QVBoxLayout()
-        text_col.setSpacing(2)
         name_row = QtWidgets.QHBoxLayout()
+        name_row.setSpacing(6)
         name = QtWidgets.QLabel(app_data["name"])
         name.setObjectName("CardTitle")
         name_row.addWidget(name)
@@ -1328,28 +1687,28 @@ class AppCard(QtWidgets.QFrame):
         else:
             badge_text, kind = "Asks each time", "neutral"
         name_row.addWidget(make_badge(badge_text, kind))
-        name_row.addStretch(1)
-        text_col.addLayout(name_row)
         subtitle_bits = []
         if app_data["live"]:
-            subtitle_bits.append(f"{len(app_data['live'])} active connection(s)")
-        else:
-            subtitle_bits.append("No active connections")
+            subtitle_bits.append(f"{len(app_data['live'])} active")
         if app_data["rules"]:
-            subtitle_bits.append(f"{len(app_data['rules'])} permission(s)")
+            count = len(app_data["rules"])
+            subtitle_bits.append(f"{count} permission" + ("s" if count != 1 else ""))
         if app_data.get("pending_count", 0):
             subtitle_bits.append(f"{app_data['pending_count']} waiting")
+        if not subtitle_bits:
+            subtitle_bits.append("No connections")
         subtitle = QtWidgets.QLabel(" · ".join(subtitle_bits))
         subtitle.setObjectName("MutedLabel")
         if app_data.get("description"):
             subtitle.setToolTip(app_data["description"])
-        text_col.addWidget(subtitle)
-        layout.addLayout(text_col, 1)
+        name_row.addWidget(subtitle)
+        name_row.addStretch(1)
+        layout.addLayout(name_row, 1)
         if identifier:
             choices = QtWidgets.QWidget()
             choices_layout = QtWidgets.QHBoxLayout(choices)
             choices_layout.setContentsMargins(0, 0, 0, 0)
-            choices_layout.setSpacing(4)
+            choices_layout.setSpacing(3)
             self._buttons = {}
             self._button_group = QtWidgets.QButtonGroup(choices)
             self._button_group.setExclusive(True)
@@ -1359,10 +1718,12 @@ class AppCard(QtWidgets.QFrame):
                 ("Ask me", "waiting", "Remove app-wide permissions; ask when it connects"),
             ):
                 btn = QtWidgets.QPushButton(label)
-                btn.setObjectName("FilterChip")
+                btn.setObjectName("CompactChip")
                 btn.setCheckable(True)
                 btn.setToolTip(tip)
                 btn.setAutoDefault(False)
+                btn.setFixedHeight(24)
+                btn.setMinimumWidth(0)
                 btn.clicked.connect(
                     lambda _checked=False, v=value: self._on_choice_clicked(v)
                 )

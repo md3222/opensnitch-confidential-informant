@@ -13,6 +13,7 @@ from PyQt5.QtCore import QObject, QSettings, QTimer, pyqtSignal
 
 from ..netcommon import normalize_host
 from ..proto_bridge import (
+    ACTION_DENY,
     DURATION_ALWAYS,
     clone,
 )
@@ -23,6 +24,12 @@ from ..rules import (
     normalize_domain,
     permission_for_connection,
     rule_has_dest_constraint,
+)
+from ..services import (
+    MAJOR_SERVICES,
+    SERVICE_BY_KEY,
+    build_service_block_rule,
+    rule_matches_service,
 )
 from ..daemon_server import GatekeeperService, OperationResult, PendingInfo
 from .netwatch_model import ConnectionView, NetwatchWorker, Snapshot
@@ -366,10 +373,18 @@ class GatekeeperController(QObject):
         # Core resolve only builds the rule and wakes AskRule threads; it
         # never blocks on gRPC, so it is safe on the GUI thread.
         try:
-            return self.service.resolve_pending(tokens, action, duration, scope=scope)
+            res = self.service.resolve_pending(tokens, action, duration, scope=scope)
         except Exception as exc:
             LOG.exception("resolve_pending failed")
             return OperationResult(False, str(exc))
+        if res.ok:
+            # Remove the card/banner immediately; do not wait for the coalesced
+            # timer or for the daemon RPC to finish returning.
+            try:
+                self._refresh_pending()
+            except Exception:
+                LOG.exception("error refreshing pending decisions")
+        return res
 
     # -- async rule operations --------------------------------------------
 
@@ -465,6 +480,64 @@ class GatekeeperController(QObject):
         self._run_async(
             lambda: self.service.set_interception(bool(enabled)), callback
         )
+
+    # -- major server block presets ---------------------------------------
+
+    def blocked_service_keys(self) -> set[str]:
+        """Return keys of currently enabled block-major-server permissions."""
+        blocked: set[str] = set()
+        rules = self._rules
+        for service in MAJOR_SERVICES:
+            for rule in rules:
+                if rule.enabled and rule_matches_service(rule, service):
+                    blocked.add(service.key)
+                    break
+        return blocked
+
+    def set_service_block_async(
+        self, service_key: str, blocked: bool, callback=None
+    ) -> None:
+        """Create or remove one visible, global deny rule for a service."""
+        service = SERVICE_BY_KEY.get(str(service_key))
+        if service is None:
+            self._run_async(
+                lambda: OperationResult(False, f"Unknown server preset: {service_key}"),
+                callback,
+            )
+            return
+
+        def fn() -> OperationResult:
+            with self._rule_mutation_lock:
+                rules = self.service.get_rules()
+                existing = next(
+                    (r for r in rules if rule_matches_service(r, service)), None
+                )
+                if blocked:
+                    if existing is not None:
+                        if existing.enabled and existing.action == ACTION_DENY:
+                            return OperationResult(True, rule=existing)
+                        previous = clone(existing)
+                        updated = clone(existing)
+                        updated.enabled = True
+                        updated.action = ACTION_DENY
+                        updated.duration = DURATION_ALWAYS
+                        updated.description = f"All apps are blocked from {service.name} — Always"
+                        res = self.service.edit_rule(updated)
+                        if res.ok:
+                            res.previous_rule = previous
+                        return res
+                    rule = build_service_block_rule(
+                        service, existing_names=[r.name for r in rules]
+                    )
+                    res = self.service.add_rule(rule)
+                    if res.ok:
+                        res.previous_rule = None
+                    return res
+                if existing is None:
+                    return OperationResult(True, rule=None)
+                return self.service.delete_rule(existing.name)
+
+        self._run_async(fn, callback)
 
     # -- app master permission --------------------------------------------
 
