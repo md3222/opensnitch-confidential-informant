@@ -1,6 +1,6 @@
 # Gatekeeper
 
-### A firewall that waits for you.
+### A long-overdue, modern frontend for OpenSnitch.
 
 Gatekeeper is a consumer-friendly Linux application firewall frontend that replaces the stock OpenSnitch UI while keeping `opensnitchd` as the root enforcement engine.
 
@@ -21,9 +21,9 @@ OpenSnitch's enforcement daemon is excellent. It sits deep in the system, watche
 
 **Gatekeeper is a different front door.**
 
-It keeps `opensnitchd` exactly where it belongs — as the unchanged root firewall engine — and replaces the stock UI with an interface built around one promise:
+It keeps `opensnitchd` exactly where it belongs — as the unchanged root firewall engine — and replaces the stock UI with the modern, considered frontend this powerful engine has always deserved:
 
-> **Apps ask. You decide. If you're away, the connection waits.**
+> **Apps ask. You decide. No countdown. No default.**
 
 A pending connection is not "blocked". It is not "timed out". It is **paused until you answer**. There is no countdown, no progress bar, no default button on a timer, and no automatic decision while you are away. A red `!` refuses to be missed — in the tray, in the window title, in a pinned banner at the top of Activity, in the window taskbar urgency, and in a high-priority notification pointer. Dismissing a notification makes no decision.
 
@@ -46,6 +46,18 @@ Gatekeeper also does the unglamorous safety work that consumer firewall software
 - The privacy mask hides destinations, owners, addresses, commands and history labels behind "Hidden destination" without changing permissions or disabling decisions.
 
 The result is a firewall that feels less like a packet inspector and more like a calm assistant: visible enough to be reassuring, quiet until it matters, and never making a choice on your behalf.
+
+### Why not the stock UI?
+
+| Stock OpenSnitch UI | Gatekeeper |
+| --- | --- |
+| Countdown decides for you when you're busy | Frozen decisions, no timer/default, explicit choices only |
+| Spammy, missable prompts | Grouped retries, pinned queue, **Decide later**, red `!` everywhere |
+| Raw paths/IPs/ports first | Plain-English destinations and permission sentences |
+| No live connection or speed view | Live Activity view with per-connection ↑/↓ speeds |
+| Silent in-memory `DefaultAction` rewrite and rule DB | Byte-for-byte `Subscribe` passthrough; daemon owns config/rules |
+| No privacy mode | Privacy mask hides destinations and history labels |
+| Engineer-first dialog | Modern palette-aware UI with Details/Advanced one click away |
 
 ---
 

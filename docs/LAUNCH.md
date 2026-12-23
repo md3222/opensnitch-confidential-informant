@@ -1,4 +1,4 @@
-# Gatekeeper v0.1.0 — A firewall that waits for you
+# Gatekeeper v0.1.0 — A long-overdue, modern OpenSnitch frontend
 
 ![Gatekeeper Activity view](screenshots/activity.png)
 
@@ -10,9 +10,25 @@ OpenSnitch's enforcement daemon is excellent. The stock desktop prompt is built 
 
 **Gatekeeper replaces just the frontend** — `opensnitchd` stays exactly where it is, untouched, as the root enforcement engine. No firewall rules, daemon config, or existing permissions are edited behind your back.
 
-The whole idea is one sentence:
+The whole idea is simple: OpenSnitch's enforcement engine is excellent; its desktop frontend has been overdue for a modern implementation for years.
 
-> **Apps ask. You decide. If you're away, the connection waits.**
+> **Apps ask. You decide. No countdown. No default.**
+
+## Where the old frontend falls short — and what Gatekeeper does instead
+
+| The stock OpenSnitch UI | Gatekeeper |
+| --- | --- |
+| Countdown bar silently applies a default decision when time runs out. | A pending request is **frozen indefinitely** until you explicitly click **Allow once**, **Always allow**, **Block**, or **Decide later**. No timer, no default, no auto-decision. |
+| Retrying apps spam prompts; a missed prompt is gone forever. | Retries are grouped, the queue stays pinned, and **Decide later** parks a request without hiding it. A red `!` appears in the tray, title, taskbar, banner, and queue. |
+| Raw executable paths, IPs, ports, and ASNs are the primary interface. | Plain language first — *"Cloudflare, Inc. — United States"*, *"HTTPS — encrypted web traffic"* — with raw endpoints, WHOIS, PTR, and process args one click away under **Details** / **Advanced mode**. |
+| No live picture of what is connecting or how much traffic is moving. | A live **Activity** view with per-connection **↑/↓ upload and download speeds**, transferred totals, search/filter, and an inspector. |
+| Rule choices are opaque prompt buttons/operators. | Pick a human scope: whole app, exact site, site + subdomains, or exact address/port/protocol; **Always** vs **While app is open**; readable permission sentences, enable/disable, remove with **Undo**. |
+| Stock UI silently rewrites daemon `DefaultAction` in memory and keeps its own in-memory rule DB. | `Subscribe` returns the daemon's `ClientConfig` byte-for-byte. The daemon owns config and rules; Gatekeeper only sends `Notifications` and waits for an explicit `OK` before showing a change. |
+| Nothing protects destinations while screen-sharing. | **Privacy mask** hides destinations, IPs, owners, commands, and history labels without changing permissions or breaking decisions. |
+| Protection state can be misleading when the daemon is disconnected. | Honest status: **Protection is off** with an explanation and recovery options — Gatekeeper never claims protection is on while disconnected. |
+| Root-owned and system connections are confusing or look actionable. | Shown as **System process (hidden)** / **Info only** — visible and measurable, with no allow/block buttons that could not create a real app rule. |
+| Engineer-first dialog and rule management. | A modern, palette-aware interface with **Apps**, **Permissions**, **Inspector**, and **Advanced mode**, following light/dark desktop themes. |
+| Replacing the UI by hand is risky. | Staged **cutover and rollback** scripts, a mock daemon for safe testing, and an automated test suite; `opensnitchd` and existing rules are never edited directly. |
 
 ## What makes it different
 
@@ -56,7 +72,7 @@ ask firefox example.com
 
 v0.1.0 is the first public release: the full replacement UI, frozen decisions, live speeds, privacy mask, plain-language rules, and safe cutover/rollback. Next up are onboarding with a user-editable essentials list, watch-only mode, history and bandwidth views, packaging, and Wayland tray validation.
 
-A security decision only means something when a person actually makes it. The daemon can wait. The connection can wait. There's no hurry — that's the point.
+A security decision only means something when a person actually makes it. Gatekeeper is the long-overdue modern implementation of that idea: plain language, live feedback, honest status, and no automatic decisions behind your back.
 
 If you try it and something feels wrong, tell me. v0.1.0 is a beginning, not a finished product.
 
