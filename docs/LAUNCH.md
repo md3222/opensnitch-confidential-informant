@@ -1,4 +1,6 @@
-# Gatekeeper v0.1.0 — A long-overdue, modern OpenSnitch frontend
+# OpenSnitch: Confidential Informant Edition — v0.1.0
+
+### Gatekeeper — a long-overdue, modern frontend for OpenSnitch.
 
 ![Gatekeeper Activity view](screenshots/activity.png)
 
@@ -55,7 +57,7 @@ The whole idea is simple: OpenSnitch's enforcement engine is excellent; its desk
 Gatekeeper includes a mock daemon on a separate socket, so you can explore it with no root and no effect on your real setup:
 
 ```bash
-git clone https://github.com/md3222/gatekeeper.git
+git clone https://github.com/md3222/opensnitch-confidential-informant.git
 cd gatekeeper
 
 ./scripts/gatekeeper --socket unix:///tmp/gk-test.sock --debug &

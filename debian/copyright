@@ -1,7 +1,7 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
 Upstream-Name: Gatekeeper
 Upstream-Contact: Matt <195404583+md3222@users.noreply.github.com>
-Source: https://github.com/md3222/gatekeeper
+Source: https://github.com/md3222/opensnitch-confidential-informant
 
 Files: *
 Copyright: 2026 Matt <195404583+md3222@users.noreply.github.com>

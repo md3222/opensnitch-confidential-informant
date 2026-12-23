@@ -4,7 +4,7 @@ Priority: optional
 Maintainer: Matt <195404583+md3222@users.noreply.github.com>
 Build-Depends: debhelper-compat (= 13)
 Standards-Version: 4.7.0
-Homepage: https://github.com/md3222/gatekeeper
+Homepage: https://github.com/md3222/opensnitch-confidential-informant
 Rules-Requires-Root: no
 
 Package: opensnitch-ui-gatekeeper

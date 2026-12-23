@@ -1,8 +1,8 @@
-# Gatekeeper
+# OpenSnitch: Confidential Informant Edition
 
-### A long-overdue, modern frontend for OpenSnitch.
+### Gatekeeper — a long-overdue, modern frontend for OpenSnitch.
 
-Gatekeeper is a consumer-friendly Linux application firewall frontend that replaces the stock OpenSnitch UI while keeping `opensnitchd` as the root enforcement engine.
+**OpenSnitch: Confidential Informant Edition** is a consumer-friendly Linux application firewall frontend (built by the app called **Gatekeeper**) that replaces the stock OpenSnitch UI while keeping `opensnitchd` as the root enforcement engine.
 
 ![Gatekeeper Activity view](docs/screenshots/activity.png)
 
@@ -98,7 +98,7 @@ The result is a firewall that feels less like a packet inspector and more like a
 ## Running
 
 ```bash
-git clone https://github.com/md3222/gatekeeper.git
+git clone https://github.com/md3222/opensnitch-confidential-informant.git
 cd gatekeeper
 ./scripts/gatekeeper                 # show the window
 ./scripts/gatekeeper --background    # start in the tray
