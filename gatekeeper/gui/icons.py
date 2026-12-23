@@ -45,6 +45,8 @@ __all__ = [
     "shield_pixmap",
     "app_letter_icon",
     "notification_icon_path",
+    "nav_icon",
+    "search_icon",
 ]
 
 RED = "#c62828"
@@ -523,6 +525,81 @@ def app_letter_icon(
         if not pm.isNull():
             icon.addPixmap(pm)
     return icon
+
+
+def _line_icon_pixmap(name: str, color: QColor, size: int) -> QPixmap:
+    from PyQt5.QtCore import QRectF
+
+    s = max(8, int(size or 20))
+    pm = _blank_pixmap(s)
+    painter = QPainter(pm)
+    try:
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        scale = s / 24.0
+        pen = QPen(
+            color,
+            max(1.4, 1.85 * scale),
+            Qt.SolidLine,
+            Qt.RoundCap,
+            Qt.RoundJoin,
+        )
+        painter.setPen(pen)
+        painter.setBrush(Qt.NoBrush)
+        if name == "activity":
+            pts = [(2.5, 12.5), (6.0, 12.5), (8.8, 5.5), (12.2, 18.5), (15.0, 9.5), (17.6, 13.5), (21.5, 13.5)]
+            for idx in range(len(pts) - 1):
+                a, b = pts[idx], pts[idx + 1]
+                painter.drawLine(QPointF(a[0] * scale, a[1] * scale), QPointF(b[0] * scale, b[1] * scale))
+        elif name == "apps":
+            for x, y in ((3.5, 3.5), (13.5, 3.5), (3.5, 13.5), (13.5, 13.5)):
+                painter.drawRoundedRect(
+                    QRectF(x * scale, y * scale, 7.0 * scale, 7.0 * scale),
+                    1.8 * scale,
+                    1.8 * scale,
+                )
+        elif name == "permissions":
+            path = _shield_path(float(s))
+            painter.drawPath(path)
+            # small check mark inside the shield
+            painter.drawLine(QPointF(8.5 * scale, 12.0 * scale), QPointF(11.0 * scale, 14.6 * scale))
+            painter.drawLine(QPointF(11.0 * scale, 14.6 * scale), QPointF(15.8 * scale, 9.4 * scale))
+        elif name == "settings":
+            for y, knob in ((7.0, 9.0), (12.0, 15.5), (17.0, 7.5)):
+                painter.drawLine(QPointF(3.5 * scale, y * scale), QPointF(20.5 * scale, y * scale))
+                painter.setBrush(color)
+                painter.drawEllipse(QPointF(knob * scale, y * scale), 2.1 * scale, 2.1 * scale)
+                painter.setBrush(Qt.NoBrush)
+        elif name == "search":
+            painter.drawEllipse(QPointF(10.5 * scale, 10.5 * scale), 5.6 * scale, 5.6 * scale)
+            painter.drawLine(QPointF(14.7 * scale, 14.7 * scale), QPointF(20.2 * scale, 20.2 * scale))
+        else:
+            painter.drawEllipse(QPointF(12.0 * scale, 12.0 * scale), 7.0 * scale, 7.0 * scale)
+    finally:
+        painter.end()
+    return pm
+
+
+def nav_icon(name: str, color: Union[str, QColor] = "#9aa0a6", size: int = 20) -> QIcon:
+    """Line icon for sidebar navigation buttons (palette-agnostic)."""
+    if not _has_gui_app():
+        return QIcon()
+    try:
+        base = max(8, int(size or 20))
+    except Exception:
+        base = 20
+    qc = QColor(color) if isinstance(color, QColor) else _resolve_color(color, "#9aa0a6")
+    if not qc.isValid():
+        qc = QColor("#9aa0a6")
+    icon = QIcon()
+    for s in sorted({base, 16, 20, 24, 32}):
+        pm = _line_icon_pixmap(str(name or ""), qc, s)
+        if not pm.isNull():
+            icon.addPixmap(pm)
+    return icon
+
+
+def search_icon(color: Union[str, QColor] = "#8a9099", size: int = 16) -> QIcon:
+    return nav_icon("search", color, size)
 
 
 def notification_icon_path() -> Optional[str]:

@@ -17,7 +17,12 @@ from ..proto_bridge import (
     clone,
 )
 from ..appident import app_identity_key
-from ..services import MAJOR_SERVICES, SERVICE_BY_KEY
+from ..services import (
+    LINUX_SERVICES,
+    MAJOR_SERVICES,
+    SERVICE_BY_KEY,
+    ports_label,
+)
 from ..rules import (
     SCOPE_APP,
     SCOPE_ENDPOINT,
@@ -32,6 +37,7 @@ from ..rules import (
     rule_has_dest_constraint,
     rule_sentence,
 )
+from . import icons
 from .appinfo import app_info
 from .controller import PendingGroup
 from .netwatch_model import (
@@ -54,6 +60,7 @@ from .widgets import (
     PendingCard,
     PendingDecisionDialog,
     PermissionRow,
+    PresetTile,
     TreeSectionHeader,
     ProtectionBanner,
     clear_layout,
@@ -121,6 +128,40 @@ def _match_search(haystack_parts, query: str) -> bool:
         return True
     haystack = " ".join(str(p or "") for p in haystack_parts).lower()
     return all(part in haystack for part in query.lower().split())
+
+
+def _empty_state_card(text: str, hint: str, icon_kind: str = "shield"):
+    card = QtWidgets.QFrame()
+    card.setObjectName("EmptyStateCard")
+    card.setMinimumWidth(520)
+    card.setMaximumWidth(580)
+    layout = QtWidgets.QVBoxLayout(card)
+    layout.setContentsMargins(26, 26, 26, 24)
+    layout.setSpacing(8)
+    layout.setAlignment(Qt.AlignCenter)
+    icon_label = QtWidgets.QLabel()
+    icon_label.setAlignment(Qt.AlignCenter)
+    try:
+        if icon_kind == "search":
+            pix = icons.search_icon("#8a9099", 44).pixmap(44, 44)
+        else:
+            pix = icons.shield_pixmap("protected", 56)
+        if pix is not None and not pix.isNull():
+            icon_label.setPixmap(pix)
+            layout.addWidget(icon_label)
+    except Exception:
+        pass
+    label = QtWidgets.QLabel(text)
+    label.setObjectName("EmptyState")
+    label.setAlignment(Qt.AlignCenter)
+    label.setWordWrap(False)
+    layout.addWidget(label)
+    hint_label = QtWidgets.QLabel(hint)
+    hint_label.setObjectName("MutedLabel")
+    hint_label.setAlignment(Qt.AlignCenter)
+    hint_label.setWordWrap(True)
+    layout.addWidget(hint_label)
+    return card, label
 
 
 # ---------------------------------------------------------------------------
@@ -730,20 +771,22 @@ class ActivityPage(QtWidgets.QWidget):
             if snap is not None:
                 last = time.strftime("%H:%M:%S", time.localtime(snap.last_activity))
             text = "Loading connections…" if snap is None else f"Quiet — no apps online. Last activity: {last}"
-            empty = QtWidgets.QLabel(text)
-            empty.setObjectName("EmptyState")
-            empty.setAlignment(Qt.AlignCenter)
-            empty.setWordWrap(True)
+            card, empty = _empty_state_card(
+                text,
+                "Apps will appear here as soon as they make a connection.",
+                "shield",
+            )
             self._empty_label = empty
-            self.conn_layout.addWidget(empty)
+            self.conn_layout.addWidget(card, 0, Qt.AlignHCenter | Qt.AlignTop)
             self.conn_layout.addStretch(1)
         elif not filtered:
-            empty = QtWidgets.QLabel("No connections match this view.")
-            empty.setObjectName("EmptyState")
-            empty.setAlignment(Qt.AlignCenter)
-            empty.setWordWrap(True)
+            card, empty = _empty_state_card(
+                "No connections match this view.",
+                "Try another filter or clear the search.",
+                "search",
+            )
             self._empty_label = empty
-            self.conn_layout.addWidget(empty)
+            self.conn_layout.addWidget(card, 0, Qt.AlignHCenter | Qt.AlignTop)
             self.conn_layout.addStretch(1)
         else:
             self._group_keys = ordered_keys
@@ -953,8 +996,8 @@ class AppsPage(QtWidgets.QWidget):
 
     def _build_ui(self) -> None:
         root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(14, 8, 14, 8)
-        root.setSpacing(5)
+        root.setContentsMargins(18, 14, 18, 14)
+        root.setSpacing(8)
         header_col = QtWidgets.QVBoxLayout()
         header_col.setSpacing(2)
         title = QtWidgets.QLabel("Apps")
@@ -968,7 +1011,7 @@ class AppsPage(QtWidgets.QWidget):
         header_col.addWidget(sub)
         root.addLayout(header_col)
         content = QtWidgets.QHBoxLayout()
-        content.setSpacing(10)
+        content.setSpacing(12)
         left = QtWidgets.QVBoxLayout()
         self.scroll = QtWidgets.QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -1176,15 +1219,19 @@ class AppsPage(QtWidgets.QWidget):
         clear_layout(self.list_layout)
         self._cards = {}
         if not apps:
-            empty = QtWidgets.QLabel(
-                "No apps yet. Apps appear here as they connect or when permissions exist."
-                if not self._search
-                else "No apps match your search."
-            )
-            empty.setObjectName("EmptyState")
-            empty.setAlignment(Qt.AlignCenter)
-            empty.setWordWrap(True)
-            self.list_layout.addWidget(empty)
+            if not self._search:
+                card, _empty = _empty_state_card(
+                    "No apps yet.",
+                    "Apps appear here as they connect or when permissions exist.",
+                    "shield",
+                )
+            else:
+                card, _empty = _empty_state_card(
+                    "No apps match your search.",
+                    "Try a shorter search or clear the search box.",
+                    "search",
+                )
+            self.list_layout.addWidget(card, 0, Qt.AlignHCenter | Qt.AlignTop)
         else:
             normal_apps = [a for a in apps if a.get("identifier")]
             system_apps = [a for a in apps if not a.get("identifier")]
@@ -1298,8 +1345,9 @@ class AppsPage(QtWidgets.QWidget):
                     control.setEnabled(False)
                     if matched_rule is not None and not app_identifier_for_rule(matched_rule):
                         control.setToolTip(
-                            "Blocked by a global server block. Change it in "
-                            "Settings → Block major servers."
+                            "Blocked by a global server or Linux port block. "
+                            "Change it in Settings → Block major servers or "
+                            "Linux services & ports."
                         )
                     else:
                         control.setToolTip(
@@ -1427,7 +1475,7 @@ class AppsPage(QtWidgets.QWidget):
         if not ident:
             _toast_message(
                 self.toast,
-                "This connection is blocked by a global server block; change it in Settings → Block major servers.",
+                "This connection is blocked by a global server or Linux port block; change it in Settings → Block major servers or Linux services & ports.",
                 None,
                 7000,
             )
@@ -1688,19 +1736,19 @@ class PermissionsPage(QtWidgets.QWidget):
         scroll_pos = self.scroll.verticalScrollBar().value()
         clear_layout(self.list_layout)
         if not rules:
-            empty = QtWidgets.QLabel(
-                "No permissions yet. When you allow or block an app on Activity, it appears here."
+            card, _empty = _empty_state_card(
+                "No permissions yet.",
+                "When you allow or block an app on Activity, it appears here.",
+                "shield",
             )
-            empty.setObjectName("EmptyState")
-            empty.setAlignment(Qt.AlignCenter)
-            empty.setWordWrap(True)
-            self.list_layout.addWidget(empty)
+            self.list_layout.addWidget(card, 0, Qt.AlignHCenter | Qt.AlignTop)
         elif not filtered:
-            empty = QtWidgets.QLabel("No permissions match your search.")
-            empty.setObjectName("EmptyState")
-            empty.setAlignment(Qt.AlignCenter)
-            empty.setWordWrap(True)
-            self.list_layout.addWidget(empty)
+            card, _empty = _empty_state_card(
+                "No permissions match your search.",
+                "Try a shorter search or clear the search box.",
+                "search",
+            )
+            self.list_layout.addWidget(card, 0, Qt.AlignHCenter | Qt.AlignTop)
         else:
             for heading, subtitle, items, muted in groups:
                 if not items:
@@ -1752,6 +1800,7 @@ class SettingsPage(QtWidgets.QWidget):
         self.controller = controller
         self.toast = toast
         self.service_checks: dict = {}
+        self._service_tiles: dict = {}
         self._build_ui()
         self.controller.status_changed.connect(self._update_status)
         self.controller.rules_changed.connect(self._on_rules_changed)
@@ -1776,13 +1825,19 @@ class SettingsPage(QtWidgets.QWidget):
         title = QtWidgets.QLabel("Settings")
         title.setObjectName("PageTitle")
         outer.addWidget(title)
+        subtitle = QtWidgets.QLabel(
+            "Protection status, blocklists and welcome guide."
+        )
+        subtitle.setObjectName("MutedLabel")
+        subtitle.setWordWrap(True)
+        outer.addWidget(subtitle)
         scroll = QtWidgets.QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         holder = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(holder)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(0, 0, 4, 0)
         layout.setSpacing(12)
         scroll.setWidget(holder)
         outer.addWidget(scroll, 1)
@@ -1829,29 +1884,64 @@ class SettingsPage(QtWidgets.QWidget):
         # Block major servers card
         card, cl = self._section_card("Block major servers")
         block_note = QtWidgets.QLabel(
-            "Tick a service to block it for every app, including browsers and "
-            "background traffic. Each tick creates one ordinary Block permission "
-            "for all apps that you can review or remove in Permissions."
+            "One click blocks a service for every app, including browsers and "
+            "background traffic. Each tick creates one visible Block permission "
+            "you can review or remove in Permissions."
         )
         block_note.setObjectName("MutedLabel")
         block_note.setWordWrap(True)
         cl.addWidget(block_note)
         grid = QtWidgets.QGridLayout()
-        grid.setHorizontalSpacing(18)
-        grid.setVerticalSpacing(7)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(8)
         for idx, service in enumerate(MAJOR_SERVICES):
-            check = QtWidgets.QCheckBox(service.name)
-            check.setToolTip(
-                f"{service.note}\nBlocks: {', '.join(service.domains)}"
+            tile = PresetTile(
+                service.name,
+                service.note,
+                f"{service.note}\nBlocks: {', '.join(service.domains)}",
             )
-            check.toggled.connect(
+            tile.check.toggled.connect(
                 lambda checked, key=service.key: self._on_service_toggled(key, checked)
             )
-            grid.addWidget(check, idx // 2, idx % 2)
-            self.service_checks[service.key] = check
+            grid.addWidget(tile, idx // 2, idx % 2)
+            self.service_checks[service.key] = tile.check
+            self._service_tiles[service.key] = tile
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
         cl.addLayout(grid)
+        layout.addWidget(card)
+
+        # Linux service ports card
+        card, cl = self._section_card("Block Linux services & ports")
+        port_note = QtWidgets.QLabel(
+            "Block outgoing connections to common Linux and LAN service ports "
+            "for every app — printing, local discovery, file sharing and remote "
+            "access. Incoming connections are not controlled by Gatekeeper."
+        )
+        port_note.setObjectName("MutedLabel")
+        port_note.setWordWrap(True)
+        cl.addWidget(port_note)
+        port_grid = QtWidgets.QGridLayout()
+        port_grid.setHorizontalSpacing(10)
+        port_grid.setVerticalSpacing(8)
+        for idx, service in enumerate(LINUX_SERVICES):
+            ports_text = ports_label(service.ports)
+            hint = f"{ports_text[:1].upper()}{ports_text[1:]} · {service.note}"
+            tooltip = (
+                f"{service.note}\n"
+                f"Blocks outgoing traffic to {ports_text} for every app.\n"
+                "Incoming connections are not blocked here."
+            )
+            tile = PresetTile(service.name, hint, tooltip)
+            tile.check.toggled.connect(
+                lambda checked, key=service.key: self._on_service_toggled(key, checked)
+            )
+            port_grid.addWidget(tile, idx // 2, idx % 2)
+            self.service_checks[service.key] = tile.check
+            self._service_tiles[service.key] = tile
+        port_grid.setColumnStretch(0, 1)
+        port_grid.setColumnStretch(1, 1)
+        cl.addLayout(port_grid)
         layout.addWidget(card)
 
         # Window card
@@ -1899,9 +1989,20 @@ class SettingsPage(QtWidgets.QWidget):
     def _update_about(self) -> None:
         from .. import __version__
 
+        connected = bool(self.controller.status.get("connected"))
+        version_getter = getattr(self.controller, "daemon_version", None)
+        try:
+            service_version = (
+                str(version_getter() or "").strip() if callable(version_getter) else ""
+            )
+        except Exception:
+            service_version = ""
+        if service_version:
+            service_text = f"OpenSnitch {service_version}"
+        else:
+            service_text = "OpenSnitch connected" if connected else "not connected"
         self.about_label.setText(
-            f"Gatekeeper {__version__} · using OpenSnitch protection service "
-            f"({self.controller.daemon_version() or 'not connected'})\n"
+            f"Gatekeeper {__version__} · protection service: {service_text}\n"
             f"Socket: {self.controller.socket_uri}"
         )
 
@@ -1915,6 +2016,9 @@ class SettingsPage(QtWidgets.QWidget):
             check.blockSignals(True)
             check.setChecked(key in blocked)
             check.blockSignals(False)
+            tile = getattr(self, "_service_tiles", {}).get(key)
+            if tile is not None:
+                tile.sync_checked()
 
     def _on_service_toggled(self, key: str, checked: bool) -> None:
         service = SERVICE_BY_KEY.get(key)
@@ -2029,11 +2133,13 @@ class SettingsPage(QtWidgets.QWidget):
         self.status_pill.style().unpolish(self.status_pill)
         self.status_pill.style().polish(self.status_pill)
         name = str(status.get("name") or "").strip()
-        version = str(status.get("version") or "").strip()
+        node_version = str(status.get("version") or "").strip()
+        daemon_version = self.controller.daemon_version()
         bits = [
             f"Connected: {'yes' if connected else 'no'}",
             f"Firewall running: {'yes' if fw else 'no'}",
-            f"Daemon: {(name or 'unknown')} {version}".strip(),
+            f"OpenSnitch daemon version: {daemon_version or 'not reported'}",
+            f"Node: {(name or 'unknown')} {node_version}".strip(),
             f"Socket: {self.controller.socket_uri}",
             f"Permissions: {len(self.controller.rules)}",
         ]

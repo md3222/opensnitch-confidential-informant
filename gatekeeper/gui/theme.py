@@ -17,6 +17,7 @@ QPushButton/QToolButton/QCheckBox/QComboBox.
 
 from __future__ import annotations
 
+from pathlib import Path
 from string import Template
 from typing import Any, Dict
 
@@ -181,22 +182,22 @@ QToolTip {
 
 /* Header and sidebar */
 #Header {
-    background-color: ${header_bg};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 ${header_top}, stop:1 ${header_bg});
     color: ${window_text};
     border-bottom: 1px solid ${border};
-    padding: 8px 14px;
+    padding: 0px;
 }
 #Sidebar {
     background-color: ${sidebar_bg};
     color: ${window_text};
     border-right: 1px solid ${border};
-    padding: 10px 8px;
+    padding: 0px;
 }
 #NavButton {
     background-color: transparent;
     color: ${window_text};
     border: 1px solid transparent;
-    border-radius: 7px;
+    border-radius: 8px;
     padding: 9px 12px;
     text-align: left;
     font-weight: normal;
@@ -211,6 +212,7 @@ QToolTip {
 #NavButton:checked {
     background-color: ${checked_bg};
     border: 1px solid ${checked_border};
+    border-left: 3px solid ${highlight};
     color: ${window_text};
     font-weight: bold;
 }
@@ -225,6 +227,52 @@ QToolTip {
     color: ${disabled_text};
     border-color: ${border};
 }
+#SidebarStatus {
+    background-color: ${tile_bg};
+    border: 1px solid ${border};
+    border-radius: 9px;
+}
+#SidebarStatus QLabel {
+    padding: 0px;
+    border: none;
+    background-color: transparent;
+}
+#SidebarStatus QLabel#MutedLabel {
+    color: ${sidebar_green};
+    font-size: 9pt;
+    font-weight: bold;
+}
+#SidebarStatus QLabel#StatusPillWarn {
+    background-color: transparent;
+    border: none;
+    border-radius: 0px;
+    padding: 0px;
+    color: ${sidebar_amber};
+    font-size: 9pt;
+    font-weight: bold;
+}
+#SidebarStatus QLabel#StatusPillOff, #SidebarStatus QLabel#DangerLabel {
+    background-color: transparent;
+    border: none;
+    border-radius: 0px;
+    padding: 0px;
+    color: ${sidebar_danger};
+    font-size: 9pt;
+    font-weight: bold;
+}
+#SidebarDaemon {
+    color: ${muted_text};
+    font-size: 8pt;
+}
+#MenuButton {
+    font-size: 14pt;
+    font-weight: bold;
+    padding: 2px 6px;
+}
+#MenuButton::menu-indicator {
+    image: none;
+    width: 0px;
+}
 
 /* Typography */
 #PageTitle {
@@ -232,14 +280,14 @@ QToolTip {
     color: ${window_text};
     font-size: ${page_pt}pt;
     font-weight: bold;
-    padding: 2px 0 6px 0;
+    padding: 0px 0 2px 0;
 }
 #SectionTitle {
     background-color: transparent;
     color: ${window_text};
     font-size: ${section_pt}pt;
     font-weight: bold;
-    padding: 6px 0 3px 0;
+    padding: 2px 0 2px 0;
 }
 #MutedLabel {
     background-color: transparent;
@@ -256,19 +304,65 @@ QToolTip {
     background-color: ${card_bg};
     color: ${text};
     border: 1px solid ${border};
-    border-radius: 10px;
+    border-radius: 12px;
     padding: 12px;
 }
 #AppCard {
     background-color: ${card_bg};
     color: ${text};
     border: 1px solid ${border};
-    border-radius: 8px;
-    padding: 4px 8px;
+    border-radius: 10px;
+    padding: 3px 5px;
 }
 #AppCard:hover {
     background-color: ${card_hover_bg};
     border-color: ${highlight};
+}
+#ServiceTile {
+    background-color: ${tile_bg};
+    border: 1px solid ${border};
+    border-radius: 9px;
+}
+#ServiceTile:hover {
+    background-color: ${tile_hover};
+    border-color: ${border_strong};
+}
+#ServiceTile[checked="true"] {
+    background-color: ${checked_bg};
+    border: 1px solid ${checked_border};
+}
+#ServiceCheck {
+    font-weight: bold;
+    spacing: 8px;
+}
+#TileHint {
+    color: ${muted_text};
+    font-size: 8.5pt;
+}
+#EmptyStateCard {
+    background-color: ${tile_bg};
+    border: 1px dashed ${border_strong};
+    border-radius: 12px;
+}
+#SegmentControl {
+    background-color: ${base};
+    border: 1px solid ${border_strong};
+    border-radius: 13px;
+}
+#DecisionSummary {
+    background-color: ${tile_bg};
+    border: 1px solid ${border};
+    border-radius: 10px;
+}
+#DecisionTitle {
+    color: ${window_text};
+    font-size: ${banner_pt}pt;
+    font-weight: bold;
+}
+#DecisionDestination {
+    color: ${window_text};
+    font-size: ${section_pt}pt;
+    font-weight: bold;
 }
 #InspectorDrawer {
     background-color: ${card_bg};
@@ -452,21 +546,22 @@ QLabel[group="session"], QPushButton[group="session"], QToolButton[group="sessio
     border-color: ${border};
 }
 #CompactChip {
-    background-color: ${base};
-    color: ${text};
-    border: 1px solid ${border_strong};
+    background-color: transparent;
+    color: ${muted_text};
+    border: 1px solid transparent;
     border-radius: 10px;
-    padding: 2px 8px;
+    padding: 3px 9px;
+    font-weight: normal;
 }
 #CompactChip:hover {
     background-color: ${hover_bg};
-    border-color: ${highlight};
+    color: ${window_text};
 }
 #CompactChip:checked {
     background-color: ${checked_bg};
     border: 1px solid ${checked_border};
     color: ${window_text};
-    font-weight: bold;
+    font-weight: normal;
 }
 #CompactChip:checked:hover {
     background-color: ${checked_hover_bg};
@@ -699,18 +794,36 @@ QLineEdit#SearchBox:disabled {
 /* Check boxes and combo boxes */
 QCheckBox {
     color: ${window_text};
-    spacing: 6px;
+    spacing: 8px;
 }
 QCheckBox:focus {
-    border: 2px solid ${highlight};
-    border-radius: 4px;
+    color: ${highlight};
 }
 QCheckBox:disabled {
     color: ${disabled_text};
 }
 QCheckBox::indicator {
-    width: 16px;
-    height: 16px;
+    width: 18px;
+    height: 18px;
+    border-radius: 5px;
+    border: 1px solid ${border_strong};
+    background-color: ${base};
+}
+QCheckBox::indicator:hover {
+    border: 1px solid ${highlight};
+}
+QCheckBox::indicator:checked {
+    background-color: ${primary_bg};
+    border: 1px solid ${primary_bg};
+    image: url(${check_icon});
+}
+QCheckBox::indicator:checked:hover {
+    background-color: ${primary_hover};
+    border-color: ${primary_hover};
+}
+QCheckBox::indicator:disabled {
+    background-color: ${disabled_bg};
+    border: 1px solid ${border};
 }
 QComboBox {
     background-color: ${base};
@@ -847,6 +960,46 @@ QScrollArea > QWidget > QWidget {
 QStackedWidget {
     background-color: transparent;
 }
+QScrollBar:vertical {
+    background: transparent;
+    width: 10px;
+    margin: 2px 2px 2px 0;
+}
+QScrollBar::handle:vertical {
+    background: ${scrollbar};
+    border-radius: 4px;
+    min-height: 30px;
+}
+QScrollBar::handle:vertical:hover {
+    background: ${scrollbar_hover};
+}
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+    height: 0px;
+    background: transparent;
+}
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+    background: transparent;
+}
+QScrollBar:horizontal {
+    background: transparent;
+    height: 10px;
+    margin: 0 2px 2px 2px;
+}
+QScrollBar::handle:horizontal {
+    background: ${scrollbar};
+    border-radius: 4px;
+    min-width: 30px;
+}
+QScrollBar::handle:horizontal:hover {
+    background: ${scrollbar_hover};
+}
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {
+    width: 0px;
+    background: transparent;
+}
+QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
+    background: transparent;
+}
 
 /* Additional object names used by Gatekeeper views */
 #Brand {
@@ -869,8 +1022,9 @@ QStackedWidget {
 }
 #EmptyState {
     background-color: transparent;
-    color: ${muted_text};
-    padding: 24px;
+    color: ${window_text};
+    font-weight: bold;
+    padding: 2px;
 }
 #MissedBox {
     background-color: ${neutral_badge_bg};
@@ -881,7 +1035,7 @@ QStackedWidget {
 #ConnectionRow, #AppTreeHeader, #PermissionRow {
     background-color: ${card_bg};
     border: 1px solid ${border};
-    border-radius: 8px;
+    border-radius: 10px;
 }
 #ConnectionRow:hover, #AppTreeHeader:hover, #PermissionRow:hover {
     background-color: ${card_hover_bg};
@@ -960,6 +1114,9 @@ QLineEdit:focus, QListWidget:focus {
 }
 
 /* Gatekeeper widget specifics */
+#PermissionSentence {
+    font-weight: bold;
+}
 #PermissionRow {
     background-color: transparent;
     border-bottom: 1px solid ${border_subtle};
@@ -1067,9 +1224,12 @@ def _build_stylesheet(app: Any) -> str:
     border_subtle = _mix(mid, window, 0.55)
     border_strong = _mix(mid, window_text, 0.12)
     card_bg = base
-    card_hover_bg = _mix(base, highlight, 0.06)
-    sidebar_bg = _mix(window, base, 0.45)
-    header_bg = _mix(window, base, 0.25)
+    card_hover_bg = _mix(base, highlight, 0.07)
+    tile_bg = _mix(card_bg, window, 0.32)
+    tile_hover = _mix(tile_bg, highlight, 0.08)
+    sidebar_bg = _mix(window, base, 0.40)
+    header_bg = _mix(window, base, 0.16)
+    header_top = _mix(header_bg, highlight, 0.07)
     hover_bg = _mix(base, highlight, 0.14)
     pressed_bg = _mix(base, highlight, 0.26)
     checked_bg = _mix(base, highlight, 0.24)
@@ -1100,7 +1260,12 @@ def _build_stylesheet(app: Any) -> str:
     info_border = _mix(base, highlight, 0.45)
     warning_bg = _mix(base, amber, 0.15)
     warning_text = _ensure_contrast(window_text, warning_bg, 4.5)
+    sidebar_green = _ensure_contrast(green, tile_bg, 4.5)
+    sidebar_amber = _ensure_contrast(amber, tile_bg, 4.5)
+    sidebar_danger = _ensure_contrast(red, tile_bg, 4.5)
     toast_bg = _mix(base, highlight, 0.16)
+    scrollbar = _mix(mid, window, 0.18)
+    scrollbar_hover = _mix(highlight, window, 0.35)
     toast_text = _ensure_contrast(window_text, toast_bg, 4.5)
     toast_border = _mix(base, highlight, 0.55)
 
@@ -1119,6 +1284,10 @@ def _build_stylesheet(app: Any) -> str:
     pending_disabled_border = _mix(red_dark, white, 0.20)
 
     sizes = _font_sizes(font)
+    try:
+        check_icon = Path(__file__).with_name("check.png").as_posix()
+    except Exception:
+        check_icon = ""
 
     mapping: Dict[str, str] = {
         "window": _hex(window),
@@ -1156,6 +1325,15 @@ def _build_stylesheet(app: Any) -> str:
         "card_hover_bg": _hex(card_hover_bg),
         "header_bg": _hex(header_bg),
         "sidebar_bg": _hex(sidebar_bg),
+        "header_top": _hex(header_top),
+        "tile_bg": _hex(tile_bg),
+        "tile_hover": _hex(tile_hover),
+        "sidebar_green": _hex(sidebar_green),
+        "sidebar_amber": _hex(sidebar_amber),
+        "sidebar_danger": _hex(sidebar_danger),
+        "scrollbar": _hex(scrollbar),
+        "scrollbar_hover": _hex(scrollbar_hover),
+        "check_icon": check_icon,
         "muted_text": _hex(muted_text),
         "danger_text": _hex(danger_text),
         "link_color": _hex(link_color),

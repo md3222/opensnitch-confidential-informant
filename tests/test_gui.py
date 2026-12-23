@@ -1269,6 +1269,64 @@ class NewUiRequestTests(_GuiTestBase):
         _wait_until(self.app, lambda: "block-major-google" not in daemon.rules_snapshot())
         self.assertFalse(settings.service_checks["google"].isChecked())
 
+    def test_block_linux_port_checkboxes_create_visible_rules(self):
+        daemon = self.connect_daemon()
+        self.window._select_page(3)
+        _pump(self.app, 120)
+        settings = self.window.settings_page
+        for key in ("cups", "avahi", "netbios", "ssh"):
+            self.assertIn(key, settings.service_checks)
+        self.assertFalse(settings.service_checks["avahi"].isChecked())
+        self.assertIn("outgoing traffic", settings.service_checks["avahi"].toolTip())
+        settings.service_checks["avahi"].click()
+        _wait_until(
+            self.app,
+            lambda: any(
+                r.name == "block-linux-avahi" for r in self.controller.rules
+            ),
+        )
+        rule = next(
+            r for r in self.controller.rules if r.name == "block-linux-avahi"
+        )
+        self.assertEqual(rule.action, "deny")
+        self.assertEqual(rule.duration, DURATION_ALWAYS)
+        self.assertTrue(rule.enabled)
+        self.assertEqual(rule.operator.operand, "dest.port")
+        self.assertEqual(rule.operator.type, "regexp")
+        self.assertEqual(rule.operator.data, "^(5353)$")
+        _wait_until(
+            self.app,
+            lambda: "block-linux-avahi" in daemon.rules_snapshot(),
+        )
+        _wait_until(
+            self.app,
+            lambda: settings.service_checks["avahi"].isChecked(),
+        )
+        self.window._select_page(2)
+        _pump(self.app, 120)
+        labels = [
+            lbl.text()
+            for lbl in self.window.permissions_page.findChildren(QtWidgets.QLabel)
+        ]
+        self.assertTrue(
+            any("All apps are blocked from Avahi / mDNS" in t for t in labels)
+        )
+        self.window._select_page(3)
+        _pump(self.app, 100)
+        settings = self.window.settings_page
+        settings.service_checks["avahi"].click()
+        _wait_until(
+            self.app,
+            lambda: all(
+                r.name != "block-linux-avahi" for r in self.controller.rules
+            ),
+        )
+        _wait_until(
+            self.app,
+            lambda: "block-linux-avahi" not in daemon.rules_snapshot(),
+        )
+        self.assertFalse(settings.service_checks["avahi"].isChecked())
+
     def test_bypass_button_releases_pending_and_restores_protection(self):
         daemon = self.connect_daemon()
         fut = daemon.send_askrule(make_connection("firefox", "example.com"))

@@ -47,6 +47,7 @@ from ..rules import (
     normalize_domain,
     rule_has_dest_constraint,
     rule_sentence,
+    _human_port_operator,
 )
 from . import icons
 from .appinfo import app_icon, app_info
@@ -142,6 +143,11 @@ def _sampled_rule_scope_label(rule, mask: bool) -> str:
         if mask:
             return "Hidden site"
         return f"Address {ip.data}" + (f":{port.data}" if port is not None else "")
+    if port is not None:
+        if mask:
+            return "Hidden destination"
+        label = _human_port_operator(port)
+        return label[:1].upper() + label[1:]
     return "Hidden destination" if mask else "Limited scope"
 
 
@@ -908,9 +914,10 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         self.group = group
         self.mask = bool(mask)
         self._busy = False
+        self.setObjectName("DecisionDialog")
         self.setWindowTitle("Allow or block this connection?")
         self.setModal(True)
-        self.setMinimumWidth(500)
+        self.setMinimumWidth(560)
         conn = group.representative.connection
         path = str(getattr(conn, "process_path", "") or "")
         args = list(getattr(conn, "process_args", []) or [])
@@ -920,27 +927,39 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         app_name = info.name if path else "Background process"
 
         outer = QtWidgets.QVBoxLayout(self)
-        outer.setContentsMargins(22, 18, 22, 18)
-        outer.setSpacing(12)
+        outer.setContentsMargins(24, 20, 24, 20)
+        outer.setSpacing(14)
 
         header = QtWidgets.QHBoxLayout()
         header.setSpacing(12)
         alert_icon = QtWidgets.QLabel()
-        alert_icon.setPixmap(icons.exclamation_pixmap(30))
+        alert_icon.setPixmap(icons.exclamation_pixmap(34))
         header.addWidget(alert_icon, 0, Qt.AlignTop)
         app_icon_label = QtWidgets.QLabel()
-        app_icon_label.setPixmap(app_icon(path, args, 42).pixmap(42, 42))
+        app_icon_label.setPixmap(app_icon(path, args, 48).pixmap(48, 48))
         header.addWidget(app_icon_label, 0, Qt.AlignTop)
         text_col = QtWidgets.QVBoxLayout()
-        text_col.setSpacing(3)
+        text_col.setSpacing(2)
         if group.count > 1:
             title_text = f"{app_name} has tried {group.count} times"
         else:
             title_text = f"{app_name} wants to connect"
         title = QtWidgets.QLabel(title_text)
-        title.setObjectName("PendingTitle")
+        title.setObjectName("DecisionTitle")
         title.setWordWrap(True)
         text_col.addWidget(title)
+        subtitle = QtWidgets.QLabel("A connection is paused until you choose.")
+        subtitle.setObjectName("MutedLabel")
+        subtitle.setWordWrap(True)
+        text_col.addWidget(subtitle)
+        header.addLayout(text_col, 1)
+        outer.addLayout(header)
+
+        summary = QtWidgets.QFrame()
+        summary.setObjectName("DecisionSummary")
+        summary_layout = QtWidgets.QVBoxLayout(summary)
+        summary_layout.setContentsMargins(14, 11, 14, 11)
+        summary_layout.setSpacing(4)
         if self.mask:
             dest_text = "Hidden destination"
         else:
@@ -953,9 +972,10 @@ class PendingDecisionDialog(QtWidgets.QDialog):
                     or "Unknown destination"
                 )
         dest = QtWidgets.QLabel(f"To: {dest_text}")
-        dest.setObjectName("PendingDestination")
+        dest.setObjectName("DecisionDestination")
         dest.setWordWrap(True)
-        text_col.addWidget(dest)
+        dest.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        summary_layout.addWidget(dest)
         proto = str(getattr(conn, "protocol", "") or "").lower()
         port = str(getattr(conn, "dst_port", 0) or "")
         _kind, label, purpose = netcommon.port_service(proto, port)
@@ -963,29 +983,30 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         service = QtWidgets.QLabel(service_text)
         service.setObjectName("MutedLabel")
         service.setWordWrap(True)
-        text_col.addWidget(service)
+        summary_layout.addWidget(service)
         since = time.strftime("%H:%M:%S", time.localtime(group.created))
         waiting = QtWidgets.QLabel(
             f"Waiting since {since} · paused until you answer"
         )
         waiting.setObjectName("MutedLabel")
         waiting.setWordWrap(True)
-        text_col.addWidget(waiting)
-        header.addLayout(text_col, 1)
-        outer.addLayout(header)
+        summary_layout.addWidget(waiting)
+        outer.addWidget(summary)
 
         choices = _scope_choices_for_proto(conn, self.mask)
-        scope_row = QtWidgets.QHBoxLayout()
-        scope_label = QtWidgets.QLabel("Applies to:")
+        scope_label = QtWidgets.QLabel("Applies to")
         scope_label.setObjectName("MutedLabel")
-        scope_row.addWidget(scope_label)
+        scope_label.setWordWrap(False)
+        outer.addWidget(scope_label)
+        scope_row = QtWidgets.QHBoxLayout()
+        scope_row.setSpacing(8)
         self._scope_combo = QtWidgets.QComboBox()
         self._scope_combo.setSizeAdjustPolicy(
             QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon
         )
         self._scope_combo.setMinimumContentsLength(10)
         self._scope_combo.setSizePolicy(
-            QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed
+            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed
         )
         for choice_label, scope in choices:
             self._scope_combo.addItem(choice_label, scope)
@@ -1014,7 +1035,7 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         for btn in self._buttons:
             btn.setAutoDefault(False)
             btn.setDefault(False)
-            btn.setMinimumHeight(38)
+            btn.setMinimumHeight(40)
             btn.setSizePolicy(
                 QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed
             )
@@ -1045,6 +1066,23 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         self._block.clicked.connect(
             lambda: self._choose("deny", DURATION_ALWAYS)
         )
+        self.setMinimumWidth(580)
+        self.adjustSize()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        QtCore.QTimer.singleShot(0, self._fit_content)
+
+    def _fit_content(self) -> None:
+        # Word-wrapped labels need one layout pass at the final width before
+        # the dialog height is accurate.
+        try:
+            layout = self.layout()
+            if layout is not None:
+                layout.activate()
+            self.resize(max(580, self.width()), max(self.height(), self.sizeHint().height()))
+        except Exception:
+            pass
 
     def _on_scope_changed(self, _index: int) -> None:
         scope = self._scope_combo.currentData() or SCOPE_APP
@@ -1404,10 +1442,10 @@ class InspectorDrawer(QtWidgets.QFrame):
         self.controller = controller
         self.view: ConnectionView | None = None
         self.setObjectName("InspectorDrawer")
-        self.setMinimumWidth(360)
-        self.setMaximumWidth(410)
+        self.setMinimumWidth(400)
+        self.setMaximumWidth(450)
         root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
+        root.setContentsMargins(18, 16, 18, 14)
         root.setSpacing(10)
         header = QtWidgets.QHBoxLayout()
         title = QtWidgets.QLabel("Connection details")
@@ -1648,28 +1686,75 @@ class InspectorDrawer(QtWidgets.QFrame):
 # ---------------------------------------------------------------------------
 
 
+class PresetTile(QtWidgets.QFrame):
+    """Compact selectable tile wrapping a checkbox for Settings presets."""
+
+    def __init__(self, name: str, hint: str, tooltip: str, parent=None):
+        super().__init__(parent)
+        self.setObjectName("ServiceTile")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip(tooltip)
+        self.setProperty("checked", False)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 9)
+        layout.setSpacing(2)
+        self.check = QtWidgets.QCheckBox(name.replace("&", "&&"))
+        self.check.setObjectName("ServiceCheck")
+        self.check.setToolTip(tooltip)
+        self.check.setCursor(Qt.PointingHandCursor)
+        layout.addWidget(self.check)
+        self.hint = QtWidgets.QLabel(hint)
+        self.hint.setObjectName("TileHint")
+        self.hint.setWordWrap(True)
+        self.hint.setIndent(26)
+        self.hint.setToolTip(tooltip)
+        self.hint.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        layout.addWidget(self.hint)
+        self.check.toggled.connect(self.sync_checked)
+
+    def sync_checked(self, *_args) -> None:
+        checked = bool(self.check.isChecked())
+        if self.property("checked") == checked:
+            return
+        self.setProperty("checked", checked)
+        try:
+            self.style().unpolish(self)
+            self.style().polish(self)
+        except Exception:
+            pass
+
+    def mousePressEvent(self, event):
+        if (
+            event.button() == Qt.LeftButton
+            and self.check.isEnabled()
+            and self.isEnabled()
+        ):
+            self.check.toggle()
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+
 class PermissionRow(QtWidgets.QFrame):
     toggle_requested = pyqtSignal(object, bool)
     delete_requested = pyqtSignal(object)
 
-    def __init__(self, rule, mask: bool = False, parent=None):
+    def __init__(self, rule, mask: bool = False, parent=None, compact: bool = False):
         super().__init__(parent)
         self.rule = rule
         self.setObjectName("PermissionRow")
         self.setFrameShape(QtWidgets.QFrame.NoFrame)
-        layout = QtWidgets.QHBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(10)
         ident = app_identifier_for_rule(rule)
         icon_label = QtWidgets.QLabel()
-        icon_label.setPixmap(app_icon(ident, [], 28).pixmap(28, 28))
-        layout.addWidget(icon_label, 0, Qt.AlignTop)
-        text_col = QtWidgets.QVBoxLayout()
-        text_col.setSpacing(2)
+        if ident:
+            icon_pix = app_icon(ident, [], 30).pixmap(30, 30)
+        else:
+            icon_pix = icons.app_letter_icon("All", 30).pixmap(30, 30)
+        icon_label.setPixmap(icon_pix)
+
         sentence = QtWidgets.QLabel(masked_rule_sentence(rule, mask))
         sentence.setWordWrap(True)
         sentence.setObjectName("PermissionSentence" if rule.enabled else "MutedLabel")
-        text_col.addWidget(sentence)
         sub_bits = [_sampled_rule_scope_label(rule, mask)]
         if duration_group(rule.duration) == "permanent":
             sub_bits.append("Pinned · Always")
@@ -1680,27 +1765,57 @@ class PermissionRow(QtWidgets.QFrame):
         sub = QtWidgets.QLabel(" · ".join(sub_bits))
         sub.setObjectName("MutedLabel")
         sub.setWordWrap(True)
-        text_col.addWidget(sub)
-        layout.addLayout(text_col, 1)
         badge = make_badge(
             "Allowed" if rule.action == ACTION_ALLOW else "Blocked",
             "allowed" if rule.action == ACTION_ALLOW else "blocked",
         )
         if not rule.enabled:
             badge.setEnabled(False)
-        layout.addWidget(badge, 0, Qt.AlignTop)
         self.toggle_box = QtWidgets.QCheckBox("On")
         self.toggle_box.setChecked(bool(rule.enabled))
         self.toggle_box.setToolTip("Turn this permission on or off")
         self.toggle_box.toggled.connect(self._on_toggled)
-        layout.addWidget(self.toggle_box, 0, Qt.AlignTop)
         delete = QtWidgets.QPushButton("Remove")
         delete.setObjectName("GhostButton")
         delete.setAutoDefault(False)
         delete.setToolTip("Remove this permission (undo available for 10 seconds)")
         delete.clicked.connect(self._on_delete_clicked)
-        layout.addWidget(delete, 0, Qt.AlignTop)
         self.delete_button = delete
+
+        if compact:
+            outer = QtWidgets.QVBoxLayout(self)
+            outer.setContentsMargins(8, 8, 8, 8)
+            outer.setSpacing(6)
+            top = QtWidgets.QHBoxLayout()
+            top.setSpacing(8)
+            top.addWidget(icon_label, 0, Qt.AlignTop)
+            text_col = QtWidgets.QVBoxLayout()
+            text_col.setSpacing(2)
+            text_col.addWidget(sentence)
+            text_col.addWidget(sub)
+            top.addLayout(text_col, 1)
+            outer.addLayout(top)
+            controls = QtWidgets.QHBoxLayout()
+            controls.setSpacing(8)
+            controls.addWidget(badge, 0, Qt.AlignVCenter)
+            controls.addStretch(1)
+            controls.addWidget(self.toggle_box, 0, Qt.AlignVCenter)
+            controls.addWidget(delete, 0, Qt.AlignVCenter)
+            outer.addLayout(controls)
+            return
+
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(10)
+        layout.addWidget(icon_label, 0, Qt.AlignTop)
+        text_col = QtWidgets.QVBoxLayout()
+        text_col.setSpacing(2)
+        text_col.addWidget(sentence)
+        text_col.addWidget(sub)
+        layout.addLayout(text_col, 1)
+        layout.addWidget(badge, 0, Qt.AlignTop)
+        layout.addWidget(self.toggle_box, 0, Qt.AlignTop)
+        layout.addWidget(delete, 0, Qt.AlignTop)
 
     def _on_delete_clicked(self) -> None:
         self.delete_button.setEnabled(False)
@@ -1732,8 +1847,8 @@ class AppCard(QtWidgets.QFrame):
         self.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.setCursor(Qt.PointingHandCursor)
         layout = QtWidgets.QHBoxLayout(self)
-        layout.setContentsMargins(4, 4, 8, 4)
-        layout.setSpacing(6)
+        layout.setContentsMargins(8, 7, 10, 7)
+        layout.setSpacing(10)
         has_children = bool(
             app_data.get("live")
             or app_data.get("rules")
@@ -1744,7 +1859,7 @@ class AppCard(QtWidgets.QFrame):
         self.expand_button.setText("▾" if self.expanded else "▸")
         self.expand_button.setAutoRaise(True)
         self.expand_button.setFixedWidth(18)
-        self.expand_button.setFixedHeight(22)
+        self.expand_button.setFixedHeight(24)
         self.expand_button.setToolTip(
             "Hide details" if self.expanded else "Show connections and permissions"
         )
@@ -1757,13 +1872,18 @@ class AppCard(QtWidgets.QFrame):
             self.expand_button.setVisible(False)
         layout.addWidget(self.expand_button, 0, Qt.AlignVCenter)
         icon_label = QtWidgets.QLabel()
-        icon_label.setPixmap(app_icon(app_data["icon_ident"], app_data.get("args", []), 28).pixmap(28, 28))
+        icon_label.setPixmap(
+            app_icon(app_data["icon_ident"], app_data.get("args", []), 34).pixmap(34, 34)
+        )
         layout.addWidget(icon_label, 0, Qt.AlignVCenter)
+
+        text_col = QtWidgets.QVBoxLayout()
+        text_col.setSpacing(2)
         name_row = QtWidgets.QHBoxLayout()
-        name_row.setSpacing(6)
+        name_row.setSpacing(7)
         name = QtWidgets.QLabel(app_data["name"])
         name.setObjectName("CardTitle")
-        name_row.addWidget(name)
+        name_row.addWidget(name, 0, Qt.AlignVCenter)
         state = app_data["state"]
         identifier = app_data.get("identifier", "")
         if not identifier:
@@ -1776,7 +1896,8 @@ class AppCard(QtWidgets.QFrame):
             badge_text, kind = "Waiting for you", "waiting"
         else:
             badge_text, kind = "Asks each time", "neutral"
-        name_row.addWidget(make_badge(badge_text, kind))
+        name_row.addWidget(make_badge(badge_text, kind), 0, Qt.AlignVCenter)
+
         subtitle_bits = []
         live_views = list(app_data.get("live") or [])
         if live_views:
@@ -1797,14 +1918,17 @@ class AppCard(QtWidgets.QFrame):
         subtitle.setObjectName("MutedLabel")
         if app_data.get("description"):
             subtitle.setToolTip(app_data["description"])
-        name_row.addWidget(subtitle)
+        name_row.addWidget(subtitle, 0, Qt.AlignVCenter)
         name_row.addStretch(1)
-        layout.addLayout(name_row, 1)
+        text_col.addLayout(name_row)
+        layout.addLayout(text_col, 1)
+
         if identifier:
-            choices = QtWidgets.QWidget()
+            choices = QtWidgets.QFrame()
+            choices.setObjectName("SegmentControl")
             choices_layout = QtWidgets.QHBoxLayout(choices)
-            choices_layout.setContentsMargins(0, 0, 0, 0)
-            choices_layout.setSpacing(3)
+            choices_layout.setContentsMargins(2, 2, 2, 2)
+            choices_layout.setSpacing(2)
             self._buttons = {}
             self._button_group = QtWidgets.QButtonGroup(choices)
             self._button_group.setExclusive(True)
@@ -1818,8 +1942,10 @@ class AppCard(QtWidgets.QFrame):
                 btn.setCheckable(True)
                 btn.setToolTip(tip)
                 btn.setAutoDefault(False)
-                btn.setFixedHeight(24)
-                btn.setMinimumWidth(0)
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.setFixedHeight(26)
+                btn.setMinimumWidth(82)
+                btn.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
                 btn.clicked.connect(
                     lambda _checked=False, v=value: self._on_choice_clicked(v)
                 )
@@ -1863,8 +1989,8 @@ class AppDetailDrawer(QtWidgets.QFrame):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("InspectorDrawer")
-        self.setMinimumWidth(360)
-        self.setMaximumWidth(420)
+        self.setMinimumWidth(390)
+        self.setMaximumWidth(450)
         root = QtWidgets.QVBoxLayout(self)
         root.setContentsMargins(16, 14, 16, 14)
         root.setSpacing(10)
@@ -2010,7 +2136,7 @@ class AppDetailDrawer(QtWidgets.QFrame):
                 h.setObjectName("MutedLabel")
                 self._content.addWidget(h)
                 for rule in items:
-                    row = PermissionRow(rule, mask)
+                    row = PermissionRow(rule, mask, compact=True)
                     row.toggle_requested.connect(self.toggle_requested.emit)
                     row.delete_requested.connect(self.delete_requested.emit)
                     self._content.addWidget(row)

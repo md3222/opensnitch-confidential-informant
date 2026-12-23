@@ -15,6 +15,7 @@ from .proto_bridge import (
     ACTION_DENY,
     DURATION_ALWAYS,
     OPERAND_DEST_HOST,
+    OPERAND_DEST_PORT,
     RULE_TYPE_REGEXP,
     ui_pb2,
 )
@@ -189,12 +190,127 @@ MAJOR_SERVICES: tuple[MajorService, ...] = (
     ),
 )
 
-SERVICE_BY_KEY = {service.key: service for service in MAJOR_SERVICES}
+@dataclass(frozen=True)
+class LinuxService:
+    key: str
+    name: str
+    ports: tuple[int, ...]
+    note: str
+
+
+# Common Linux/LAN service ports.  Each entry is one ordinary deny rule on
+# ``dest.port`` for all apps, so it is visible and removable in Permissions.
+# These block outgoing connections to the ports; incoming connections are still
+# outside OpenSnitch's app-permission model and are shown read-only in Activity.
+LINUX_SERVICES: tuple[LinuxService, ...] = (
+    LinuxService(
+        "cups",
+        "CUPS printing",
+        (631, 515, 9100),
+        "IPP / LPD / raw printing",
+    ),
+    LinuxService(
+        "avahi",
+        "Avahi / mDNS",
+        (5353,),
+        "Local device discovery (mDNS)",
+    ),
+    LinuxService(
+        "netbios",
+        "NetBIOS",
+        (137, 138, 139),
+        "LAN name and session service",
+    ),
+    LinuxService(
+        "smb",
+        "Samba / SMB",
+        (445,),
+        "Windows / Samba file sharing",
+    ),
+    LinuxService(
+        "upnp",
+        "UPnP / SSDP",
+        (1900,),
+        "Router and smart-device discovery",
+    ),
+    LinuxService(
+        "llmnr",
+        "LLMNR",
+        (5355,),
+        "Local multicast name lookup",
+    ),
+    LinuxService(
+        "nfs",
+        "RPC / NFS",
+        (111, 2049),
+        "Portmapper and network filesystem",
+    ),
+    LinuxService(
+        "ssh",
+        "SSH",
+        (22,),
+        "Remote shell and SFTP",
+    ),
+    LinuxService(
+        "vnc",
+        "VNC remote desktop",
+        (5900, 5901, 5902, 5903),
+        "Remote desktop servers",
+    ),
+    LinuxService(
+        "x11",
+        "Remote X11",
+        tuple(range(6000, 6007)),
+        "Remote X11 display connections",
+    ),
+)
+
+MAJOR_SERVICE_BY_KEY = {service.key: service for service in MAJOR_SERVICES}
+LINUX_SERVICE_BY_KEY = {service.key: service for service in LINUX_SERVICES}
+SERVICE_BY_KEY = {**MAJOR_SERVICE_BY_KEY, **LINUX_SERVICE_BY_KEY}
+ALL_SERVICES = MAJOR_SERVICES + LINUX_SERVICES
 
 
 def _escape_domain(domain: str) -> str:
     # Preset domains are plain DNS names (letters, digits, dots, hyphens).
     return normalize_domain(domain).replace(".", r"\.")
+
+
+def _service_ports(service) -> tuple[int, ...]:
+    ports = getattr(service, "ports", ()) or ()
+    cleaned = []
+    for port in ports:
+        try:
+            value = int(port)
+        except (TypeError, ValueError):
+            continue
+        if 0 < value <= 65535 and value not in cleaned:
+            cleaned.append(value)
+    return tuple(sorted(cleaned))
+
+
+def format_port_ranges(ports) -> str:
+    """Compact human form of a port set: ``137–139, 445``."""
+    values = sorted({int(p) for p in ports if 0 < int(p) <= 65535})
+    parts: list[str] = []
+    idx = 0
+    while idx < len(values):
+        end = idx
+        while end + 1 < len(values) and values[end + 1] == values[end] + 1:
+            end += 1
+        if end - idx >= 2:
+            parts.append(f"{values[idx]}–{values[end]}")
+        else:
+            parts.extend(str(v) for v in values[idx : end + 1])
+        idx = end + 1
+    return ", ".join(parts)
+
+
+def ports_label(ports) -> str:
+    values = sorted({int(p) for p in ports if 0 < int(p) <= 65535})
+    if not values:
+        return "port"
+    return ("port " if len(values) == 1 else "ports ") + format_port_ranges(values)
 
 
 def service_domain_pattern(service: MajorService) -> str:
@@ -203,16 +319,29 @@ def service_domain_pattern(service: MajorService) -> str:
     return rf"^(|.*\.)({domains})$"
 
 
-def service_rule_base_name(service: MajorService) -> str:
-    return f"block-major-{service.key}"
+def service_port_pattern(service) -> str:
+    """RE2/Python regexp matching the service's destination ports."""
+    ports = _service_ports(service)
+    return "^(" + "|".join(str(port) for port in ports) + ")$"
 
 
-def service_rule_description(service: MajorService) -> str:
+def service_rule_base_name(service) -> str:
+    prefix = "block-linux" if _service_ports(service) else "block-major"
+    return f"{prefix}-{service.key}"
+
+
+def service_rule_description(service) -> str:
+    ports = _service_ports(service)
+    if ports:
+        return (
+            f"All apps are blocked from {service.name} "
+            f"({ports_label(ports)}) — Always"
+        )
     return f"All apps are blocked from {service.name} — Always"
 
 
 def build_service_block_rule(
-    service: MajorService,
+    service,
     existing_names=(),
     created: int | None = None,
 ) -> object:
@@ -229,14 +358,18 @@ def build_service_block_rule(
         created=int(created if created is not None else time.time()),
     )
     rule.operator.type = RULE_TYPE_REGEXP
-    rule.operator.operand = OPERAND_DEST_HOST
-    rule.operator.data = service_domain_pattern(service)
+    if _service_ports(service):
+        rule.operator.operand = OPERAND_DEST_PORT
+        rule.operator.data = service_port_pattern(service)
+    else:
+        rule.operator.operand = OPERAND_DEST_HOST
+        rule.operator.data = service_domain_pattern(service)
     rule.operator.sensitive = False
     rule.description = service_rule_description(service)
     return rule
 
 
-def rule_matches_service(rule, service: MajorService) -> bool:
+def rule_matches_service(rule, service) -> bool:
     """True when *rule* is this preset's global destination block rule."""
     try:
         if rule.action != ACTION_DENY or rule.duration != DURATION_ALWAYS:
@@ -247,10 +380,16 @@ def rule_matches_service(rule, service: MajorService) -> bool:
         if len(ops) != 1:
             return False
         op = ops[0]
+        if _service_ports(service):
+            expected_operand = OPERAND_DEST_PORT
+            expected_data = service_port_pattern(service)
+        else:
+            expected_operand = OPERAND_DEST_HOST
+            expected_data = service_domain_pattern(service)
         return (
-            op.operand == OPERAND_DEST_HOST
+            op.operand == expected_operand
             and op.type == RULE_TYPE_REGEXP
-            and op.data == service_domain_pattern(service)
+            and op.data == expected_data
         )
     except Exception:
         return False

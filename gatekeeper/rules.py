@@ -562,6 +562,34 @@ def _human_host_operator(op) -> str:
     return op.data
 
 
+def _human_port_operator(op) -> str:
+    """Turn a port match operator into 'port 22' / 'ports 137–139'."""
+    data = str(getattr(op, "data", "") or "")
+    if op.type == RULE_TYPE_REGEXP:
+        match = re.fullmatch(r"\^\(([0-9|]+)\)\$", data.strip())
+        if match:
+            try:
+                ports = sorted({int(p) for p in match.group(1).split("|") if p})
+            except ValueError:
+                ports = []
+            if ports:
+                ranges: list[str] = []
+                idx = 0
+                while idx < len(ports):
+                    end = idx
+                    while end + 1 < len(ports) and ports[end + 1] == ports[end] + 1:
+                        end += 1
+                    if end - idx >= 2:
+                        ranges.append(f"{ports[idx]}–{ports[end]}")
+                    else:
+                        ranges.extend(str(p) for p in ports[idx : end + 1])
+                    idx = end + 1
+                prefix = "port " if len(ports) == 1 else "ports "
+                return prefix + ", ".join(ranges)
+        return f"ports matching {data}"
+    return f"port {data}"
+
+
 def _target_phrase(rule) -> str:
     ops = flatten_operators(rule.operator)
     host = next((op for op in ops if op.operand == OPERAND_DEST_HOST), None)
@@ -596,10 +624,13 @@ def _target_phrase(rule) -> str:
         phrase = f"the network {net.data}"
     elif ip is not None:
         phrase = ip.data
+    elif port is not None:
+        phrase = ""
     else:
         return ""
     if port is not None:
-        phrase += f" on port {port.data}"
+        port_phrase = _human_port_operator(port)
+        phrase = f"{phrase} on {port_phrase}" if phrase else port_phrase
     if proto is not None:
         phrase += f" ({proto.data.upper()})"
     return phrase

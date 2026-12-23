@@ -6,7 +6,7 @@
 
 ![Gatekeeper Activity view](docs/screenshots/activity.png)
 
-> **148 automated tests passing** · Python 3 · PyQt5 · gRPC · OpenSnitch 1.6.9 protocol
+> **151 automated tests passing** · Python 3 · PyQt5 · gRPC · OpenSnitch 1.6.9 protocol
 > Built to run on KDE/X11 today, with a TUI companion (`netwatch`) and staged cutover/rollback tooling.
 
 ---
@@ -68,6 +68,7 @@ The result is a firewall that feels less like a packet inspector and more like a
 - **Prompt cards** — **Allow once**, **Always allow**, **Block**, **Decide later** (parks the request collapsed, never hides it), expandable scope choices (whole app, exact site, site + subdomains, exact address/port/protocol), session-only blocking, elapsed wait time, safety copy, and remote-access warnings. No default autofocus action.
 - **Red `!` everywhere** — tray icon overlay, tooltip ("1 decision waiting"), window title, Activity banner/queue, `QApplication.alert()` taskbar urgency, and a critical KDE notification pointer. Keep running in the tray when closing the window; quitting with pending requests warns clearly.
 - **Apps** — app cards with Allowed / Blocked / Ask me master controls, live requests, and readable permissions.
+- **Blocklists in Settings** — one-click checkboxes for major websites/apps (Google, Meta, Amazon, Microsoft, Apple, TikTok, X, Reddit, Netflix, Discord, Spotify) and common Linux/LAN service ports (CUPS, Avahi/mDNS, NetBIOS, Samba/SMB, UPnP/SSDP, LLMNR, RPC/NFS, SSH, VNC, remote X11). Each tick is an ordinary visible Block permission you can review or remove in Permissions. Port blocks cover outgoing connections; incoming traffic is not controlled by Gatekeeper.
 - **Permissions** — human sentences ("Firefox can use the internet — Always", "KRunner is blocked from reaching a hidden destination"), **Always** pinned group and muted **While app is open** group, enable/disable, remove with a 10-second **Undo** toast, scroll position preserved while you work.
 - **Inspector** — click any outbound row for friendly destination, owner/location/ASN, PTR, process details, full local/remote endpoints, port purpose, live speed, transferred totals, and rule scope chooser. Search, owners, ASN, WHOIS and raw data are hidden behind Details/Advanced.
 - **Live speeds** — per-socket TCP byte counters from `ss -i` sampled in the background and converted into live upload/download rates; listening sockets with no counters show `—` rather than fake zeros.
@@ -81,6 +82,8 @@ The result is a firewall that feels less like a packet inspector and more like a
 | Apps | Permissions |
 | --- | --- |
 | ![Apps view](docs/screenshots/apps.png) | ![Permissions view](docs/screenshots/permissions.png) |
+| **Settings** | |
+| ![Settings view with Linux service port blocks](docs/screenshots/settings.png) | |
 
 ---
 
@@ -130,7 +133,7 @@ cd gatekeeper
 
 The wrapper sets `PYTHONPATH` to the repository root, `QT_QPA_PLATFORM=offscreen` and `PYTHONDONTWRITEBYTECODE=1` before running `python3 -m unittest discover -s tests`.
 
-Current suite: **148 tests**, covering:
+Current suite: **151 tests**, covering:
 
 - shared netwatch parsing/grouping/WHOIS/PTR/`/proc` helpers (`test_netcommon`)
 - rule construction, validation, plain-English descriptions and matching (`test_rules`)

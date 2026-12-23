@@ -9,7 +9,7 @@ import subprocess
 import threading
 import time
 
-from PyQt5 import QtCore, QtWidgets
+from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QApplication
 
@@ -59,7 +59,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setWindowTitle("Gatekeeper")
         self.setWindowIcon(icons.tray_icon(0, controller.protected))
         self.resize(1200, 720)
-        self.setMinimumSize(940, 580)
+        self.setMinimumSize(1000, 600)
         self._build_ui()
         self._build_tray()
         self.controller.status_changed.connect(self._on_status_changed)
@@ -86,10 +86,10 @@ class MainWindow(QtWidgets.QMainWindow):
         header = QtWidgets.QFrame()
         header.setObjectName("Header")
         hl = QtWidgets.QHBoxLayout(header)
-        hl.setContentsMargins(16, 10, 16, 10)
-        hl.setSpacing(12)
+        hl.setContentsMargins(16, 9, 16, 9)
+        hl.setSpacing(10)
         brand_icon = QtWidgets.QLabel()
-        brand_icon.setPixmap(icons.tray_icon(0, True).pixmap(28, 28))
+        brand_icon.setPixmap(icons.tray_icon(0, True).pixmap(30, 30))
         hl.addWidget(brand_icon)
         brand = QtWidgets.QLabel("Gatekeeper")
         brand.setObjectName("Brand")
@@ -118,10 +118,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.search = QtWidgets.QLineEdit()
         self.search.setObjectName("SearchBox")
-        self.search.setPlaceholderText("Search apps, websites, owners")
+        self.search.setPlaceholderText("Search apps, sites")
         self.search.setClearButtonEnabled(True)
-        self.search.setMinimumWidth(290)
-        self.search.setMaximumWidth(360)
+        self.search.setFixedWidth(270)
+        self.search.addAction(
+            icons.search_icon(QtGui.QColor("#8a9099"), 16),
+            QtWidgets.QLineEdit.LeadingPosition,
+        )
         self.search.textChanged.connect(self._on_search_changed)
         hl.addWidget(self.search)
 
@@ -133,12 +136,15 @@ class MainWindow(QtWidgets.QMainWindow):
             "Privacy mask hides websites, addresses, owners and history labels. "
             "Decisions still work and permissions never change."
         )
+        self.mask_btn.setCursor(Qt.PointingHandCursor)
         self.mask_btn.clicked.connect(self._on_mask_button_clicked)
         hl.addWidget(self.mask_btn)
 
         self.menu_btn = QtWidgets.QToolButton()
+        self.menu_btn.setObjectName("MenuButton")
         self.menu_btn.setText("⋮")
         self.menu_btn.setToolTip("Menu")
+        self.menu_btn.setFixedWidth(32)
         self.menu_btn.setPopupMode(QtWidgets.QToolButton.InstantPopup)
         menu = QtWidgets.QMenu(self.menu_btn)
         self.action_advanced = menu.addAction("Advanced mode…")
@@ -161,27 +167,54 @@ class MainWindow(QtWidgets.QMainWindow):
         cl.setSpacing(0)
         sidebar = QtWidgets.QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(178)
+        sidebar.setFixedWidth(208)
         sl = QtWidgets.QVBoxLayout(sidebar)
-        sl.setContentsMargins(12, 16, 12, 12)
-        sl.setSpacing(6)
+        sl.setContentsMargins(10, 14, 10, 10)
+        sl.setSpacing(5)
         self.nav_group = QtWidgets.QButtonGroup(self)
         self.nav_group.setExclusive(True)
         self.nav_buttons = []
-        for idx, label in enumerate(("Activity", "Apps", "Permissions", "Settings")):
+        nav_specs = (
+            ("Activity", "activity"),
+            ("Apps", "apps"),
+            ("Permissions", "permissions"),
+            ("Settings", "settings"),
+        )
+        nav_color = QtGui.QColor(self.palette().color(self.foregroundRole()))
+        nav_color.setAlpha(185)
+        for idx, (label, icon_name) in enumerate(nav_specs):
             btn = QtWidgets.QPushButton(label)
             btn.setObjectName("NavButton")
             btn.setCheckable(True)
             btn.setAutoDefault(False)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setIcon(icons.nav_icon(icon_name, nav_color, 18))
+            btn.setIconSize(QtCore.QSize(18, 18))
             btn.clicked.connect(lambda _checked=False, i=idx: self._select_page(i))
             self.nav_group.addButton(btn, idx)
             self.nav_buttons.append(btn)
             sl.addWidget(btn)
         sl.addStretch(1)
+        status_card = QtWidgets.QFrame()
+        status_card.setObjectName("SidebarStatus")
+        status_layout = QtWidgets.QHBoxLayout(status_card)
+        status_layout.setContentsMargins(10, 8, 8, 8)
+        status_layout.setSpacing(8)
+        self.sidebar_dot = QtWidgets.QLabel()
+        self.sidebar_dot.setFixedSize(12, 12)
+        status_layout.addWidget(self.sidebar_dot, 0, Qt.AlignTop)
+        status_text = QtWidgets.QVBoxLayout()
+        status_text.setSpacing(1)
         self.sidebar_status = QtWidgets.QLabel("Protection off")
         self.sidebar_status.setObjectName("MutedLabel")
         self.sidebar_status.setWordWrap(True)
-        sl.addWidget(self.sidebar_status)
+        status_text.addWidget(self.sidebar_status)
+        self.sidebar_daemon = QtWidgets.QLabel("OpenSnitch not connected")
+        self.sidebar_daemon.setObjectName("SidebarDaemon")
+        self.sidebar_daemon.setWordWrap(True)
+        status_text.addWidget(self.sidebar_daemon)
+        status_layout.addLayout(status_text, 1)
+        sl.addWidget(status_card)
         cl.addWidget(sidebar)
 
         self.stack = QtWidgets.QStackedWidget()
@@ -373,6 +406,28 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sidebar_status.setObjectName(sidebar_obj)
         self.sidebar_status.style().unpolish(self.sidebar_status)
         self.sidebar_status.style().polish(self.sidebar_status)
+        version_getter = getattr(self.controller, "daemon_version", None)
+        try:
+            version = str(version_getter() or "").strip() if callable(version_getter) else ""
+        except Exception:
+            version = ""
+        if state == "protected":
+            dot_color = "green"
+            daemon_text = f"OpenSnitch {version}".strip() if version else "OpenSnitch connected"
+        elif state == "bypassed":
+            dot_color = "amber"
+            daemon_text = (
+                f"OpenSnitch {version} · paused" if version else "OpenSnitch connected · paused"
+            )
+        else:
+            dot_color = "gray"
+            daemon_text = "Not connected"
+        if hasattr(self, "sidebar_dot"):
+            pix = icons.status_dot_pixmap(dot_color, 10)
+            if pix is not None and not pix.isNull():
+                self.sidebar_dot.setPixmap(pix)
+        if hasattr(self, "sidebar_daemon"):
+            self.sidebar_daemon.setText(daemon_text)
         self._sync_bypass_controls()
         self._refresh_tray_and_title()
 

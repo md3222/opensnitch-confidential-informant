@@ -675,6 +675,55 @@ class ServicePresetTests(unittest.TestCase):
             "block-major-google",
         )
 
+    def test_linux_port_presets_build_and_match(self):
+        cups = SERVICE_BY_KEY["cups"]
+        rule = build_service_block_rule(cups)
+        self.assertEqual(rule.name, "block-linux-cups")
+        self.assertEqual(rule.action, ACTION_DENY)
+        self.assertEqual(rule.duration, DURATION_ALWAYS)
+        self.assertEqual(rule.operator.operand, OPERAND_DEST_PORT)
+        self.assertEqual(rule.operator.type, RULE_TYPE_REGEXP)
+        for port in ("631", "515", "9100"):
+            self.assertIn(port, rule.operator.data)
+        self.assertIn("All apps are blocked from CUPS printing", rule.description)
+        self.assertTrue(rule_matches_service(rule, cups))
+        self.assertFalse(rule_matches_service(rule, SERVICE_BY_KEY["google"]))
+        self.assertTrue(rule_matches_fields(rule, {"dst_port": 631}))
+        self.assertTrue(rule_matches_fields(rule, {"dst_port": "9100"}))
+        self.assertFalse(rule_matches_fields(rule, {"dst_port": 80}))
+
+    def test_linux_port_preset_toggle_creates_and_removes_rule(self):
+        controller = self._make_controller([])
+        self.assertNotIn("netbios", controller.blocked_service_keys())
+        result = self._wait_async(
+            lambda cb: controller.set_service_block_async("netbios", True, cb)
+        )
+        self.assertTrue(result.ok, result.error)
+        rule = result.rule
+        self.assertEqual(rule.name, "block-linux-netbios")
+        self.assertEqual(rule.operator.operand, OPERAND_DEST_PORT)
+        self.assertEqual(rule.operator.type, RULE_TYPE_REGEXP)
+        self.assertEqual(
+            set(rule.operator.data.strip("^()$").split("|")),
+            {"137", "138", "139"},
+        )
+        self.assertIn("netbios", controller.blocked_service_keys())
+        self.assertEqual(
+            [
+                r.name
+                for r in matching_service_rules(
+                    self.service.get_rules(), SERVICE_BY_KEY["netbios"]
+                )
+            ],
+            ["block-linux-netbios"],
+        )
+        remove = self._wait_async(
+            lambda cb: controller.set_service_block_async("netbios", False, cb)
+        )
+        self.assertTrue(remove.ok, remove.error)
+        self.assertEqual(self.service.get_rules(), [])
+        self.assertNotIn("netbios", controller.blocked_service_keys())
+
     def test_partial_delete_failure_rolls_back_removed_duplicates(self):
         rules = [
             self._google_rule("block-major-google", enabled=True),

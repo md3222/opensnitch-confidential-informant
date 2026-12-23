@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import logging
+import re
 import threading
 from concurrent import futures
 from dataclasses import dataclass
@@ -28,7 +29,7 @@ from ..rules import (
     rule_has_dest_constraint,
 )
 from ..services import (
-    MAJOR_SERVICES,
+    ALL_SERVICES,
     SERVICE_BY_KEY,
     build_service_block_rule,
     matching_service_rules,
@@ -206,7 +207,15 @@ class GatekeeperController(QObject):
         return group_pending(self._pending)
 
     def daemon_version(self) -> str:
-        return self._daemon_version or str(self._status.get("version", "") or "")
+        if self._daemon_version:
+            return self._daemon_version
+        # Node summary "version" is the node's kernel release on a real
+        # OpenSnitch daemon; only treat it as a daemon version when it looks
+        # like a short semantic version (mock/tests/custom nodes).
+        status_version = str(self._status.get("version", "") or "").strip()
+        if re.fullmatch(r"\d+(\.\d+){1,3}", status_version):
+            return status_version
+        return ""
 
     def service_configured(self) -> bool:
         return bool(self._status.get("subscribed"))
@@ -535,7 +544,7 @@ class GatekeeperController(QObject):
         """Return keys of currently enabled block-major-server permissions."""
         blocked: set[str] = set()
         rules = self._rules
-        for service in MAJOR_SERVICES:
+        for service in ALL_SERVICES:
             if any(
                 rule.enabled
                 for rule in matching_service_rules(rules, service)
