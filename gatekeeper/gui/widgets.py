@@ -1,0 +1,1738 @@
+"""Reusable widgets for Gatekeeper's consumer-first UI."""
+
+from __future__ import annotations
+
+import time
+from typing import Callable, Sequence
+
+from PyQt5 import QtCore, QtGui, QtWidgets
+from PyQt5.QtCore import Qt, pyqtSignal
+
+from .. import netcommon
+from ..proto_bridge import (
+    ACTION_ALLOW,
+    DURATION_ALWAYS,
+    DURATION_ONCE,
+    DURATION_UNTIL_RESTART,
+    OPERAND_DEST_HOST,
+    OPERAND_DEST_IP,
+    OPERAND_DEST_NETWORK,
+    OPERAND_DEST_PORT,
+    OPERAND_PROCESS_COMMAND,
+    OPERAND_PROCESS_ID,
+    OPERAND_PROCESS_PATH,
+    OPERAND_PROTOCOL,
+    OPERAND_USER_ID,
+    RULE_TYPE_LIST,
+    RULE_TYPE_REGEXP,
+    RULE_TYPE_SIMPLE,
+    clone,
+    ui_pb2,
+)
+from ..rules import (
+    DESTINATION_OPERANDS,
+    SCOPE_APP,
+    SCOPE_DOMAIN,
+    SCOPE_ENDPOINT,
+    SCOPE_HOST,
+    action_label,
+    app_identifier_for_rule,
+    base_domain,
+    describe_scope,
+    duration_group,
+    duration_label,
+    flatten_operators,
+    friendly_app_name,
+    is_remote_access_identifier,
+    normalize_domain,
+    rule_has_dest_constraint,
+    rule_sentence,
+)
+from . import icons
+from .appinfo import app_icon, app_info
+from .netwatch_model import (
+    ConnectionView,
+    DestinationInfo,
+    display_destination,
+    display_endpoint,
+    display_ptr,
+    display_service,
+    display_whois,
+    country_name,
+)
+
+# ---------------------------------------------------------------------------
+# Formatting / masking helpers
+# ---------------------------------------------------------------------------
+
+
+def format_elapsed(seconds: float) -> str:
+    seconds = max(0.0, float(seconds))
+    if seconds < 2:
+        return "just now"
+    if seconds < 60:
+        return f"{int(seconds)}s ago"
+    minutes, secs = divmod(int(seconds), 60)
+    if minutes < 60:
+        return f"{minutes}m {secs:02d}s ago"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes:02d}m ago"
+
+
+def format_last_seen(view: ConnectionView, now: float | None = None) -> str:
+    now = time.time() if now is None else now
+    delta = max(0.0, now - view.last_seen)
+    if delta < 2.5:
+        return "last seen just now"
+    return f"last seen {format_elapsed(delta)}"
+
+
+def masked_rule_sentence(rule, mask: bool) -> str:
+    if not mask:
+        return rule_sentence(rule)
+    app = friendly_app_name(app_identifier_for_rule(rule))
+    has_dest = rule_has_dest_constraint(rule)
+    if rule.action == ACTION_ALLOW:
+        verb = "can reach a hidden destination" if has_dest else "can use the internet"
+    else:
+        verb = (
+            "is blocked from reaching a hidden destination"
+            if has_dest
+            else "is blocked from using the internet"
+        )
+    return f"{app} {verb} — {duration_label(rule.duration)}"
+
+
+def _host_operator(rule):
+    for op in flatten_operators(rule.operator):
+        if op.operand == OPERAND_DEST_HOST:
+            return op
+    return None
+
+
+def _sampled_rule_scope_label(rule, mask: bool) -> str:
+    """Short plain-language scope label for a rule row."""
+    if not rule_has_dest_constraint(rule):
+        return "Whole app"
+    ops = flatten_operators(rule.operator)
+    host = next((op for op in ops if op.operand == OPERAND_DEST_HOST), None)
+    ip = next((op for op in ops if op.operand == OPERAND_DEST_IP), None)
+    port = next((op for op in ops if op.operand == OPERAND_DEST_PORT), None)
+    listed = next(
+        (
+            op
+            for op in ops
+            if op.operand
+            in ("lists.domains", "lists.domains_regexp", "lists.ips", "lists.nets")
+        ),
+        None,
+    )
+    if host is not None:
+        if mask:
+            return "Hidden site"
+        if host.type == RULE_TYPE_REGEXP:
+            return "Site + subdomains"
+        return f"Only {host.data}"
+    if listed is not None:
+        return "Hidden site" if mask else "Listed destinations"
+    if ip is not None:
+        if mask:
+            return "Hidden site"
+        return f"Address {ip.data}" + (f":{port.data}" if port is not None else "")
+    return "Hidden destination" if mask else "Limited scope"
+
+
+def _technical_details_for_proto(connection, controller, mask: bool) -> list[tuple[str, str]]:
+    resolver = controller.resolver
+    dst_ip = str(getattr(connection, "dst_ip", "") or "")
+    dst_host = str(getattr(connection, "dst_host", "") or "")
+    dst_port = int(getattr(connection, "dst_port", 0) or 0)
+    protocol = str(getattr(connection, "protocol", "") or "")
+    # Never trigger WHOIS/PTR lookups (which also populate on-disk caches)
+    # while the privacy mask is on.
+    info = resolver.lookup(dst_ip) if dst_ip and not mask else None
+    if info is None:
+        info = DestinationInfo(
+            host="" if mask else dst_host,
+            category="name",
+            category_label="" if mask else dst_host,
+            plain="" if mask else dst_host,
+        )
+    kind, label, purpose = netcommon.port_service(protocol.lower(), str(dst_port))
+    proc_path = str(getattr(connection, "process_path", "") or "")
+    proc_args = list(getattr(connection, "process_args", []) or [])
+    local_ep = f"{getattr(connection, 'src_ip', '') or '?'}:{getattr(connection, 'src_port', 0) or 0}"
+    remote_ep = f"{dst_host + ' ' if dst_host else ''}{dst_ip or '?'}:{dst_port}"
+    return [
+        ("App", friendly_app_name(proc_path)),
+        ("Process path", proc_path or "Unknown"),
+        ("Command", "Hidden details" if mask else (" ".join(proc_args) or "Not available")),
+        ("Process ID", str(getattr(connection, "process_id", 0) or "Unknown")),
+        ("User", f"uid {getattr(connection, 'user_id', '')}"),
+        ("Direction", "Sending (outbound)"),
+        ("Protocol", protocol.upper() or "Unknown"),
+        ("Local endpoint", local_ep if not mask else "Hidden destination"),
+        ("Remote endpoint", remote_ep if not mask else "Hidden destination"),
+        ("Website / host name", display_ptr(info, mask) if dst_ip else (dst_host if not mask else "Hidden destination")),
+        ("Owner / location", display_whois(info, mask)),
+        ("ASN", (info.asn or "Not available") if not mask else "Hidden destination"),
+        ("Connection purpose", "Hidden details" if mask else f"{label} — {purpose}"),
+    ]
+
+
+def _technical_details_for_view(view: ConnectionView, mask: bool) -> list[tuple[str, str]]:
+    direction = view.direction
+    if view.is_inbound and not direction.startswith("Info only"):
+        direction = direction + " (info only)"
+    return [
+        ("App", view.app_name),
+        ("Process path", view.app_path or "Not visible (owned by another user)"),
+        ("Command", "Hidden details" if mask else (view.process_command or "Not available")),
+        ("Process ID", str(view.process_pid or "Unknown")),
+        ("User", view.process_user or "Unknown"),
+        ("Direction", direction),
+        ("Live speed", (
+            f"{connection_speed_texts(view)[0]}  {connection_speed_texts(view)[1]}"
+            if view.has_traffic_counters
+            else "Not available for this connection type"
+        )),
+        ("Transferred", (
+            f"Sent {netcommon.fmt_bytes(view.tx_total)} · Received {netcommon.fmt_bytes(view.rx_total)}"
+            if view.has_traffic_counters
+            else "Not available"
+        )),
+        ("Protocol / state", f"{view.proto.upper()} {view.state}"),
+        ("Local endpoint", display_endpoint(view.local_host, view.local_port, mask)),
+        ("Remote endpoint", display_endpoint(view.remote_host, view.remote_port, mask)),
+        ("Website / host name", display_ptr(view.destination, mask)),
+        ("Owner / location", display_whois(view.destination, mask)),
+        ("ASN", (view.destination.asn or "Not available") if not mask else "Hidden destination"),
+        ("Connection purpose", display_service(view, mask)),
+    ]
+
+
+def _scope_choices_for_proto(connection, mask: bool) -> list[tuple[str, str]]:
+    dst_host = normalize_domain(str(getattr(connection, "dst_host", "") or ""))
+    dst_ip = str(getattr(connection, "dst_ip", "") or "")
+    dst_port = int(getattr(connection, "dst_port", 0) or 0)
+    protocol = str(getattr(connection, "protocol", "") or "").lower()
+    choices = [("Whole app", SCOPE_APP)]
+    if dst_host:
+        choices.append(("Only this exact site", SCOPE_HOST))
+        choices.append(("This site + subdomains", SCOPE_DOMAIN))
+    if dst_ip or dst_port:
+        choices.append(("Only this address + port", SCOPE_ENDPOINT))
+    return choices
+
+
+def _scope_choices_for_view(view: ConnectionView, mask: bool) -> list[tuple[str, str]]:
+    choices = [("Whole app", SCOPE_APP)]
+    host = view.dst_host
+    if host:
+        choices.append(("Only this exact site", SCOPE_HOST))
+        choices.append(("This site + subdomains", SCOPE_DOMAIN))
+    if view.remote_host and view.remote_host not in ("*", "0.0.0.0", "::", "?"):
+        choices.append(("Only this address + port", SCOPE_ENDPOINT))
+    return choices
+
+
+def _scope_detail_for_proto(scope: str, connection, mask: bool) -> str:
+    app_path = str(getattr(connection, "process_path", "") or "")
+    app_name = friendly_app_name(app_path) if app_path else "this app"
+    dst_host = normalize_domain(str(getattr(connection, "dst_host", "") or ""))
+    dst_ip = str(getattr(connection, "dst_ip", "") or "")
+    dst_port = int(getattr(connection, "dst_port", 0) or 0)
+    protocol = str(getattr(connection, "protocol", "") or "").upper()
+    if scope == SCOPE_APP:
+        return f"Any internet connection from {app_name}."
+    if scope == SCOPE_HOST:
+        if mask:
+            return "Only this exact hidden site (subdomains are not included)."
+        return f"Only {dst_host or 'this site'} — subdomains are not included."
+    if scope == SCOPE_DOMAIN:
+        if mask:
+            return "The hidden site's domain and all of its subdomains."
+        domain = base_domain(dst_host)
+        return f"{domain} and all subdomains (*.{domain})."
+    if scope == SCOPE_ENDPOINT:
+        if mask:
+            return "Only this hidden address and port."
+        text = f"Only {dst_ip or 'this destination'}"
+        if dst_port:
+            text += f" port {dst_port}"
+        if protocol in ("TCP", "UDP"):
+            text += f" ({protocol})"
+        return text + "."
+    return ""
+
+
+def _scope_detail_for_view(scope: str, view: ConnectionView, mask: bool) -> str:
+    if scope == SCOPE_APP:
+        return f"Any internet connection from {view.app_name}."
+    if scope == SCOPE_HOST:
+        if mask:
+            return "Only this exact hidden site (subdomains are not included)."
+        return f"Only {view.dst_host or 'this site'} — subdomains are not included."
+    if scope == SCOPE_DOMAIN:
+        if mask:
+            return "The hidden site's domain and all of its subdomains."
+        domain = base_domain(view.dst_host)
+        return f"{domain} and all subdomains (*.{domain})."
+    if scope == SCOPE_ENDPOINT:
+        if mask:
+            return "Only this hidden address and port."
+        text = f"Only {view.remote_host or 'this destination'}"
+        if view.remote_port:
+            text += f" port {view.remote_port}"
+        if view.proto:
+            text += f" ({view.proto.upper()})"
+        return text + "."
+    return ""
+
+
+def clear_layout(layout) -> None:
+    while layout is not None and layout.count():
+        item = layout.takeAt(0)
+        widget = item.widget()
+        if widget is not None:
+            widget.setParent(None)
+            widget.deleteLater()
+        else:
+            child = item.layout()
+            if child is not None:
+                clear_layout(child)
+
+
+def preserve_scroll(scroll_area, value: int) -> None:
+    """Restore a QScrollArea's vertical position after rebuilding contents.
+
+    Layout/scrollbar ranges update asynchronously after widgets are replaced
+    (and after deleteLater events are processed), so retry at a few short
+    intervals to keep the user's place in long lists.
+    """
+    try:
+        target = max(0, int(value))
+    except (TypeError, ValueError):
+        return
+    if scroll_area is None:
+        return
+    bar = scroll_area.verticalScrollBar()
+
+    def restore() -> None:
+        try:
+            holder = scroll_area.widget()
+            if holder is not None:
+                layout = holder.layout()
+                if layout is not None:
+                    layout.activate()
+            bar.setValue(min(target, max(0, bar.maximum())))
+        except Exception:
+            pass
+
+    QtCore.QTimer.singleShot(0, restore)
+    QtCore.QTimer.singleShot(35, restore)
+    QtCore.QTimer.singleShot(120, restore)
+
+
+def connection_speed_texts(view: ConnectionView) -> tuple[str, str, str]:
+    """Return (up text, down text, tooltip) for a connection's live speeds."""
+    if not view.has_traffic_counters:
+        return (
+            "↑ —",
+            "↓ —",
+            "Live speed is not available for this connection type (for example listening or UDP sockets).",
+        )
+    up = f"↑ {netcommon.fmt_rate(view.tx_bps)}"
+    down = f"↓ {netcommon.fmt_rate(view.rx_bps)}"
+    tooltip = (
+        f"Live speed for this connection: up {netcommon.fmt_rate(view.tx_bps)}, "
+        f"down {netcommon.fmt_rate(view.rx_bps)}"
+    )
+    return up, down, tooltip
+
+
+class FlowLayout(QtWidgets.QLayout):
+    """Left-to-right layout that wraps children to new rows as needed."""
+
+    def __init__(self, parent=None, hspacing: int = 6, vspacing: int = 6):
+        super().__init__(parent)
+        self._items = []
+        self._hspacing = hspacing
+        self._vspacing = vspacing
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item):
+        self._items.append(item)
+
+    def count(self):
+        return len(self._items)
+
+    def itemAt(self, index):
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index):
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self):
+        return Qt.Orientations(0)
+
+    def hasHeightForWidth(self):
+        return True
+
+    def heightForWidth(self, width):
+        return self._do_layout(QtCore.QRect(0, 0, width, 0), True)
+
+    def setGeometry(self, rect):
+        super().setGeometry(rect)
+        self._do_layout(rect, False)
+
+    def sizeHint(self):
+        return self.minimumSize()
+
+    def minimumSize(self):
+        size = QtCore.QSize()
+        for item in self._items:
+            size = size.expandedTo(item.minimumSize())
+        margins = self.contentsMargins()
+        size += QtCore.QSize(margins.left() + margins.right(), margins.top() + margins.bottom())
+        return size
+
+    def _do_layout(self, rect, test_only):
+        margins = self.contentsMargins()
+        effective = rect.adjusted(margins.left(), margins.top(), -margins.right(), -margins.bottom())
+        x = effective.x()
+        y = effective.y()
+        line_height = 0
+        for item in self._items:
+            hint = item.sizeHint()
+            next_x = x + hint.width() + self._hspacing
+            if next_x - self._hspacing > effective.right() and line_height > 0:
+                x = effective.x()
+                y = y + line_height + self._vspacing
+                next_x = x + hint.width() + self._hspacing
+                line_height = 0
+            if not test_only:
+                item.setGeometry(QtCore.QRect(QtCore.QPoint(x, y), hint))
+            x = next_x
+            line_height = max(line_height, hint.height())
+        return y + line_height - rect.y() + margins.bottom()
+
+
+class ElidedLabel(QtWidgets.QLabel):
+    """Single-line label that elides with an ellipsis instead of forcing width."""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(parent)
+        self._full_text = text or ""
+        self.setSizePolicy(QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred)
+        self.setMinimumWidth(0)
+        self.setToolTip(self._full_text)
+
+    def full_text(self) -> str:
+        return self._full_text
+
+    def set_full_text(self, text: str) -> None:
+        self._full_text = text or ""
+        self.setToolTip(self._full_text)
+        self.update()
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        return QtCore.QSize(min(hint.width(), 120), hint.height())
+
+    def minimumSizeHint(self):
+        hint = super().minimumSizeHint()
+        return QtCore.QSize(0, hint.height())
+
+    def paintEvent(self, event) -> None:
+        painter = QtGui.QPainter(self)
+        try:
+            color = self.palette().color(self.foregroundRole())
+            painter.setPen(color)
+            painter.setFont(self.font())
+            rect = self.contentsRect()
+            elided = self.fontMetrics().elidedText(
+                self._full_text, Qt.ElideRight, max(0, rect.width())
+            )
+            painter.drawText(rect, int(self.alignment()), elided)
+        finally:
+            painter.end()
+
+
+def make_badge(text: str, kind: str = "neutral") -> QtWidgets.QLabel:
+    label = QtWidgets.QLabel(text)
+    label.setObjectName(
+        {
+            "allowed": "BadgeAllowed",
+            "blocked": "BadgeBlocked",
+            "waiting": "BadgeWaiting",
+            "neutral": "BadgeNeutral",
+        }.get(kind, "BadgeNeutral")
+    )
+    label.setAlignment(Qt.AlignCenter)
+    return label
+
+
+# ---------------------------------------------------------------------------
+# Toast
+# ---------------------------------------------------------------------------
+
+
+class ToastBar(QtWidgets.QFrame):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("Toast")
+        self.setVisible(False)
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(16, 10, 12, 10)
+        layout.setSpacing(12)
+        self.label = QtWidgets.QLabel("")
+        self.label.setWordWrap(True)
+        layout.addWidget(self.label, 1)
+        self.undo_button = QtWidgets.QPushButton("Undo")
+        self.undo_button.setObjectName("SecondaryButton")
+        self.undo_button.setVisible(False)
+        self.undo_button.clicked.connect(self._on_undo)
+        layout.addWidget(self.undo_button)
+        self.close_button = QtWidgets.QToolButton()
+        self.close_button.setText("✕")
+        self.close_button.setToolTip("Close")
+        self.close_button.setAutoRaise(True)
+        self.close_button.clicked.connect(self.hide)
+        layout.addWidget(self.close_button)
+        self._undo_callback: Callable[[], None] | None = None
+        self._timer = QtCore.QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.hide)
+
+    def show_message(
+        self,
+        text: str,
+        undo_callback: Callable[[], None] | None = None,
+        duration_ms: int = 10000,
+        undo_label: str = "Undo",
+    ) -> None:
+        self.label.setText(text)
+        self._undo_callback = undo_callback
+        self.undo_button.setText(undo_label)
+        self.undo_button.setVisible(undo_callback is not None)
+        self.setVisible(True)
+        self._timer.start(max(1000, int(duration_ms)))
+
+    def _on_undo(self) -> None:
+        callback = self._undo_callback
+        self._undo_callback = None
+        self.undo_button.setVisible(False)
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# Pending prompt widgets
+# ---------------------------------------------------------------------------
+
+
+class PendingBanner(QtWidgets.QFrame):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("PendingBanner")
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(12)
+        icon_label = QtWidgets.QLabel()
+        icon_label.setPixmap(icons.exclamation_pixmap(34))
+        layout.addWidget(icon_label)
+        text_layout = QtWidgets.QVBoxLayout()
+        text_layout.setSpacing(2)
+        self.title = QtWidgets.QLabel("")
+        self.title.setObjectName("PendingBannerTitle")
+        self.title.setWordWrap(True)
+        self.subtitle = QtWidgets.QLabel(
+            "Connections are paused until you answer. The app may not work until you choose."
+        )
+        self.subtitle.setWordWrap(True)
+        self.subtitle.setObjectName("PendingBannerSubtitle")
+        text_layout.addWidget(self.title)
+        text_layout.addWidget(self.subtitle)
+        layout.addLayout(text_layout, 1)
+
+    def set_summary(self, decisions: int, apps: int, frozen: int) -> None:
+        if apps <= 1 and decisions <= 1:
+            title = "1 app is waiting for your answer"
+        elif apps <= 1:
+            title = f"1 app has {decisions} decisions waiting"
+        else:
+            title = f"{apps} apps are waiting for your answer"
+        if frozen > decisions:
+            title += f" ({frozen} paused connections)"
+        self.title.setText(title)
+
+
+class PendingCard(QtWidgets.QFrame):
+    decided = pyqtSignal(list, str, str, str)
+    park_toggled = pyqtSignal(tuple)
+
+    def __init__(
+        self,
+        controller,
+        group,
+        collapsed: bool = False,
+        mask: bool = False,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.controller = controller
+        self.group = group
+        self.collapsed = bool(collapsed)
+        self.mask = bool(mask)
+        self.setObjectName("PendingCard")
+        self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self._build()
+
+    # -- helpers -----------------------------------------------------------
+
+    @property
+    def connection(self):
+        return self.group.representative.connection
+
+    @property
+    def _tokens(self) -> list:
+        return list(self.group.tokens)
+
+    def _app_details(self):
+        conn = self.connection
+        path = str(getattr(conn, "process_path", "") or "")
+        args = list(getattr(conn, "process_args", []) or [])
+        if not path and args:
+            path = args[0]
+        info = app_info(path, args) if path else app_info("", [])
+        return path, args, info
+
+    def _destination_text(self) -> str:
+        if self.mask:
+            return "Hidden destination"
+        try:
+            return self.controller.resolver.describe_connection(self.connection, False)
+        except Exception:
+            return str(getattr(self.connection, "dst_host", "") or getattr(self.connection, "dst_ip", "") or "Unknown destination")
+
+    def _service_text(self) -> str:
+        if self.mask:
+            return "Hidden details"
+        conn = self.connection
+        proto = str(getattr(conn, "protocol", "") or "").lower()
+        port = str(getattr(conn, "dst_port", 0) or "")
+        _kind, label, purpose = netcommon.port_service(proto, port)
+        return f"{label} — {purpose}" if purpose else label
+
+    def _on_scope_changed(self, _index: int) -> None:
+        if not hasattr(self, "_scope_detail"):
+            return
+        scope = self._scope_combo.currentData() or SCOPE_APP
+        self._scope_detail.setText(
+            _scope_detail_for_proto(scope, self.connection, self.mask)
+        )
+
+    def update_elapsed(self, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        if hasattr(self, "_waiting_label"):
+            since = time.strftime("%H:%M:%S", time.localtime(self.group.created))
+            self._waiting_label.setText(
+                f"Waiting since {since} · {format_elapsed(now - self.group.created)}"
+            )
+        if hasattr(self, "_dest_label") and self._dest_label is not None:
+            text = f"To: {self._destination_text()}"
+            if self._dest_label.text() != text:
+                self._dest_label.setText(text)
+
+    def _build(self) -> None:
+        path, args, info = self._app_details()
+        app_name = info.name if path else "An app"
+        conn = self.connection
+        count = self.group.count
+        dest = self._destination_text()
+        service = self._service_text()
+        remote_tool = is_remote_access_identifier(path)
+        outer = QtWidgets.QVBoxLayout(self)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(10)
+
+        header = QtWidgets.QHBoxLayout()
+        header.setSpacing(12)
+        alert_icon = QtWidgets.QLabel()
+        alert_icon.setPixmap(icons.exclamation_pixmap(30))
+        header.addWidget(alert_icon, 0, Qt.AlignTop)
+        app_icon_label = QtWidgets.QLabel()
+        app_icon_label.setPixmap(app_icon(path, args, 40).pixmap(40, 40))
+        header.addWidget(app_icon_label, 0, Qt.AlignTop)
+        text_col = QtWidgets.QVBoxLayout()
+        text_col.setSpacing(3)
+        if self.collapsed:
+            title_text = f"{app_name} — parked, still waiting"
+        elif count > 1:
+            title_text = f"{app_name} has tried {count} times — still waiting"
+        else:
+            title_text = f"{app_name} wants to connect"
+        title = QtWidgets.QLabel(title_text)
+        title.setObjectName("PendingTitle")
+        title.setWordWrap(True)
+        text_col.addWidget(title)
+        dest_label = QtWidgets.QLabel(f"To: {dest}")
+        dest_label.setObjectName("PendingDestination")
+        dest_label.setWordWrap(True)
+        self._dest_label = dest_label
+        text_col.addWidget(dest_label)
+        service_label = QtWidgets.QLabel(service)
+        service_label.setObjectName("MutedLabel")
+        service_label.setWordWrap(True)
+        text_col.addWidget(service_label)
+        meta_row = QtWidgets.QHBoxLayout()
+        self._waiting_label = QtWidgets.QLabel("")
+        self._waiting_label.setObjectName("MutedLabel")
+        self._waiting_label.setWordWrap(True)
+        meta_row.addWidget(self._waiting_label, 1)
+        if remote_tool:
+            warn = make_badge("Remote access tool — choose carefully", "blocked")
+            warn.setToolTip(
+                "This app can provide remote access to this computer or tether "
+                "connectivity. Gatekeeper will never approve it automatically."
+            )
+            meta_row.addWidget(warn)
+        text_col.addLayout(meta_row)
+        header.addLayout(text_col, 1)
+        outer.addLayout(header)
+        self.update_elapsed()
+
+        if self.collapsed:
+            row = QtWidgets.QHBoxLayout()
+            row.addStretch(1)
+            show_btn = QtWidgets.QPushButton("Show decision")
+            show_btn.setObjectName("SecondaryButton")
+            show_btn.setAutoDefault(False)
+            show_btn.clicked.connect(lambda: self.park_toggled.emit(self.group.group_key))
+            row.addWidget(show_btn)
+            outer.addLayout(row)
+            return
+
+        paused = QtWidgets.QLabel(
+            "This connection is paused until you answer. The app may not work until you choose."
+        )
+        paused.setObjectName("InfoBox")
+        paused.setWordWrap(True)
+        outer.addWidget(paused)
+
+        # Options (scope + block duration)
+        self._options_widget = QtWidgets.QWidget()
+        options_layout = QtWidgets.QVBoxLayout(self._options_widget)
+        options_layout.setContentsMargins(0, 0, 0, 0)
+        options_layout.setSpacing(6)
+        scope_row = QtWidgets.QHBoxLayout()
+        scope_label = QtWidgets.QLabel("Applies to:")
+        scope_label.setObjectName("MutedLabel")
+        scope_row.addWidget(scope_label)
+        self._scope_combo = QtWidgets.QComboBox()
+        self._scope_combo.setSizeAdjustPolicy(
+            QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon
+        )
+        self._scope_combo.setMinimumContentsLength(10)
+        self._scope_combo.setSizePolicy(
+            QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed
+        )
+        self._scope_choices = _scope_choices_for_proto(conn, self.mask)
+        for label, scope in self._scope_choices:
+            self._scope_combo.addItem(label, scope)
+        scope_row.addWidget(self._scope_combo, 1)
+        options_layout.addLayout(scope_row)
+        self._scope_detail = QtWidgets.QLabel("")
+        self._scope_detail.setObjectName("MutedLabel")
+        self._scope_detail.setWordWrap(True)
+        self._scope_detail.setText(
+            _scope_detail_for_proto(SCOPE_APP, conn, self.mask)
+        )
+        self._scope_combo.currentIndexChanged.connect(self._on_scope_changed)
+        options_layout.addWidget(self._scope_detail)
+        block_row = QtWidgets.QHBoxLayout()
+        block_label = QtWidgets.QLabel("Block for:")
+        block_label.setObjectName("MutedLabel")
+        block_row.addWidget(block_label)
+        self._block_duration_combo = QtWidgets.QComboBox()
+        self._block_duration_combo.addItem("Always (undoable)", DURATION_ALWAYS)
+        self._block_duration_combo.addItem("While app is open", DURATION_UNTIL_RESTART)
+        block_row.addWidget(self._block_duration_combo, 1)
+        options_layout.addLayout(block_row)
+        self._options_widget.setVisible(False)
+        outer.addWidget(self._options_widget)
+
+        # Action buttons (wrap on narrow windows)
+        button_holder = QtWidgets.QWidget()
+        button_row = FlowLayout(button_holder, 8, 6)
+        allow_once = QtWidgets.QPushButton("Allow once")
+        allow_once.setObjectName("SecondaryButton")
+        allow_once.setToolTip("Let this connection through one time")
+        always_allow = QtWidgets.QPushButton("Always allow")
+        always_allow.setObjectName("PrimaryButton")
+        always_allow.setToolTip("Remember this permission until you remove it")
+        block = QtWidgets.QPushButton("Block")
+        block.setObjectName("DangerButton")
+        block.setToolTip("Block this app; you can undo or remove this permission later")
+        decide_later = QtWidgets.QPushButton("Decide later")
+        decide_later.setObjectName("GhostButton")
+        decide_later.setToolTip("Park this request; it stays waiting and no decision is made")
+        for btn in (allow_once, always_allow, block, decide_later):
+            btn.setAutoDefault(False)
+            btn.setDefault(False)
+            btn.setFocusPolicy(Qt.TabFocus)
+            btn.setMinimumHeight(36)
+            btn.setMinimumWidth(0)
+        button_row.addWidget(allow_once)
+        button_row.addWidget(always_allow)
+        button_row.addWidget(block)
+        outer.addWidget(button_holder)
+
+        def current_scope() -> str:
+            data = self._scope_combo.currentData()
+            return data or SCOPE_APP
+
+        allow_once.clicked.connect(
+            lambda: self.decided.emit(self._tokens, "allow", DURATION_ONCE, current_scope())
+        )
+        always_allow.clicked.connect(
+            lambda: self.decided.emit(self._tokens, "allow", DURATION_ALWAYS, current_scope())
+        )
+        block.clicked.connect(
+            lambda: self.decided.emit(
+                self._tokens,
+                "deny",
+                self._block_duration_combo.currentData() or DURATION_ALWAYS,
+                current_scope(),
+            )
+        )
+        decide_later.clicked.connect(lambda: self.park_toggled.emit(self.group.group_key))
+
+        # Keyboard shortcuts only while focus is inside this card, to avoid
+        # accidental global decisions.
+        self.setFocusPolicy(Qt.StrongFocus)
+        shortcuts = [
+            ("A", allow_once.click),
+            ("Shift+A", always_allow.click),
+            ("B", block.click),
+        ]
+        for sequence, handler in shortcuts:
+            sc = QtWidgets.QShortcut(QtGui.QKeySequence(sequence), self)
+            sc.setContext(Qt.WidgetWithChildrenShortcut)
+            sc.activated.connect(handler)
+
+        # Secondary row: Decide later / More choices / What is this? (wraps)
+        secondary_holder = QtWidgets.QWidget()
+        secondary = FlowLayout(secondary_holder, 6, 4)
+        more_btn = QtWidgets.QToolButton()
+        more_btn.setText("More choices")
+        more_btn.setCheckable(True)
+        more_btn.setAutoRaise(True)
+        more_btn.setToolTip("Choose a narrower permission or session-only block")
+        whats_btn = QtWidgets.QPushButton("What is this?")
+        whats_btn.setObjectName("LinkButton")
+        whats_btn.setCheckable(True)
+        whats_btn.setAutoDefault(False)
+        secondary.addWidget(decide_later)
+        secondary.addWidget(more_btn)
+        secondary.addWidget(whats_btn)
+        outer.addWidget(secondary_holder)
+
+        more_btn.toggled.connect(self._options_widget.setVisible)
+        self._details_widget = QtWidgets.QWidget()
+        details_layout = QtWidgets.QVBoxLayout(self._details_widget)
+        details_layout.setContentsMargins(0, 4, 0, 0)
+        details_layout.setSpacing(2)
+        for label, value in _technical_details_for_proto(conn, self.controller, self.mask):
+            row = QtWidgets.QHBoxLayout()
+            row.setSpacing(6)
+            lbl = QtWidgets.QLabel(f"{label}:")
+            lbl.setObjectName("MutedLabel")
+            lbl.setMinimumWidth(120)
+            lbl.setMaximumWidth(145)
+            lbl.setWordWrap(True)
+            val = QtWidgets.QLabel(value)
+            val.setWordWrap(True)
+            val.setMinimumWidth(0)
+            val.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            row.addWidget(lbl, 0, Qt.AlignTop)
+            row.addWidget(val, 1)
+            details_layout.addLayout(row)
+        explanation = QtWidgets.QLabel(
+            "Allow once lets just this connection through. Always allow remembers "
+            "a permission you can remove in Permissions. Block stops this app and "
+            "can be undone for 10 seconds after you choose."
+        )
+        explanation.setObjectName("InfoBox")
+        explanation.setWordWrap(True)
+        details_layout.addSpacing(4)
+        details_layout.addWidget(explanation)
+        self._details_widget.setVisible(False)
+        outer.addWidget(self._details_widget)
+        whats_btn.toggled.connect(self._details_widget.setVisible)
+
+
+class ProtectionBanner(QtWidgets.QFrame):
+    restart_requested = pyqtSignal()
+    details_requested = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("WarningBox")
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setSpacing(10)
+        title = QtWidgets.QLabel("Protection is off")
+        title.setObjectName("DangerLabel")
+        layout.addWidget(title)
+        self.body = QtWidgets.QLabel(
+            "Gatekeeper is not connected to OpenSnitch's protection service. "
+            "Apps are not being checked right now."
+        )
+        self.body.setWordWrap(True)
+        layout.addWidget(self.body, 1)
+        restart = QtWidgets.QPushButton("Restart protection")
+        restart.setObjectName("SecondaryButton")
+        restart.setAutoDefault(False)
+        restart.clicked.connect(self.restart_requested.emit)
+        details = QtWidgets.QPushButton("Details")
+        details.setObjectName("GhostButton")
+        details.setAutoDefault(False)
+        details.clicked.connect(self.details_requested.emit)
+        layout.addWidget(restart)
+        layout.addWidget(details)
+
+    def set_state(self, connected: bool, firewall_running: bool) -> None:
+        if not connected:
+            self.body.setText(
+                "Gatekeeper is not connected to OpenSnitch's protection service. "
+                "Apps are not being checked right now."
+            )
+        elif not firewall_running:
+            self.body.setText(
+                "OpenSnitch's protection service is connected, but interception is paused. "
+                "Apps are not being checked right now."
+            )
+
+
+# ---------------------------------------------------------------------------
+# Connection rows / inspector
+# ---------------------------------------------------------------------------
+
+
+class ConnectionRow(QtWidgets.QFrame):
+    clicked = pyqtSignal(object)
+
+    def __init__(
+        self,
+        view: ConnectionView,
+        status_label: str,
+        status_kind: str,
+        mask: bool,
+        selected: bool = False,
+        now: float | None = None,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.view = view
+        self.setObjectName("ConnectionRow")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        if selected:
+            self.setProperty("selected", True)
+            self.setStyleSheet("QFrame#ConnectionRow[selected=\"true\"] { border: 2px solid palette(highlight); }")
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(10)
+        icon_label = QtWidgets.QLabel()
+        icon_label.setPixmap(
+            app_icon(view.app_path or view.app_name, view.process_command.split() if view.process_command else [], 34).pixmap(34, 34)
+        )
+        layout.addWidget(icon_label, 0, Qt.AlignVCenter)
+        text_col = QtWidgets.QVBoxLayout()
+        text_col.setSpacing(2)
+        top = QtWidgets.QHBoxLayout()
+        app_label = QtWidgets.QLabel(view.app_name)
+        app_label.setObjectName("RowTitle")
+        top.addWidget(app_label)
+        if view.is_remote_access:
+            top.addWidget(make_badge("Remote access", "blocked"))
+        top.addWidget(make_badge(status_label, status_kind))
+        top.addStretch(1)
+        text_col.addLayout(top)
+        dest = display_destination(view, mask)
+        service = display_service(view, mask)
+        bottom = ElidedLabel(f"{dest}  ·  {service}")
+        bottom.setObjectName("RowSubtitle")
+        text_col.addWidget(bottom)
+        if view.is_listening:
+            direction_text = "Listening · info only"
+        elif view.is_inbound:
+            direction_text = "Receiving · info only"
+        else:
+            direction_text = view.direction
+        meta_line = ElidedLabel(f"{direction_text} · {format_last_seen(view, now)}")
+        meta_line.setObjectName("MutedLabel")
+        text_col.addWidget(meta_line)
+        layout.addLayout(text_col, 1)
+        up_text, down_text, speed_tip = connection_speed_texts(view)
+        speed_col = QtWidgets.QVBoxLayout()
+        speed_col.setSpacing(2)
+        up_label = QtWidgets.QLabel(up_text)
+        up_label.setObjectName("RowSpeed")
+        up_label.setAlignment(Qt.AlignRight)
+        up_label.setToolTip(speed_tip)
+        down_label = QtWidgets.QLabel(down_text)
+        down_label.setObjectName("RowSpeed")
+        down_label.setAlignment(Qt.AlignRight)
+        down_label.setToolTip(speed_tip)
+        speed_col.addWidget(up_label)
+        speed_col.addWidget(down_label)
+        layout.addLayout(speed_col)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit(self.view)
+        super().mousePressEvent(event)
+
+
+class InspectorDrawer(QtWidgets.QFrame):
+    decision_requested = pyqtSignal(object, str, str, str)
+    closed = pyqtSignal()
+
+    def __init__(self, controller, parent=None):
+        super().__init__(parent)
+        self.controller = controller
+        self.view: ConnectionView | None = None
+        self.setObjectName("InspectorDrawer")
+        self.setMinimumWidth(360)
+        self.setMaximumWidth(410)
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+        header = QtWidgets.QHBoxLayout()
+        title = QtWidgets.QLabel("Connection details")
+        title.setObjectName("SectionTitle")
+        header.addWidget(title)
+        header.addStretch(1)
+        close = QtWidgets.QToolButton()
+        close.setText("✕")
+        close.setToolTip("Close details")
+        close.setAutoRaise(True)
+        close.clicked.connect(self._on_close)
+        header.addWidget(close)
+        root.addLayout(header)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll = scroll
+        self._content_holder = QtWidgets.QWidget()
+        self._content_holder.setSizePolicy(
+            QtWidgets.QSizePolicy.Preferred, QtWidgets.QSizePolicy.Preferred
+        )
+        self._content = QtWidgets.QVBoxLayout(self._content_holder)
+        self._content.setContentsMargins(0, 0, 0, 0)
+        self._content.setSpacing(10)
+        scroll.setWidget(self._content_holder)
+        root.addWidget(scroll, 1)
+
+    def _on_close(self) -> None:
+        self.setVisible(False)
+        self.view = None
+        self.closed.emit()
+
+    def set_connection(self, view: ConnectionView) -> None:
+        previous_key = self.view.key if self.view is not None else None
+        scroll_pos = (
+            self._scroll.verticalScrollBar().value()
+            if previous_key == view.key
+            else 0
+        )
+        self.view = view
+        clear_layout(self._content)
+        mask = self.controller.mask
+        path = view.app_path or view.app_name
+        args = view.process_command.split() if view.process_command else []
+        info = app_info(path, args)
+        top = QtWidgets.QHBoxLayout()
+        icon = QtWidgets.QLabel()
+        icon.setPixmap(app_icon(path, args, 44).pixmap(44, 44))
+        top.addWidget(icon)
+        name_col = QtWidgets.QVBoxLayout()
+        name = QtWidgets.QLabel(info.name if view.app_path else view.app_name)
+        name.setObjectName("DrawerTitle")
+        name.setWordWrap(True)
+        name_col.addWidget(name)
+        if view.app_description:
+            desc = QtWidgets.QLabel(view.app_description)
+            desc.setObjectName("MutedLabel")
+            desc.setWordWrap(True)
+            name_col.addWidget(desc)
+        top.addLayout(name_col, 1)
+        self._content.addLayout(top)
+        status_label, status_kind = self.controller.permission_status(view)
+        for label in (display_destination(view, mask), display_service(view, mask)):
+            lbl = QtWidgets.QLabel(label)
+            lbl.setWordWrap(True)
+            self._content.addWidget(lbl)
+        badge_row = QtWidgets.QHBoxLayout()
+        badge_row.addWidget(make_badge(status_label, status_kind))
+        badge_row.addStretch(1)
+        self._content.addLayout(badge_row)
+
+        if view.is_inbound:
+            info_box = QtWidgets.QLabel(
+                "Receiving connections are shown for information only. App "
+                "permissions control connections an app starts (sending). "
+                "Gatekeeper does not change system firewall rules."
+            )
+            info_box.setObjectName("InfoBox")
+            info_box.setWordWrap(True)
+            self._content.addWidget(info_box)
+        elif not view.app_path:
+            info_box = QtWidgets.QLabel(
+                "Another user or the system owns this process, so Gatekeeper "
+                "cannot see which app owns it and cannot create an app permission "
+                "for it here. It is shown for information only."
+            )
+            info_box.setObjectName("InfoBox")
+            info_box.setWordWrap(True)
+            self._content.addWidget(info_box)
+        else:
+            scope_label = QtWidgets.QLabel("What should this permission cover?")
+            scope_label.setObjectName("MutedLabel")
+            scope_label.setWordWrap(True)
+            self._content.addWidget(scope_label)
+            scope_combo = QtWidgets.QComboBox()
+            scope_combo.setSizeAdjustPolicy(
+                QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon
+            )
+            scope_combo.setMinimumContentsLength(8)
+            scope_combo.setSizePolicy(
+                QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed
+            )
+            choices = _scope_choices_for_view(view, mask)
+            for label, scope in choices:
+                scope_combo.addItem(label, scope)
+            self._content.addWidget(scope_combo)
+            scope_detail = QtWidgets.QLabel(_scope_detail_for_view(SCOPE_APP, view, mask))
+            scope_detail.setObjectName("MutedLabel")
+            scope_detail.setWordWrap(True)
+            self._content.addWidget(scope_detail)
+            scope_combo.currentIndexChanged.connect(
+                lambda _idx, combo=scope_combo, lbl=scope_detail, v=view, m=mask: lbl.setText(
+                    _scope_detail_for_view(combo.currentData() or SCOPE_APP, v, m)
+                )
+            )
+            buttons = QtWidgets.QGridLayout()
+            buttons.setHorizontalSpacing(6)
+            buttons.setVerticalSpacing(6)
+            allow_once = QtWidgets.QPushButton("Allow once")
+            allow_once.setObjectName("SecondaryButton")
+            always_allow = QtWidgets.QPushButton("Always allow")
+            always_allow.setObjectName("PrimaryButton")
+            block = QtWidgets.QPushButton("Block")
+            block.setObjectName("DangerButton")
+            self._action_buttons = [allow_once, always_allow, block]
+            for btn in self._action_buttons:
+                btn.setAutoDefault(False)
+                btn.setDefault(False)
+                btn.setMinimumHeight(36)
+                btn.setMinimumWidth(0)
+                btn.setSizePolicy(
+                    QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed
+                )
+            buttons.addWidget(allow_once, 0, 0)
+            buttons.addWidget(always_allow, 0, 1)
+            buttons.addWidget(block, 1, 0, 1, 2)
+            buttons.setColumnStretch(0, 1)
+            buttons.setColumnStretch(1, 1)
+            self._content.addLayout(buttons)
+
+            def scope() -> str:
+                return scope_combo.currentData() or SCOPE_APP
+
+            allow_once.clicked.connect(
+                lambda: self._emit_decision(view, "allow", DURATION_ONCE, scope())
+            )
+            always_allow.clicked.connect(
+                lambda: self._emit_decision(view, "allow", DURATION_ALWAYS, scope())
+            )
+            block.clicked.connect(
+                lambda: self._emit_decision(view, "deny", DURATION_ALWAYS, scope())
+            )
+            explain = QtWidgets.QLabel(
+                "Allow once lets just this connection through. Always allow remembers "
+                "the permission until you remove it in Permissions. Block stops this "
+                "app for this destination; you can undo it for 10 seconds or remove it later."
+            )
+            explain.setObjectName("InfoBox")
+            explain.setWordWrap(True)
+            self._content.addWidget(explain)
+
+        details_title = QtWidgets.QLabel("Details")
+        details_title.setObjectName("SectionTitle")
+        self._content.addWidget(details_title)
+        for label, value in _technical_details_for_view(view, mask):
+            grid_row = QtWidgets.QHBoxLayout()
+            grid_row.setSpacing(6)
+            key = QtWidgets.QLabel(f"{label}:")
+            key.setObjectName("MutedLabel")
+            key.setMinimumWidth(112)
+            key.setMaximumWidth(132)
+            key.setWordWrap(True)
+            val = QtWidgets.QLabel(value)
+            val.setWordWrap(True)
+            val.setMinimumWidth(0)
+            val.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            grid_row.addWidget(key, 0, Qt.AlignTop)
+            grid_row.addWidget(val, 1)
+            self._content.addLayout(grid_row)
+        what = QtWidgets.QLabel(
+            "What is this? Gatekeeper shows what your apps are doing on the "
+            "network. Permissions you create here are sent to OpenSnitch's "
+            "protection service for enforcement. Incoming connections are shown "
+            "read-only because they are not governed by app permissions."
+        )
+        what.setObjectName("InfoBox")
+        what.setWordWrap(True)
+        self._content.addWidget(what)
+        self.setVisible(True)
+        preserve_scroll(self._scroll, scroll_pos)
+
+    def _emit_decision(self, view, action, duration, scope) -> None:
+        # Prevent double-clicks from queueing duplicate async rule creation;
+        # the drawer is rebuilt/refreshed when the operation completes.
+        for btn in getattr(self, "_action_buttons", ()):
+            btn.setEnabled(False)
+        self.decision_requested.emit(view, action, duration, scope)
+
+
+# ---------------------------------------------------------------------------
+# Permission rows
+# ---------------------------------------------------------------------------
+
+
+class PermissionRow(QtWidgets.QFrame):
+    toggle_requested = pyqtSignal(object, bool)
+    delete_requested = pyqtSignal(object)
+
+    def __init__(self, rule, mask: bool = False, parent=None):
+        super().__init__(parent)
+        self.rule = rule
+        self.setObjectName("PermissionRow")
+        self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 8)
+        layout.setSpacing(10)
+        ident = app_identifier_for_rule(rule)
+        icon_label = QtWidgets.QLabel()
+        icon_label.setPixmap(app_icon(ident, [], 28).pixmap(28, 28))
+        layout.addWidget(icon_label, 0, Qt.AlignTop)
+        text_col = QtWidgets.QVBoxLayout()
+        text_col.setSpacing(2)
+        sentence = QtWidgets.QLabel(masked_rule_sentence(rule, mask))
+        sentence.setWordWrap(True)
+        sentence.setObjectName("PermissionSentence" if rule.enabled else "MutedLabel")
+        text_col.addWidget(sentence)
+        sub_bits = [_sampled_rule_scope_label(rule, mask)]
+        if duration_group(rule.duration) == "permanent":
+            sub_bits.append("Pinned · Always")
+        elif duration_group(rule.duration) == "session":
+            sub_bits.append("◷ While app is open")
+        if not rule.enabled:
+            sub_bits.append("Turned off")
+        sub = QtWidgets.QLabel(" · ".join(sub_bits))
+        sub.setObjectName("MutedLabel")
+        sub.setWordWrap(True)
+        text_col.addWidget(sub)
+        layout.addLayout(text_col, 1)
+        badge = make_badge(
+            "Allowed" if rule.action == ACTION_ALLOW else "Blocked",
+            "allowed" if rule.action == ACTION_ALLOW else "blocked",
+        )
+        if not rule.enabled:
+            badge.setEnabled(False)
+        layout.addWidget(badge, 0, Qt.AlignTop)
+        self.toggle_box = QtWidgets.QCheckBox("On")
+        self.toggle_box.setChecked(bool(rule.enabled))
+        self.toggle_box.setToolTip("Turn this permission on or off")
+        self.toggle_box.toggled.connect(self._on_toggled)
+        layout.addWidget(self.toggle_box, 0, Qt.AlignTop)
+        delete = QtWidgets.QPushButton("Remove")
+        delete.setObjectName("GhostButton")
+        delete.setAutoDefault(False)
+        delete.setToolTip("Remove this permission (undo available for 10 seconds)")
+        delete.clicked.connect(self._on_delete_clicked)
+        layout.addWidget(delete, 0, Qt.AlignTop)
+        self.delete_button = delete
+
+    def _on_delete_clicked(self) -> None:
+        self.delete_button.setEnabled(False)
+        self.delete_requested.emit(self.rule)
+
+    def _on_toggled(self, checked: bool) -> None:
+        self.toggle_box.setEnabled(False)
+        self.toggle_requested.emit(self.rule, bool(checked))
+
+    def reset_toggle_enabled(self) -> None:
+        self.toggle_box.setEnabled(True)
+
+
+# ---------------------------------------------------------------------------
+# App cards / app detail drawer
+# ---------------------------------------------------------------------------
+
+
+class AppCard(QtWidgets.QFrame):
+    clicked = pyqtSignal(object)
+    master_requested = pyqtSignal(str, str)
+
+    def __init__(self, app_data: dict, parent=None):
+        super().__init__(parent)
+        self.app_data = app_data
+        self.setObjectName("AppCard")
+        self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.setCursor(Qt.PointingHandCursor)
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(14, 10, 14, 10)
+        layout.setSpacing(12)
+        icon_label = QtWidgets.QLabel()
+        icon_label.setPixmap(app_icon(app_data["icon_ident"], app_data.get("args", []), 42).pixmap(42, 42))
+        layout.addWidget(icon_label, 0, Qt.AlignVCenter)
+        text_col = QtWidgets.QVBoxLayout()
+        text_col.setSpacing(2)
+        name_row = QtWidgets.QHBoxLayout()
+        name = QtWidgets.QLabel(app_data["name"])
+        name.setObjectName("CardTitle")
+        name_row.addWidget(name)
+        state = app_data["state"]
+        identifier = app_data.get("identifier", "")
+        if not identifier:
+            badge_text, kind = "Info only", "neutral"
+        elif state == "allowed":
+            badge_text, kind = "Allowed", "allowed"
+        elif state == "blocked":
+            badge_text, kind = "Blocked", "blocked"
+        elif app_data.get("pending_count", 0) > 0:
+            badge_text, kind = "Waiting for you", "waiting"
+        else:
+            badge_text, kind = "Asks each time", "neutral"
+        name_row.addWidget(make_badge(badge_text, kind))
+        name_row.addStretch(1)
+        text_col.addLayout(name_row)
+        subtitle_bits = []
+        if app_data["live"]:
+            subtitle_bits.append(f"{len(app_data['live'])} active connection(s)")
+        else:
+            subtitle_bits.append("No active connections")
+        if app_data["rules"]:
+            subtitle_bits.append(f"{len(app_data['rules'])} permission(s)")
+        if app_data.get("pending_count", 0):
+            subtitle_bits.append(f"{app_data['pending_count']} waiting")
+        subtitle = QtWidgets.QLabel(" · ".join(subtitle_bits))
+        subtitle.setObjectName("MutedLabel")
+        if app_data.get("description"):
+            subtitle.setToolTip(app_data["description"])
+        text_col.addWidget(subtitle)
+        layout.addLayout(text_col, 1)
+        if identifier:
+            choices = QtWidgets.QWidget()
+            choices_layout = QtWidgets.QHBoxLayout(choices)
+            choices_layout.setContentsMargins(0, 0, 0, 0)
+            choices_layout.setSpacing(4)
+            self._buttons = {}
+            self._button_group = QtWidgets.QButtonGroup(choices)
+            self._button_group.setExclusive(True)
+            for label, value, tip in (
+                ("Allowed", "allowed", "Always allow this app to use the internet"),
+                ("Blocked", "blocked", "Block this app from using the internet"),
+                ("Ask me", "waiting", "Remove app-wide permissions; ask when it connects"),
+            ):
+                btn = QtWidgets.QPushButton(label)
+                btn.setObjectName("FilterChip")
+                btn.setCheckable(True)
+                btn.setToolTip(tip)
+                btn.setAutoDefault(False)
+                btn.clicked.connect(
+                    lambda _checked=False, v=value: self._on_choice_clicked(v)
+                )
+                self._button_group.addButton(btn)
+                choices_layout.addWidget(btn)
+                self._buttons[value] = btn
+            self._sync_buttons()
+            layout.addWidget(choices, 0, Qt.AlignVCenter)
+        else:
+            self._buttons = {}
+            self._button_group = None
+
+    def _sync_buttons(self) -> None:
+        state = self.app_data.get("state", "waiting")
+        for value, btn in self._buttons.items():
+            btn.setChecked(value == state)
+
+    def _on_choice_clicked(self, value: str) -> None:
+        # Clicking a chip must not make the UI look like the new permission is
+        # already in force while the daemon request is still in flight, and an
+        # exclusive group must never be left with nothing selected.
+        self._sync_buttons()
+        self.master_requested.emit(self.app_data.get("identifier", ""), value)
+
+    def set_busy(self, busy: bool) -> None:
+        for btn in self._buttons.values():
+            btn.setEnabled(not busy)
+        self._sync_buttons()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit(self.app_data)
+        super().mousePressEvent(event)
+
+
+class AppDetailDrawer(QtWidgets.QFrame):
+    closed = pyqtSignal()
+    toggle_requested = pyqtSignal(object, bool)
+    delete_requested = pyqtSignal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("InspectorDrawer")
+        self.setMinimumWidth(360)
+        self.setMaximumWidth(420)
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(16, 14, 16, 14)
+        root.setSpacing(10)
+        header = QtWidgets.QHBoxLayout()
+        title = QtWidgets.QLabel("App details")
+        title.setObjectName("SectionTitle")
+        header.addWidget(title)
+        header.addStretch(1)
+        close = QtWidgets.QToolButton()
+        close.setText("✕")
+        close.setToolTip("Close app details")
+        close.setAutoRaise(True)
+        close.clicked.connect(self._on_close)
+        header.addWidget(close)
+        root.addLayout(header)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll = scroll
+        holder = QtWidgets.QWidget()
+        self._content = QtWidgets.QVBoxLayout(holder)
+        self._content.setContentsMargins(0, 0, 0, 0)
+        self._content.setSpacing(8)
+        scroll.setWidget(holder)
+        root.addWidget(scroll, 1)
+
+    def _on_close(self):
+        self.setVisible(False)
+        self.closed.emit()
+
+    def set_app(self, app_data: dict, mask: bool) -> None:
+        ident = app_data.get("identifier")
+        app_key = app_data.get("key") or ident
+        same_app = (
+            getattr(self, "_current_key", None) == app_key and app_key is not None
+        )
+        scroll_pos = self._scroll.verticalScrollBar().value() if same_app else 0
+        self._current_key = app_key
+        clear_layout(self._content)
+        top = QtWidgets.QHBoxLayout()
+        icon = QtWidgets.QLabel()
+        icon.setPixmap(
+            app_icon(app_data["icon_ident"], app_data.get("args", []), 44).pixmap(44, 44)
+        )
+        top.addWidget(icon)
+        col = QtWidgets.QVBoxLayout()
+        name = QtWidgets.QLabel(app_data["name"])
+        name.setObjectName("DrawerTitle")
+        col.addWidget(name)
+        if app_data.get("description"):
+            desc = QtWidgets.QLabel(app_data["description"])
+            desc.setObjectName("MutedLabel")
+            desc.setWordWrap(True)
+            col.addWidget(desc)
+        state = app_data["state"]
+        if not ident:
+            state_text = "Info only — this process cannot be given an app permission here"
+        else:
+            state_text = {
+                "allowed": "Internet access: Allowed",
+                "blocked": "Internet access: Blocked",
+            }.get(state, "Internet access: Asks each time")
+        summary = QtWidgets.QLabel(state_text)
+        summary.setWordWrap(True)
+        col.addWidget(summary)
+        top.addLayout(col, 1)
+        self._content.addLayout(top)
+
+        live_title = QtWidgets.QLabel("Requests now")
+        live_title.setObjectName("SectionTitle")
+        self._content.addWidget(live_title)
+        if app_data["live"]:
+            for view in app_data["live"][:8]:
+                up_text, down_text, _tip = connection_speed_texts(view)
+                line = QtWidgets.QLabel(
+                    f"• {display_destination(view, mask)} — {view.direction} · "
+                    f"{up_text} {down_text}"
+                )
+                line.setWordWrap(True)
+                self._content.addWidget(line)
+        else:
+            empty = QtWidgets.QLabel("No active requests.")
+            empty.setObjectName("MutedLabel")
+            self._content.addWidget(empty)
+
+        perm_title = QtWidgets.QLabel("Permissions")
+        perm_title.setObjectName("SectionTitle")
+        self._content.addWidget(perm_title)
+        rules = app_data["rules"]
+        if not rules:
+            if not ident:
+                empty_text = (
+                    "Another user or the system owns this process, so Gatekeeper "
+                    "cannot create a permission for it here."
+                )
+            else:
+                empty_text = (
+                    "No permissions yet — this app will ask when it connects."
+                )
+            empty = QtWidgets.QLabel(empty_text)
+            empty.setObjectName("MutedLabel")
+            empty.setWordWrap(True)
+            self._content.addWidget(empty)
+        else:
+            permanent = [
+                r
+                for r in rules
+                if duration_group(r.duration) == "permanent" and r.enabled
+            ]
+            session = [
+                r
+                for r in rules
+                if duration_group(r.duration) == "session" and r.enabled
+            ]
+            other = [r for r in rules if r not in permanent and r not in session]
+            for heading, items, muted in (
+                ("Always (pinned)", permanent, False),
+                ("While app is open", session, True),
+                ("Other / turned off", other, True),
+            ):
+                if not items:
+                    continue
+                h = QtWidgets.QLabel(heading)
+                h.setObjectName("MutedLabel")
+                self._content.addWidget(h)
+                for rule in items:
+                    row = PermissionRow(rule, mask)
+                    row.toggle_requested.connect(self.toggle_requested.emit)
+                    row.delete_requested.connect(self.delete_requested.emit)
+                    self._content.addWidget(row)
+            note = QtWidgets.QLabel(
+                "Permissions shown here are enforced by OpenSnitch. Incoming "
+                "connections are not controlled by app permissions."
+            )
+            note.setObjectName("InfoBox")
+            note.setWordWrap(True)
+            self._content.addWidget(note)
+        self.setVisible(True)
+        preserve_scroll(self._scroll, scroll_pos)
+
+
+# ---------------------------------------------------------------------------
+# Welcome dialog
+# ---------------------------------------------------------------------------
+
+
+class WelcomeDialog(QtWidgets.QDialog):
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Welcome to Gatekeeper")
+        self.setModal(True)
+        self.setMinimumWidth(520)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(12)
+        icon_row = QtWidgets.QHBoxLayout()
+        shield = QtWidgets.QLabel()
+        shield.setPixmap(icons.shield_pixmap("protected", 56))
+        icon_row.addWidget(shield)
+        title = QtWidgets.QLabel("Apps ask, you decide.")
+        title.setObjectName("PageTitle")
+        icon_row.addWidget(title, 1)
+        layout.addLayout(icon_row)
+        copy = QtWidgets.QLabel(
+            "If you're away, the connection waits. Nothing is allowed or blocked "
+            "until you choose."
+        )
+        copy.setWordWrap(True)
+        copy.setObjectName("InfoBox")
+        layout.addWidget(copy)
+
+        mode_group = QtWidgets.QGroupBox("Protection mode")
+        mode_layout = QtWidgets.QVBoxLayout(mode_group)
+        self.ask_radio = QtWidgets.QRadioButton("Ask me about new apps (recommended)")
+        self.ask_radio.setChecked(True)
+        mode_layout.addWidget(self.ask_radio)
+        self.watch_radio = QtWidgets.QRadioButton("Watch only — never blocks")
+        self.watch_radio.setEnabled(False)
+        self.watch_radio.setToolTip(
+            "Watch-only mode needs an explicit OpenSnitch daemon policy change and "
+            "is not enabled yet. Gatekeeper never decides automatically for you."
+        )
+        mode_layout.addWidget(self.watch_radio)
+        note = QtWidgets.QLabel(
+            "Watch-only mode needs an explicit daemon policy change, so it is not "
+            "enabled yet. Gatekeeper will not silently change OpenSnitch's policy "
+            "or decide for you."
+        )
+        note.setObjectName("MutedLabel")
+        note.setWordWrap(True)
+        mode_layout.addWidget(note)
+        layout.addWidget(mode_group)
+
+        carry = QtWidgets.QLabel(
+            "Your existing OpenSnitch permissions were imported and are shown under "
+            "Permissions. Gatekeeper does not change OpenSnitch's configuration, "
+            "default action, or timed rules; existing rules keep working."
+        )
+        carry.setObjectName("InfoBox")
+        carry.setWordWrap(True)
+        layout.addWidget(carry)
+
+        buttons = QtWidgets.QHBoxLayout()
+        buttons.addStretch(1)
+        cont = QtWidgets.QPushButton("Continue")
+        cont.setObjectName("PrimaryButton")
+        cont.setDefault(True)
+        cont.clicked.connect(self.accept)
+        buttons.addWidget(cont)
+        layout.addLayout(buttons)
+
+
+# ---------------------------------------------------------------------------
+# Advanced mode dialog
+# ---------------------------------------------------------------------------
+
+
+class AdvancedDialog(QtWidgets.QDialog):
+    def __init__(self, controller, parent=None):
+        super().__init__(parent)
+        self.controller = controller
+        self.setWindowTitle("Gatekeeper — Advanced mode")
+        self.resize(940, 620)
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(16, 14, 16, 14)
+        intro = QtWidgets.QLabel(
+            "Raw details for troubleshooting. Simple decisions still happen on "
+            "Activity, Apps and Permissions. Incoming connections are read-only."
+        )
+        intro.setWordWrap(True)
+        intro.setObjectName("InfoBox")
+        layout.addWidget(intro)
+        tabs = QtWidgets.QTabWidget()
+        layout.addWidget(tabs, 1)
+
+        self._rules_table = QtWidgets.QTableWidget(0, 7)
+        self._rules_table.setHorizontalHeaderLabels(
+            ["Name", "Action", "Duration", "Enabled", "Operator", "Precedence", "Created"]
+        )
+        self._rules_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self._rules_table.horizontalHeader().setStretchLastSection(True)
+        self._rules_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        tabs.addTab(self._rules_table, "Raw permissions")
+
+        self._conns_table = QtWidgets.QTableWidget(0, 10)
+        self._conns_table.setHorizontalHeaderLabels(
+            [
+                "App", "Process", "Proto/State", "Local", "Remote", "Purpose",
+                "Up", "Down", "WHOIS/PTR", "Direction",
+            ]
+        )
+        self._conns_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
+        self._conns_table.horizontalHeader().setStretchLastSection(True)
+        self._conns_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
+        tabs.addTab(self._conns_table, "Raw connections")
+
+        self._config_view = QtWidgets.QPlainTextEdit()
+        self._config_view.setReadOnly(True)
+        self._config_view.setLineWrapMode(QtWidgets.QPlainTextEdit.NoWrap)
+        tabs.addTab(self._config_view, "Daemon config (read-only)")
+
+        buttons = QtWidgets.QHBoxLayout()
+        refresh = QtWidgets.QPushButton("Refresh")
+        refresh.setAutoDefault(False)
+        refresh.clicked.connect(self.refresh)
+        buttons.addWidget(refresh)
+        buttons.addStretch(1)
+        close = QtWidgets.QPushButton("Close")
+        close.setAutoDefault(False)
+        close.clicked.connect(self.accept)
+        buttons.addWidget(close)
+        layout.addLayout(buttons)
+        self.refresh()
+
+    def refresh(self) -> None:
+        mask = self.controller.mask
+        rules = self.controller.rules
+        self._rules_table.setRowCount(len(rules))
+        for row, rule in enumerate(rules):
+            name_shown = f"permission-{row + 1}" if mask else rule.name
+            values = [
+                name_shown,
+                rule.action,
+                duration_label(rule.duration),
+                str(rule.enabled),
+                " ; ".join(
+                    f"{op.type}:{op.operand}={('Hidden' if mask and op.operand in DESTINATION_OPERANDS else op.data)}"
+                    for op in flatten_operators(rule.operator)
+                ),
+                str(rule.precedence),
+                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(rule.created or 0)),
+            ]
+            for col, value in enumerate(values):
+                self._rules_table.setItem(row, col, QtWidgets.QTableWidgetItem(value))
+        self._rules_table.resizeColumnsToContents()
+
+        snap = self.controller.snapshot
+        conns = list(snap.connections) if snap is not None else []
+        self._conns_table.setRowCount(len(conns))
+        for row, view in enumerate(conns):
+            who = []
+            if not mask:
+                if view.destination.owner:
+                    who.append(view.destination.owner)
+                if view.destination.country:
+                    who.append(view.destination.country)
+                if view.destination.ptr_state == "ok" and view.destination.ptr_text:
+                    who.append(view.destination.ptr_text)
+            else:
+                who.append("Hidden")
+            up_text, down_text, _speed_tip = connection_speed_texts(view)
+            values = [
+                view.app_name,
+                (view.app_path if not mask else "Hidden") or view.proc_label,
+                f"{view.proto} {view.state}",
+                display_endpoint(view.local_host, view.local_port, mask),
+                display_endpoint(view.remote_host, view.remote_port, mask),
+                display_service(view, mask),
+                up_text,
+                down_text,
+                " / ".join(who) if who else "Not available",
+                view.direction,
+            ]
+            for col, value in enumerate(values):
+                self._conns_table.setItem(row, col, QtWidgets.QTableWidgetItem(value))
+        self._conns_table.resizeColumnsToContents()
+        self._config_view.setPlainText(self.controller.status.get("config", "") or "(no daemon config received)")

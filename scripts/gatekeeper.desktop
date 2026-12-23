@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Gatekeeper
+GenericName=Application Firewall
+Comment=Consumer-friendly firewall frontend for OpenSnitch
+Exec=gatekeeper
+Icon=gatekeeper
+Terminal=false
+Categories=System;Security;Monitor;Network;
+Keywords=firewall;network;permissions;opensnitch;security;
+StartupNotify=true

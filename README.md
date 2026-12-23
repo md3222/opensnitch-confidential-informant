@@ -1,0 +1,229 @@
+# Gatekeeper
+
+### A firewall that waits for you.
+
+Gatekeeper is a consumer-friendly Linux application firewall frontend that replaces the stock OpenSnitch UI while keeping `opensnitchd` as the root enforcement engine.
+
+![Gatekeeper Activity view](docs/screenshots/activity.png)
+
+> **96 automated tests passing** · Python 3 · PyQt5 · gRPC · OpenSnitch 1.6.9 protocol  
+> Built to run on KDE/X11 today, with a TUI companion (`netwatch`) and staged cutover/rollback tooling.
+
+---
+
+## The story
+
+Most Linux firewall prompts are built for network engineers, not people.
+
+A tiny popup appears in the corner: an executable path, an IP address, a port, sometimes an ASN. There is a countdown. If you are making coffee, on a call, or simply not looking, the countdown reaches zero and the computer has already made the decision for you. Maybe it denied the connection and broke your app. Maybe it allowed it and quietly created a rule you never saw. Either way, *you* did not decide.
+
+OpenSnitch's enforcement daemon is excellent. It sits deep in the system, watches connections, and applies rules reliably. The problem is the layer between that engine and a normal human being.
+
+**Gatekeeper is a different front door.**
+
+It keeps `opensnitchd` exactly where it belongs — as the unchanged root firewall engine — and replaces the stock UI with an interface built around one promise:
+
+> **Apps ask. You decide. If you're away, the connection waits.**
+
+A pending connection is not "blocked". It is not "timed out". It is **paused until you answer**. There is no countdown, no progress bar, no default button on a timer, and no automatic decision while you are away. A red `!` refuses to be missed — in the tray, in the window title, in a pinned banner at the top of Activity, in the window taskbar urgency, and in a high-priority notification pointer. Dismissing a notification makes no decision.
+
+And the interface speaks human:
+
+- **Sending** and **Receiving**, not inbound/outbound tables.
+- **Allow once**, **Always allow**, **Block**, and **Decide later** — not Deny/Reject/Dismiss.
+- **While app is open** or **Always** — never an arbitrary timed rule.
+- "Cloudflare, Inc. — United States" and "HTTPS — encrypted web traffic" — not just an IP and a port.
+- Raw endpoints, WHOIS, ASN, PTR, process args and rule operators are still there, one click away under **Details** and **Advanced mode**.
+
+Gatekeeper also does the unglamorous safety work that consumer firewall software usually skips:
+
+- It does **not** reuse the stock OpenSnitch UI's countdown prompt, silent `DefaultAction` rewrite, or in-memory rule database.
+- `Subscribe` returns the daemon's `ClientConfig` unchanged — byte-for-byte.
+- The daemon owns `/etc/opensnitchd/rules`; Gatekeeper only asks for changes through the daemon's `Notifications` stream and waits for an explicit `OK` reply before updating what it shows.
+- Root-owned/system connections are shown honestly as read-only, not silently approved or given a rule that cannot work.
+- Incoming listeners are labelled as information-only, because app permissions do not govern system firewall rules.
+- Protection status is honest: if `opensnitchd` is disconnected, Gatekeeper says **Protection is off**, explains what that means, and offers recovery/details.
+- The privacy mask hides destinations, owners, addresses, commands and history labels behind "Hidden destination" without changing permissions or disabling decisions.
+
+The result is a firewall that feels less like a packet inspector and more like a calm assistant: visible enough to be reassuring, quiet until it matters, and never making a choice on your behalf.
+
+---
+
+## What it does
+
+- **Activity** — live sending/receiving connections with app identity, plain-English destinations (async WHOIS + PTR + port purpose), live per-connection **↑/↓ TX/RX speeds**, search/filter, and a pinned **Waiting for you** queue.
+- **Frozen pending decisions** — `AskRule` waits on a `threading.Event` with **no timeout**. Repeated retries from the same app/destination are grouped ("Firefox has tried 4 times — still waiting") while every frozen RPC is accounted for. If the app gives up, the request moves to **No longer waiting** without creating or deleting anything.
+- **Prompt cards** — **Allow once**, **Always allow**, **Block**, **Decide later** (parks the request collapsed, never hides it), expandable scope choices (whole app, exact site, site + subdomains, exact address/port/protocol), session-only blocking, elapsed wait time, safety copy, and remote-access warnings. No default autofocus action.
+- **Red `!` everywhere** — tray icon overlay, tooltip ("1 decision waiting"), window title, Activity banner/queue, `QApplication.alert()` taskbar urgency, and a critical KDE notification pointer. Keep running in the tray when closing the window; quitting with pending requests warns clearly.
+- **Apps** — app cards with Allowed / Blocked / Ask me master controls, live requests, and readable permissions.
+- **Permissions** — human sentences ("Firefox can use the internet — Always", "KRunner is blocked from reaching a hidden destination"), **Always** pinned group and muted **While app is open** group, enable/disable, remove with a 10-second **Undo** toast, scroll position preserved while you work.
+- **Inspector** — click any outbound row for friendly destination, owner/location/ASN, PTR, process details, full local/remote endpoints, port purpose, live speed, transferred totals, and rule scope chooser. Search, owners, ASN, WHOIS and raw data are hidden behind Details/Advanced.
+- **Live speeds** — per-socket TCP byte counters from `ss -i` sampled in the background and converted into live upload/download rates; listening sockets with no counters show `—` rather than fake zeros.
+- **Privacy mask** — hides hostnames, IPs, owners, ASNs, service details, commands and history labels behind "Hidden destination"/"Hidden details"; decisions still work and permissions never change. The Netwatch TUI shares the same masking model (`m`).
+- **Honest status & recovery** — Protection on/off, daemon details, socket info, pause/resume with confirmation, and a graphical or command-line restart explanation without ever editing daemon config or firewall state.
+- **Advanced mode** — raw permissions/connections tables, daemon config read-only, masked when privacy mask is on.
+- **Cutover & rollback** — backs up configs/rules/settings, hashes them, swaps only the UI process/autostart, verifies `opensnitchd` reconnect and unchanged configs, and can roll back to `/usr/bin/opensnitch-ui` while preserving rules.
+
+### More screenshots
+
+| Apps | Permissions |
+| --- | --- |
+| ![Apps view](docs/screenshots/apps.png) | ![Permissions view](docs/screenshots/permissions.png) |
+
+---
+
+## Requirements
+
+- Linux (developed and tested on Debian 13 / MX Linux with KDE / X11)
+- Python 3 with PyQt5 (`python3-pyqt5`)
+- `python3-grpcio`, `python3-protobuf`
+- OpenSnitch 1.6.9 daemon + protobuf definitions (`opensnitch`, `python3-opensnitch-ui` for `opensnitch.proto`)
+- `whois` for owner lookups
+- No system-wide installation is required to run; the app binds `unix:///tmp/osui.sock` or any `unix://` socket passed with `--socket`.
+
+---
+
+## Running
+
+```bash
+git clone https://github.com/md3222/gatekeeper.git
+cd gatekeeper
+./scripts/gatekeeper                 # show the window
+./scripts/gatekeeper --background    # start in the tray
+```
+
+Optional user-level launcher, application-menu entry, icon and desktop shortcut:
+
+```bash
+./scripts/install-local.sh
+```
+
+Useful flags:
+
+```text
+./scripts/gatekeeper --socket unix:///tmp/osui.sock --debug
+                     --background --no-whois --interval 1.0 --version
+```
+
+The socket is locked down: verified stale sockets only, user ownership enforced, mode `0640`, umask `0027`, advisory single-instance lock, and refusal to touch active or foreign sockets.
+
+---
+
+## Testing and mock daemon
+
+```bash
+cd gatekeeper
+QT_QPA_PLATFORM=offscreen python3 -m unittest discover -s tests -v
+```
+
+Current suite: **96 tests**, covering:
+
+- shared netwatch parsing/grouping/WHOIS/PTR/`/proc` helpers (`test_netcommon`)
+- rule construction, validation, plain-English descriptions and matching (`test_rules`)
+- real gRPC server over temporary Unix sockets: all five RPCs, byte-for-byte `Subscribe` passthrough, reply correlation, OK-only state updates, frozen `AskRule`, cancellation/missed requests, reconnect/resync, socket security (`test_protocol`)
+- GUI support modules and palette-aware theme (`test_gui_support`)
+- offscreen GUI integration: pending groups, explicit decisions/undo, filters, scope selector, privacy mask, permission toggle/remove/undo, apps master controls, protection pause/restore, live speed rows, scroll preservation, hidden system processes read-only (`test_gui`)
+- review regressions: early cancellation races, destination-list rules, masked details/Advanced mode, canonical app target selection, speed parsing/rates (`test_regressions`)
+
+Manual GUI testing without touching the real firewall:
+
+```bash
+./scripts/gatekeeper --socket unix:///tmp/gk-test.sock --debug &
+python3 tools/mock_daemon.py --socket unix:///tmp/gk-test.sock --ping-every 5 --ask-every 10
+
+# Interactive mock daemon commands (stdin):
+#   ask firefox example.com
+#   ask firefox 1.2.3.4 443 tcp
+#   ping | alert test | rules | notifications | state
+#   disconnect | reconnect | quit
+```
+
+`tools/mock_daemon.py` implements the daemon side of `Subscribe`/`Notifications`/`Ping`/`AskRule`/`PostAlert` with an in-memory rule store. Its default socket is `/tmp/gk-test.sock` and it never touches `/tmp/osui.sock`.
+
+---
+
+## Cutover and rollback
+
+Gatekeeper ships with scripts to replace the stock UI safely:
+
+```bash
+# 1. Back up /etc/opensnitchd config + rules + settings + autostart,
+#    hash them, stop only the stock UI, install Gatekeeper autostart,
+#    start Gatekeeper in the tray, verify socket perms, daemon reconnect,
+#    and that config/rules hashes are unchanged.
+./scripts/backup-cutover.sh
+
+# 2. Roll back to stock /usr/bin/opensnitch-ui (existing rules preserved):
+./scripts/rollback.sh --backup-dir ~/gatekeeper-backup-YYYYmmdd-HHMMSS
+# optional: --restore-configs restores default-config.json/system-fw.json/settings.conf
+```
+
+Safety boundaries:
+
+- Never stops or restarts `opensnitchd`.
+- Never edits nftables/UFW directly or changes daemon config/rules.
+- Only matches the exact stock UI or Gatekeeper process command lines.
+- Keeps backups of OpenSnitch config/rules/settings/autostart.
+- Reminds you to test live rule changes only on harmless destinations — not on active remote-access sessions or apps you rely on for connectivity.
+
+---
+
+## Architecture
+
+```
+gatekeeper/
+  proto_bridge.py     OpenSnitch protobuf import + protocol constants
+  rules.py            explicit rule builder, plain-English summaries, matching
+  daemon_server.py    5-RPC UIServicer, socket/lock lifecycle, pending queue
+  netcommon.py        shared netwatch helpers (sockets, WHOIS, PTR, /proc, ss -i)
+  gui/
+    application.py    entry point / signal + socket lifecycle
+    controller.py     Qt bridge between gRPC daemon events and netwatch snapshots
+    netwatch_model.py background sampler, per-connection speed calc, destinations
+    widgets.py        pending cards, connection rows, inspector, permission rows
+    pages.py          Activity / Apps / Permissions / Settings
+    main_window.py    header, sidebar, tray, red ! indicators, notifications
+    appinfo.py        .desktop app names/icons with fallbacks
+    icons.py          QPainter-drawn shield and red ! icons
+    theme.py          palette-aware QSS (follows KDE light/dark)
+scripts/
+  gatekeeper, gatekeeper.desktop, install-local.sh
+  backup-cutover.sh, rollback.sh
+tools/mock_daemon.py
+packaging/
+  gatekeeper          # system launcher for packaged installs
+assets/
+  gatekeeper.png      # 256px app icon
+debian/               # opensnitch-ui-gatekeeper Debian packaging
+tests/
+docs/
+  LAUNCH.md
+  screenshots/
+```
+
+The core never imports the stock `UIService`, `PromptDialog`, `Nodes` or `Rules` classes — the countdown prompt, silent `DefaultAction` rewrite and in-memory rule DB are deliberately left behind. Only the `opensnitch.proto` message/enum definitions are reused.
+
+---
+
+## Roadmap
+
+Phase 9 polish ideas from [`PLAN.md`](PLAN.md):
+
+- Explicit onboarding with editable "System essentials" allow list
+- Watch-only mode with an explicit, visible daemon policy design (never silent)
+- History/bandwidth views, traffic charts, network profiles
+- Import/export and a full advanced rule editor
+- Inbound/listener management only with explicit admin confirmation and firewall design
+- Packaging (`.deb`/Flatpak/AUR) and Wayland tray validation
+
+---
+
+## Launch story
+
+A longer narrative write-up for a public launch is in [`docs/LAUNCH.md`](docs/LAUNCH.md).
+
+---
+
+## License
+
+GPL-3.0-or-later, matching the OpenSnitch ecosystem. See [LICENSE](LICENSE).

@@ -1,0 +1,676 @@
+"""Main Gatekeeper window, tray integration and indicators."""
+
+from __future__ import annotations
+
+import logging
+import os
+import shutil
+import subprocess
+import time
+
+from PyQt5 import QtCore, QtWidgets
+from PyQt5.QtCore import Qt
+from PyQt5.QtWidgets import QApplication
+
+from . import icons
+from .appinfo import app_info
+from .controller import GatekeeperController, group_pending
+from .pages import ActivityPage, AppsPage, PermissionsPage, SettingsPage
+from .widgets import (
+    AdvancedDialog,
+    ToastBar,
+    WelcomeDialog,
+)
+
+LOG = logging.getLogger("gatekeeper.ui")
+
+
+class MainWindow(QtWidgets.QMainWindow):
+    def __init__(
+        self,
+        controller: GatekeeperController,
+        app: QApplication,
+        socket_uri: str,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.controller = controller
+        self.app = app
+        self.socket_uri = socket_uri
+        self.settings = controller.settings
+        self._force_quit = False
+        self._notified_groups: set = set()
+        self._pending_groups_count = 0
+        self._status = controller.status
+        self.setWindowTitle("Gatekeeper")
+        self.setWindowIcon(icons.tray_icon(0, controller.protected))
+        self.resize(1200, 720)
+        self.setMinimumSize(940, 580)
+        self._build_ui()
+        self._build_tray()
+        self.controller.status_changed.connect(self._on_status_changed)
+        self.controller.pending_changed.connect(self._on_pending_changed)
+        self.controller.mask_changed.connect(self._on_mask_changed)
+        self.controller.alert_received.connect(self._on_alert)
+        self._on_status_changed(controller.status)
+        self._on_pending_changed(controller.pending, controller.missed)
+        self._on_mask_changed(controller.mask)
+
+    # -- construction ------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        central = QtWidgets.QWidget()
+        self.setCentralWidget(central)
+        root = QtWidgets.QVBoxLayout(central)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
+
+        # Header ----------------------------------------------------------
+        header = QtWidgets.QFrame()
+        header.setObjectName("Header")
+        hl = QtWidgets.QHBoxLayout(header)
+        hl.setContentsMargins(16, 10, 16, 10)
+        hl.setSpacing(12)
+        brand_icon = QtWidgets.QLabel()
+        brand_icon.setPixmap(icons.tray_icon(0, True).pixmap(28, 28))
+        hl.addWidget(brand_icon)
+        brand = QtWidgets.QLabel("Gatekeeper")
+        brand.setObjectName("Brand")
+        hl.addWidget(brand)
+
+        self.protection_pill = QtWidgets.QPushButton("Protection off")
+        self.protection_pill.setObjectName("StatusPillOff")
+        self.protection_pill.setCursor(Qt.PointingHandCursor)
+        self.protection_pill.setAutoDefault(False)
+        self.protection_pill.clicked.connect(self._on_protection_pill_clicked)
+        hl.addWidget(self.protection_pill)
+        hl.addStretch(1)
+
+        self.search = QtWidgets.QLineEdit()
+        self.search.setObjectName("SearchBox")
+        self.search.setPlaceholderText("Search apps, websites, owners")
+        self.search.setClearButtonEnabled(True)
+        self.search.setMinimumWidth(290)
+        self.search.setMaximumWidth(360)
+        self.search.textChanged.connect(self._on_search_changed)
+        hl.addWidget(self.search)
+
+        self.mask_btn = QtWidgets.QPushButton("Privacy mask: Off")
+        self.mask_btn.setObjectName("FilterChip")
+        self.mask_btn.setCheckable(True)
+        self.mask_btn.setAutoDefault(False)
+        self.mask_btn.setToolTip(
+            "Privacy mask hides websites, addresses, owners and history labels. "
+            "Decisions still work and permissions never change."
+        )
+        self.mask_btn.clicked.connect(self._on_mask_button_clicked)
+        hl.addWidget(self.mask_btn)
+
+        self.menu_btn = QtWidgets.QToolButton()
+        self.menu_btn.setText("⋮")
+        self.menu_btn.setToolTip("Menu")
+        self.menu_btn.setPopupMode(QtWidgets.QToolButton.InstantPopup)
+        menu = QtWidgets.QMenu(self.menu_btn)
+        self.action_advanced = menu.addAction("Advanced mode…")
+        self.action_advanced.triggered.connect(self._open_advanced)
+        self.action_settings = menu.addAction("Settings")
+        self.action_settings.triggered.connect(lambda: self._select_page(3))
+        self.action_welcome = menu.addAction("Welcome guide")
+        self.action_welcome.triggered.connect(lambda: self.show_welcome(force=True))
+        menu.addSeparator()
+        quit_action = menu.addAction("Quit Gatekeeper")
+        quit_action.triggered.connect(self.request_quit)
+        self.menu_btn.setMenu(menu)
+        hl.addWidget(self.menu_btn)
+        root.addWidget(header)
+
+        # Content (sidebar + pages) --------------------------------------
+        content = QtWidgets.QWidget()
+        cl = QtWidgets.QHBoxLayout(content)
+        cl.setContentsMargins(0, 0, 0, 0)
+        cl.setSpacing(0)
+        sidebar = QtWidgets.QFrame()
+        sidebar.setObjectName("Sidebar")
+        sidebar.setFixedWidth(178)
+        sl = QtWidgets.QVBoxLayout(sidebar)
+        sl.setContentsMargins(12, 16, 12, 12)
+        sl.setSpacing(6)
+        self.nav_group = QtWidgets.QButtonGroup(self)
+        self.nav_group.setExclusive(True)
+        self.nav_buttons = []
+        for idx, label in enumerate(("Activity", "Apps", "Permissions", "Settings")):
+            btn = QtWidgets.QPushButton(label)
+            btn.setObjectName("NavButton")
+            btn.setCheckable(True)
+            btn.setAutoDefault(False)
+            btn.clicked.connect(lambda _checked=False, i=idx: self._select_page(i))
+            self.nav_group.addButton(btn, idx)
+            self.nav_buttons.append(btn)
+            sl.addWidget(btn)
+        sl.addStretch(1)
+        self.sidebar_status = QtWidgets.QLabel("Protection off")
+        self.sidebar_status.setObjectName("MutedLabel")
+        self.sidebar_status.setWordWrap(True)
+        sl.addWidget(self.sidebar_status)
+        cl.addWidget(sidebar)
+
+        self.stack = QtWidgets.QStackedWidget()
+        self.toast = ToastBar()
+        toast_cb = self.show_toast
+        self.activity_page = ActivityPage(self.controller, toast_cb)
+        self.apps_page = AppsPage(self.controller, toast_cb)
+        self.permissions_page = PermissionsPage(self.controller, toast_cb)
+        self.settings_page = SettingsPage(self.controller)
+        self.pages = [
+            self.activity_page,
+            self.apps_page,
+            self.permissions_page,
+            self.settings_page,
+        ]
+        for page in self.pages:
+            self.stack.addWidget(page)
+        cl.addWidget(self.stack, 1)
+        root.addWidget(content, 1)
+        root.addWidget(self.toast)
+
+        # Wire page signals ----------------------------------------------
+        self.activity_page.restart_protection_requested.connect(self.restart_protection)
+        self.activity_page.protection_details_requested.connect(self._show_protection_details)
+        self.settings_page.restart_protection_requested.connect(self.restart_protection)
+        self.settings_page.details_requested.connect(self._show_protection_details)
+        self.settings_page.show_welcome_requested.connect(lambda: self.show_welcome(force=True))
+        self.settings_page.toggle_protection_requested.connect(
+            lambda currently_on: self.request_protection_state(not currently_on)
+        )
+
+        self._select_page(0, focus=False)
+
+    def _build_tray(self) -> None:
+        self.tray = QtWidgets.QSystemTrayIcon(self)
+        self.tray.setIcon(icons.tray_icon(0, self.controller.protected))
+        self.tray_menu = QtWidgets.QMenu()
+        self.tray_status_action = self.tray_menu.addAction("Protection is off")
+        self.tray_status_action.setEnabled(False)
+        self.tray_menu.addSeparator()
+        open_action = self.tray_menu.addAction("Open Gatekeeper")
+        open_action.triggered.connect(lambda: self.open_window(go_activity=True))
+        self.tray_decide_action = self.tray_menu.addAction("Decide waiting requests…")
+        self.tray_decide_action.triggered.connect(self._open_waiting)
+        self.tray_decide_action.setVisible(False)
+        self.tray_menu.addSeparator()
+        self.tray_quit_action = self.tray_menu.addAction("Quit Gatekeeper")
+        self.tray_quit_action.triggered.connect(self.request_quit)
+        self.tray.setContextMenu(self.tray_menu)
+        self.tray.activated.connect(self._on_tray_activated)
+        self.tray.show()
+
+    # -- navigation / search ----------------------------------------------
+
+    def _select_page(self, index: int, focus: bool = True) -> None:
+        index = max(0, min(len(self.pages) - 1, index))
+        self.stack.setCurrentIndex(index)
+        for i, btn in enumerate(self.nav_buttons):
+            btn.setChecked(i == index)
+        if focus:
+            self.pages[index].setFocus()
+
+    def _open_waiting(self) -> None:
+        self._select_page(0)
+        self.open_window(go_activity=True)
+
+    def _on_search_changed(self, text: str) -> None:
+        for page in (self.activity_page, self.apps_page, self.permissions_page):
+            page.set_search(text)
+
+    # -- toast -------------------------------------------------------------
+
+    def show_toast(self, text: str, undo_callback=None, duration_ms: int = 10000) -> None:
+        self.toast.show_message(text, undo_callback=undo_callback, duration_ms=duration_ms)
+
+    def _on_alert(self, payload: object, kind: str) -> None:
+        if self.controller.mask:
+            self.show_toast(
+                "Alert from the protection service (details hidden by privacy mask)",
+                None,
+                7000,
+            )
+            return
+        try:
+            alert = payload.get("alert") if isinstance(payload, dict) else None
+            text = str(getattr(alert, "text", "") or "Alert from OpenSnitch")
+        except Exception:
+            text = "Alert from OpenSnitch"
+        self.show_toast(text, None, 7000)
+
+    # -- mask --------------------------------------------------------------
+
+    def _on_mask_changed(self, mask: bool) -> None:
+        self.mask_btn.blockSignals(True)
+        self.mask_btn.setChecked(bool(mask))
+        self.mask_btn.setText("Privacy mask: On" if mask else "Privacy mask: Off")
+        self.mask_btn.blockSignals(False)
+
+    def _on_mask_button_clicked(self) -> None:
+        self.controller.set_mask(self.mask_btn.isChecked())
+
+    # -- status / protection ----------------------------------------------
+
+    def _on_status_changed(self, status: dict) -> None:
+        self._status = dict(status)
+        connected = bool(status.get("connected"))
+        fw = bool(status.get("firewall_running"))
+        protected = connected and fw
+        if protected:
+            text = "Protection on"
+            obj = "StatusPillOn"
+            tip = "Protection is on. Click to pause protection (asks for confirmation)."
+        elif connected:
+            text = "Protection off"
+            obj = "StatusPillOff"
+            tip = "OpenSnitch is connected but interception is paused. Click to turn it back on."
+        else:
+            text = "Protection off"
+            obj = "StatusPillOff"
+            tip = "Not connected to OpenSnitch's protection service. Click for details."
+        self.protection_pill.setText(text)
+        self.protection_pill.setObjectName(obj)
+        self.protection_pill.setToolTip(tip)
+        self.protection_pill.style().unpolish(self.protection_pill)
+        self.protection_pill.style().polish(self.protection_pill)
+        self.sidebar_status.setText(
+            "Protection on" if protected else "Protection off — not checking apps"
+        )
+        self.sidebar_status.setObjectName("MutedLabel" if protected else "DangerLabel")
+        self.sidebar_status.style().unpolish(self.sidebar_status)
+        self.sidebar_status.style().polish(self.sidebar_status)
+        self._refresh_tray_and_title()
+
+    def _on_protection_pill_clicked(self) -> None:
+        connected = bool(self._status.get("connected"))
+        fw = bool(self._status.get("firewall_running"))
+        if connected and fw:
+            self.request_protection_state(False)
+        elif connected and not fw:
+            self.request_protection_state(True)
+        else:
+            self.restart_protection()
+
+    def request_protection_state(self, turn_on: bool) -> None:
+        if turn_on:
+            if not self.controller.connected:
+                self.restart_protection()
+                return
+            box = QtWidgets.QMessageBox(self)
+            box.setIcon(QtWidgets.QMessageBox.Question)
+            box.setWindowTitle("Turn protection back on")
+            box.setText("Turn OpenSnitch protection back on?")
+            box.setInformativeText(
+                "Apps will wait for your decision before connecting. Your existing "
+                "permissions are kept."
+            )
+            on_btn = box.addButton("Turn protection on", QtWidgets.QMessageBox.AcceptRole)
+            box.addButton("Cancel", QtWidgets.QMessageBox.RejectRole)
+            clicked = self._exec_box(box)
+            if clicked is not on_btn:
+                return
+
+            def done(res):
+                if res.ok:
+                    self.show_toast("Protection turned on", None, 4000)
+                else:
+                    self.show_toast(
+                        f"Couldn't turn protection on: {res.error or 'unknown error'}",
+                        None,
+                        7000,
+                    )
+
+            self.controller.set_interception_async(True, done)
+            return
+
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle("Pause protection")
+        box.setText("Pause OpenSnitch protection?")
+        box.setInformativeText(
+            "While protection is off, apps can connect without asking and Gatekeeper "
+            "cannot block anything. Your existing permissions are kept. Pending "
+            "decisions still wait for you."
+        )
+        pause_btn = box.addButton("Pause protection", QtWidgets.QMessageBox.DestructiveRole)
+        box.addButton("Cancel", QtWidgets.QMessageBox.RejectRole)
+        clicked = self._exec_box(box)
+        if clicked is not pause_btn:
+            return
+
+        def done(res):
+            if res.ok:
+                self.show_toast("Protection paused — apps are not being checked", None, 6000)
+            else:
+                self.show_toast(
+                    f"Couldn't pause protection: {res.error or 'unknown error'}",
+                    None,
+                    7000,
+                )
+
+        self.controller.set_interception_async(False, done)
+
+    def restart_protection(self) -> None:
+        status = self._status
+        connected = bool(status.get("connected"))
+        fw = bool(status.get("firewall_running"))
+        if connected and fw:
+            self.show_toast("Protection is already on", None, 4000)
+            return
+        if connected and not fw:
+            self.request_protection_state(True)
+            return
+        systemd_available = os.path.isdir("/run/systemd/system") and bool(
+            shutil.which("systemctl")
+        )
+        opensnitchd_bin = shutil.which("opensnitchd") or "/usr/bin/opensnitchd"
+        command = f"sudo {opensnitchd_bin} -rules-path /etc/opensnitchd/rules"
+        if systemd_available:
+            command = "sudo systemctl restart opensnitchd"
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Warning)
+        box.setWindowTitle("Restart protection")
+        box.setText("Protection is off — OpenSnitch's protection service is not connected.")
+        if systemd_available:
+            box.setInformativeText(
+                "Restarting OpenSnitch requires administrator permission. Gatekeeper "
+                "will ask the system to restart opensnitchd, then wait for it to "
+                "reconnect. Restarting the protection service may briefly interrupt "
+                "active connections, including remote-access or tether sessions. "
+                "Gatekeeper never edits OpenSnitch configuration or rules."
+            )
+            restart_btn = box.addButton("Restart protection", QtWidgets.QMessageBox.AcceptRole)
+            box.addButton("Cancel", QtWidgets.QMessageBox.RejectRole)
+            clicked = self._exec_box(box)
+            if clicked is not restart_btn:
+                return
+            if shutil.which("pkexec"):
+                try:
+                    subprocess.Popen(
+                        ["pkexec", "systemctl", "restart", "opensnitchd"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                    )
+                    self.show_toast(
+                        "Restart requested — waiting for OpenSnitch to reconnect…",
+                        None,
+                        6000,
+                    )
+                except OSError as exc:
+                    self.show_toast(f"Couldn't request restart: {exc}", None, 7000)
+            else:
+                self.show_toast(
+                    "pkexec is not available; run “sudo systemctl restart opensnitchd” in a terminal.",
+                    None,
+                    9000,
+                )
+            return
+        box.setInformativeText(
+            "Gatekeeper cannot start root services directly on this system. Restart "
+            "the OpenSnitch protection service using your system's service manager "
+            "(for example “sudo systemctl restart opensnitchd”), or start the "
+            "configured opensnitchd only if it is not already running. Restarting may "
+            "briefly interrupt active connections, including remote-access or tether "
+            "sessions. Then check again."
+        )
+        check_btn = box.addButton("Check again", QtWidgets.QMessageBox.AcceptRole)
+        copy_btn = box.addButton("Copy command", QtWidgets.QMessageBox.ActionRole)
+        box.addButton("Close", QtWidgets.QMessageBox.RejectRole)
+        clicked = self._exec_box(box)
+        if clicked is copy_btn:
+            QApplication.clipboard().setText(command)
+            self.show_toast("Command copied", None, 4000)
+        elif clicked is check_btn:
+            if self.controller.connected:
+                self.show_toast("OpenSnitch protection service is connected", None, 4000)
+            else:
+                self.show_toast(
+                    "Still not connected. Start opensnitchd and try again.", None, 6000
+                )
+
+    def _show_protection_details(self) -> None:
+        self._select_page(3)
+        self.settings_page.details_btn.setChecked(True)
+        self.settings_page.status_details.setVisible(True)
+        self.open_window(go_activity=False)
+
+    # -- pending / tray / title / alerts ----------------------------------
+
+    def _on_pending_changed(self, pending, missed) -> None:
+        groups = group_pending(pending)
+        self._pending_groups_count = len(groups)
+        current_keys = {g.group_key for g in groups}
+        new_groups = [g for g in groups if g.group_key not in self._notified_groups]
+        self._notified_groups = current_keys
+        self._refresh_tray_and_title()
+        if new_groups:
+            if not self.isActiveWindow():
+                QApplication.alert(self, 0)
+            self._notify_pending_groups(new_groups, len(groups), len(pending))
+
+    def _refresh_tray_and_title(self) -> None:
+        groups = self._pending_groups_count
+        protected = bool(self._status.get("connected")) and bool(
+            self._status.get("firewall_running")
+        )
+        icon = icons.tray_icon(groups, protected=protected)
+        if groups:
+            unit = "decision" if groups == 1 else "decisions"
+            title = f"(!) Gatekeeper — {groups} {unit} waiting"
+            tooltip = f"(!) Gatekeeper — {groups} {unit} waiting"
+        elif protected:
+            title = "Gatekeeper — Protection on"
+            tooltip = "Gatekeeper — Protection on"
+        else:
+            title = "Gatekeeper — Protection off"
+            tooltip = "Gatekeeper — Protection off"
+        self.setWindowTitle(title)
+        self.setWindowIcon(icon)
+        self.tray.setIcon(icon)
+        self.tray.setToolTip(tooltip)
+        self.tray_status_action.setText(
+            "Protection is on" if protected else "Protection is off"
+        )
+        self.tray_decide_action.setVisible(groups > 0)
+        if groups:
+            self.tray_decide_action.setText(f"Decide waiting requests ({groups})…")
+
+    def _notify_pending_groups(self, new_groups: list, total_groups: int, frozen: int) -> None:
+        if QApplication.platformName() == "offscreen":
+            return
+        if len(new_groups) == 1:
+            group = new_groups[0]
+            conn = group.representative.connection
+            path = str(getattr(conn, "process_path", "") or "")
+            args = list(getattr(conn, "process_args", []) or [])
+            info = app_info(path, args) if path else None
+            app_name = info.name if info else "An app"
+            if self.controller.mask:
+                dest = "Hidden destination"
+            else:
+                try:
+                    dest = self.controller.resolver.describe_connection(conn, False)
+                except Exception:
+                    dest = "a destination"
+            if group.count > 1:
+                body = (
+                    f"{app_name} has tried {group.count} times to connect to {dest}. "
+                    "This connection is paused until you answer."
+                )
+            else:
+                body = (
+                    f"{app_name} wants to connect to {dest}. "
+                    "This connection is paused until you answer."
+                )
+        else:
+            unit = "decision is" if total_groups == 1 else "decisions are"
+            body = (
+                f"{total_groups} {unit} waiting for your answer ({frozen} paused "
+                f"connection{'s' if frozen != 1 else ''}). Open Gatekeeper to decide."
+            )
+        title = "Gatekeeper — decision waiting"
+        icon_path = icons.notification_icon_path()
+        if shutil.which("notify-send"):
+            args = ["notify-send", "-u", "critical", "-t", "0", "-a", "Gatekeeper"]
+            if icon_path:
+                args.extend(["-i", str(icon_path)])
+            args.extend(["--", title, body])
+            try:
+                subprocess.Popen(
+                    args,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                return
+            except OSError:
+                pass
+        self.tray.showMessage(title, body, icons.tray_icon(1, True), 0)
+
+    def _on_tray_activated(self, reason) -> None:
+        if reason in (
+            QtWidgets.QSystemTrayIcon.Trigger,
+            QtWidgets.QSystemTrayIcon.MiddleClick,
+            QtWidgets.QSystemTrayIcon.DoubleClick,
+        ):
+            self.open_window(go_activity=True)
+
+    def open_window(self, go_activity: bool = False) -> None:
+        if go_activity:
+            self._select_page(0)
+        if self.isMinimized():
+            self.showNormal()
+        else:
+            self.show()
+        self.raise_()
+        self.activateWindow()
+        if QApplication.platformName() != "offscreen":
+            self.maybe_show_welcome()
+
+    # -- dialogs -----------------------------------------------------------
+
+    def _exec_box(self, box: QtWidgets.QMessageBox):
+        """Run a parented message box without leaking it as a child widget."""
+        box.exec_()
+        clicked = box.clickedButton()
+        box.deleteLater()
+        return clicked
+
+    def _exec_dialog(self, dialog: QtWidgets.QDialog) -> int:
+        try:
+            return dialog.exec_()
+        finally:
+            dialog.deleteLater()
+
+    def show_welcome(self, force: bool = False) -> None:
+        if not force and self.settings.value("onboarding/seen", False, type=bool):
+            return
+        dialog = WelcomeDialog(self)
+        self._exec_dialog(dialog)
+        self.settings.setValue("onboarding/seen", True)
+        self.settings.sync()
+
+    def maybe_show_welcome(self) -> None:
+        if not self.settings.value("onboarding/seen", False, type=bool):
+            self.show_welcome(force=True)
+
+    def _open_advanced(self) -> None:
+        dialog = AdvancedDialog(self.controller, self)
+        self._exec_dialog(dialog)
+
+    # -- close / quit ------------------------------------------------------
+
+    def _tray_available(self) -> bool:
+        if QApplication.platformName() == "offscreen":
+            return True
+        try:
+            return bool(
+                QtWidgets.QSystemTrayIcon.isSystemTrayAvailable()
+                and self.tray.isVisible()
+            )
+        except Exception:
+            return False
+
+    def closeEvent(self, event) -> None:
+        if self._force_quit:
+            event.accept()
+            return
+        event.ignore()
+        if not self._tray_available():
+            box = QtWidgets.QMessageBox(self)
+            box.setIcon(QtWidgets.QMessageBox.Information)
+            box.setWindowTitle("Quit Gatekeeper?")
+            box.setText(
+                "This desktop does not provide a system tray, so Gatekeeper "
+                "cannot keep running in the background."
+            )
+            box.setInformativeText(
+                "Closing the window will quit Gatekeeper. Pending decisions will "
+                "stay paused and no decision will be made automatically."
+            )
+            quit_btn = box.addButton("Quit Gatekeeper", QtWidgets.QMessageBox.DestructiveRole)
+            box.addButton("Cancel", QtWidgets.QMessageBox.RejectRole)
+            clicked = self._exec_box(box)
+            if clicked is quit_btn:
+                self.request_quit()
+            return
+        self.hide()
+        if QApplication.platformName() == "offscreen":
+            return
+        explained = self.settings.value("ui/close_to_tray_explained", False, type=bool)
+        if not explained:
+            self.settings.setValue("ui/close_to_tray_explained", True)
+            self.settings.sync()
+            box = QtWidgets.QMessageBox(self)
+            box.setIcon(QtWidgets.QMessageBox.Information)
+            box.setWindowTitle("Still watching in the tray")
+            box.setText(
+                "Gatekeeper keeps running in the system tray so it can show waiting "
+                "decisions right away."
+            )
+            box.setInformativeText(
+                "Left-click the tray icon to reopen it, or choose "
+                "“Quit Gatekeeper” from the tray menu to exit completely."
+            )
+            box.addButton("OK", QtWidgets.QMessageBox.AcceptRole)
+            self._exec_box(box)
+
+    def request_quit(self) -> None:
+        pending = self.controller.pending_groups()
+        if pending:
+            total = sum(g.count for g in pending)
+            box = QtWidgets.QMessageBox(self)
+            box.setIcon(QtWidgets.QMessageBox.Warning)
+            box.setWindowTitle("Decisions are still waiting")
+            box.setText(
+                f"{len(pending)} decision{'s are' if len(pending) != 1 else ' is'} "
+                f"still waiting ({total} paused connection{'s' if total != 1 else ''})."
+            )
+            box.setInformativeText(
+                "If you quit Gatekeeper now, those connections stay paused and no "
+                "decision will be made automatically. Nothing is allowed or blocked "
+                "until you choose. Quit anyway?"
+            )
+            keep_btn = box.addButton(
+                "Keep Gatekeeper running", QtWidgets.QMessageBox.RejectRole
+            )
+            quit_btn = box.addButton("Quit anyway", QtWidgets.QMessageBox.DestructiveRole)
+            box.setDefaultButton(keep_btn)
+            clicked = self._exec_box(box)
+            if clicked is not quit_btn:
+                return
+        self._force_quit = True
+        self.tray.hide()
+        self.controller.shutdown()
+        self.app.quit()
+
+    def shutdown(self) -> None:
+        self._force_quit = True
+        try:
+            self.tray.hide()
+        except Exception:
+            pass
+        self.controller.shutdown()

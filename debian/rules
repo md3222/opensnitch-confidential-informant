@@ -1,0 +1,15 @@
+#!/usr/bin/make -f
+
+PKGDIR := debian/opensnitch-ui-gatekeeper
+
+%:
+	dh $@
+
+override_dh_auto_install:
+	find gatekeeper -name '__pycache__' -type d -prune -exec rm -rf {} +
+	install -d $(PKGDIR)/usr/lib/python3/dist-packages/gatekeeper
+	cp -a gatekeeper/. $(PKGDIR)/usr/lib/python3/dist-packages/gatekeeper/
+	install -d $(PKGDIR)/usr/bin
+	install -m 0755 packaging/gatekeeper $(PKGDIR)/usr/bin/gatekeeper
+	install -Dm0644 scripts/gatekeeper.desktop $(PKGDIR)/usr/share/applications/gatekeeper.desktop
+	install -Dm0644 assets/gatekeeper.png $(PKGDIR)/usr/share/icons/hicolor/256x256/apps/gatekeeper.png
