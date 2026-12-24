@@ -6,6 +6,8 @@ import os
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -17,13 +19,18 @@ from gatekeeper.gui import netwatch_model as nm
 from gatekeeper.gui.controller import CoreBridge, GatekeeperController
 from gatekeeper.gui.main_window import MainWindow
 from gatekeeper.gui.theme import apply_theme
-from gatekeeper.gui.widgets import AdvancedDialog, WelcomeDialog
+from gatekeeper.gui.widgets import AdvancedDialog, AppCard, WelcomeDialog
 from gatekeeper.proto_bridge import (
     ACTION_ALLOW,
     DURATION_ALWAYS,
+    DURATION_ONCE,
     DURATION_UNTIL_RESTART,
+    OPERAND_PROCESS_PATH,
+    clone,
     ui_pb2,
 )
+from gatekeeper.rules import flatten_operators
+from gatekeeper.services import SERVICE_BY_KEY, build_service_block_rule
 from tools.mock_daemon import MockDaemon, make_connection
 
 
@@ -1578,10 +1585,6 @@ class NoFlickerTests(_GuiTestBase):
         self.assertEqual(inspector_speed_before.text(), "↑ 1.00 Mb/s  ↓ 500.00 kb/s")
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class PagePolishTests(_GuiTestBase):
     def _inject(self, conns, when=None):
         now = time.time() if when is None else when
@@ -1631,3 +1634,670 @@ class PagePolishTests(_GuiTestBase):
         rows = page.conn_holder.findChildren(QtWidgets.QFrame, "ConnectionRow")
         self.assertEqual(len(rows), 1)
         self.assertTrue(rows[0].isVisible())
+
+
+class HardeningUiTests(_GuiTestBase):
+    def _inject(self, conns, when=None):
+        now = time.time() if when is None else when
+        snap = nm.Snapshot(
+            timestamp=now,
+            hostname="testhost",
+            ifaces=["eth0"],
+            rx_bps=0.0,
+            tx_bps=0.0,
+            rx_total=0,
+            tx_total=0,
+            osn_status="ON (daemon+UI)",
+            connections=list(conns),
+            last_activity=now,
+            pending_lookups=0,
+        )
+        self.controller._on_snapshot(snap)
+        _pump(self.app, 160)
+
+    @staticmethod
+    def _dest(plain, host="93.184.216.34"):
+        return nm.DestinationInfo(
+            host=host,
+            category="public",
+            category_label="",
+            whois_state="ok",
+            owner=plain,
+            country_code="US",
+            country="United States",
+            asn="AS64500",
+            plain=plain,
+        )
+
+    def test_settings_uncheck_undo_restores_all_duplicate_presets(self):
+        base = build_service_block_rule(SERVICE_BY_KEY["google"])
+        duplicate = clone(base)
+        duplicate.name = "block-major-google-1"
+        duplicate.created = base.created + 1
+        self.daemon = MockDaemon(
+            self.socket_uri, rules=[base, duplicate], log=lambda _m: None
+        )
+        self.daemon.start()
+        _wait_until(
+            self.app,
+            lambda: self.controller.connected and self.controller.protected,
+        )
+        expected = {"block-major-google", "block-major-google-1"}
+        _wait_until(
+            self.app,
+            lambda: expected <= {r.name for r in self.controller.rules},
+        )
+        self.window._select_page(3)
+        _pump(self.app, 140)
+        settings = self.window.settings_page
+        _wait_until(
+            self.app, lambda: settings.service_checks["google"].isChecked()
+        )
+        settings.service_checks["google"].click()
+        _wait_until(
+            self.app,
+            lambda: not any(
+                r.name.startswith("block-major-google")
+                for r in self.controller.rules
+            ),
+        )
+        _wait_until(
+            self.app,
+            lambda: not any(
+                name.startswith("block-major-google")
+                for name in self.daemon.rules_snapshot()
+            ),
+        )
+        _wait_until(
+            self.app,
+            lambda: "Unblocked Google & YouTube" in self.window.toast.label.text(),
+        )
+        self.assertTrue(self.window.toast.undo_button.isVisible())
+        self.window.toast.undo_button.click()
+        _wait_until(
+            self.app,
+            lambda: expected <= {r.name for r in self.controller.rules},
+        )
+        _wait_until(
+            self.app,
+            lambda: expected <= set(self.daemon.rules_snapshot()),
+        )
+        _wait_until(
+            self.app, lambda: settings.service_checks["google"].isChecked()
+        )
+
+    def test_app_card_redundant_choice_click_is_a_no_op(self):
+        data = {
+            "key": "/usr/lib/firefox/firefox",
+            "identifier": "/usr/lib/firefox/firefox",
+            "icon_ident": "/usr/lib/firefox/firefox",
+            "args": [],
+            "name": "Firefox",
+            "description": "Test app",
+            "rules": [],
+            "live": [],
+            "pending_count": 0,
+            "state": "allowed",
+        }
+        card = AppCard(data)
+        emitted = []
+        card.master_requested.connect(lambda *args: emitted.append(args))
+        card._buttons["allowed"].click()
+        self.assertEqual(emitted, [])
+        self.assertTrue(card._buttons["allowed"].isChecked())
+        card._buttons["blocked"].click()
+        self.assertEqual(emitted, [("/usr/lib/firefox/firefox", "blocked")])
+        # Ask-me is also a no-op when the app is already waiting.
+        waiting_data = dict(data, state="waiting")
+        waiting = AppCard(waiting_data)
+        waiting_emitted = []
+        waiting.master_requested.connect(
+            lambda *args: waiting_emitted.append(args)
+        )
+        waiting._buttons["waiting"].click()
+        self.assertEqual(waiting_emitted, [])
+
+    def test_decision_dialog_refreshes_live_tokens_after_duplicate_cancel(self):
+        daemon = self.connect_daemon()
+        future_1 = daemon.send_askrule(make_connection("firefox", "example.com"))
+        future_2 = daemon.send_askrule(make_connection("firefox", "example.com"))
+        _wait_until(self.app, lambda: len(self.controller.pending) == 2)
+        _wait_until(self.app, lambda: len(self.controller.pending_groups()) == 1)
+        page = self.window.activity_page
+        dialog = page.open_decision_dialog()
+        _pump(self.app, 100)
+        self.assertIsNotNone(dialog)
+        self.assertEqual(dialog.group.count, 2)
+        self.assertIn("tried 2 times", dialog._title_label.text())
+
+        future_2.cancel()
+        _wait_until(
+            self.app,
+            lambda: len(self.controller.pending_groups()) == 1
+            and self.controller.pending_groups()[0].count == 1,
+        )
+        _wait_until(self.app, lambda: dialog.group.count == 1)
+        remaining_token = self.controller.pending[0].token
+        self.assertEqual(list(dialog.group.tokens), [remaining_token])
+        self.assertIn("wants to connect", dialog._title_label.text())
+        dialog._allow_once.click()
+        rule = future_1.result(timeout=5.0)
+        self.assertEqual(rule.action, ACTION_ALLOW)
+        self.assertEqual(rule.duration, DURATION_ONCE)
+        _wait_until(self.app, lambda: len(self.controller.pending) == 0)
+        self.assertNotIn(
+            "Couldn't complete decision", self.window.toast.label.text()
+        )
+
+    def test_inspector_resolves_all_matching_pending_groups(self):
+        daemon = self.connect_daemon()
+        future_dns = daemon.send_askrule(
+            make_connection("firefox", "example.com")
+        )
+        future_ip = daemon.send_askrule(
+            make_connection("firefox", "93.184.216.34")
+        )
+        _wait_until(self.app, lambda: len(self.controller.pending) == 2)
+        _wait_until(
+            self.app, lambda: len(self.controller.pending_groups()) == 2
+        )
+        self.window.controller.worker.stop()
+        _pump(self.app, 100)
+        view = _make_view(
+            key_suffix="multi-pending-inspector",
+            app_path="/usr/lib/firefox/firefox",
+            app_name="Firefox",
+            remote_host="93.184.216.34",
+            local_port=55100,
+        )
+        self._inject([view])
+        page = self.window.activity_page
+        rows = page.conn_holder.findChildren(QtWidgets.QFrame, "ConnectionRow")
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(self.controller.pending_group_tokens_for_view(rows[0].view)), 2)
+        rows[0].clicked.emit(rows[0].view)
+        _pump(self.app, 140)
+        buttons = {
+            b.text(): b
+            for b in page.inspector.findChildren(QtWidgets.QPushButton)
+        }
+        buttons["Allow once"].click()
+        for future in (future_dns, future_ip):
+            rule = future.result(timeout=5.0)
+            self.assertEqual(rule.action, ACTION_ALLOW)
+            self.assertEqual(rule.duration, DURATION_ONCE)
+        _wait_until(self.app, lambda: len(self.controller.pending) == 0)
+        self.assertEqual(
+            sorted(r.name for r in self.controller.rules),
+            ["allow-firefox", "deny-krunner"],
+        )
+
+    def test_pending_search_empty_state_stays_visible_and_clears(self):
+        daemon = self.connect_daemon()
+        future = daemon.send_askrule(make_connection("firefox", "example.com"))
+        _wait_until(self.app, lambda: len(self.controller.pending) == 1)
+        _pump(self.app, 120)
+        self.window._select_page(0)
+        _pump(self.app, 120)
+        page = self.window.activity_page
+        page.set_search("no-such-pending-zzz")
+        _pump(self.app, 120)
+        self.assertTrue(page.pending_banner.isVisible())
+        self.assertTrue(page.pending_scroll.isVisible())
+        self.assertEqual(page._pending_cards, [])
+        labels = [
+            lbl.text()
+            for lbl in page.pending_holder.findChildren(QtWidgets.QLabel)
+        ]
+        self.assertTrue(
+            any("No waiting requests match your search." in t for t in labels)
+        )
+        page.set_search("")
+        _pump(self.app, 120)
+        self.assertTrue(page.pending_scroll.isVisible())
+        self.assertEqual(len(page._pending_cards), 1)
+        future.cancel()
+        _wait_until(self.app, lambda: len(self.controller.pending) == 0)
+
+    def test_apps_expanded_destination_refreshes_and_collapsed_reuses_card(self):
+        self.connect_daemon()
+        self.window.controller.worker.stop()
+        _pump(self.app, 100)
+        self.window._select_page(1)
+        _pump(self.app, 120)
+        page = self.window.apps_page
+
+        def firefox_card():
+            return next(
+                c
+                for c in page.findChildren(QtWidgets.QFrame, "AppCard")
+                if c.app_data["name"] == "Firefox"
+            )
+
+        def visible_child_labels():
+            children = [
+                c
+                for c in page.findChildren(QtWidgets.QWidget, "AppTreeChildren")
+                if c.isVisible()
+            ]
+            return [
+                lbl.text() for c in children for lbl in c.findChildren(QtWidgets.QLabel)
+            ]
+
+        view_a = _make_view(
+            key_suffix="apps-refresh-a",
+            app_path="/usr/lib/firefox/firefox",
+            app_name="Firefox",
+            remote_host="93.184.216.34",
+            local_port=54101,
+            destination=self._dest("Site A"),
+        )
+        self._inject([view_a])
+        self.window._select_page(1)
+        _pump(self.app, 100)
+        card = firefox_card()
+        card.expand_button.click()
+        _pump(self.app, 140)
+        self.assertTrue(any("Site A" in t for t in visible_child_labels()))
+        firefox_card().expand_button.click()
+        _pump(self.app, 140)
+        collapsed_card = firefox_card()
+        self.assertFalse(collapsed_card.expanded)
+
+        view_b = _make_view(
+            key_suffix="apps-refresh-b",
+            app_path="/usr/lib/firefox/firefox",
+            app_name="Firefox",
+            remote_host="198.51.100.7",
+            local_port=54102,
+            destination=self._dest("Site B", host="198.51.100.7"),
+        )
+        self._inject([view_a, view_b])
+        card_after = firefox_card()
+        self.assertIs(card_after, collapsed_card)
+        self.assertIn("2 active", card_after._subtitle_label.text())
+
+        card_after.expand_button.click()
+        _pump(self.app, 140)
+        labels = visible_child_labels()
+        self.assertTrue(any("Site A" in t for t in labels))
+        self.assertTrue(any("Site B" in t for t in labels))
+
+        view_b_moved = _make_view(
+            key_suffix="apps-refresh-b",
+            app_path="/usr/lib/firefox/firefox",
+            app_name="Firefox",
+            remote_host="198.51.100.8",
+            local_port=54102,
+            destination=self._dest("Site C", host="198.51.100.8"),
+        )
+        self._inject([view_a, view_b_moved])
+        labels = visible_child_labels()
+        self.assertTrue(any("Site C" in t for t in labels))
+        self.assertFalse(any("Site B" in t for t in labels))
+
+    def test_inspector_readonly_row_no_crash_and_single_flight_busy(self):
+        daemon = self.connect_daemon()
+        self.window.controller.worker.stop()
+        _pump(self.app, 100)
+        outbound_a = _make_view(
+            key_suffix="inspector-out-a",
+            app_path="/usr/lib/firefox/firefox",
+            app_name="Firefox",
+            remote_host="93.184.216.34",
+            local_port=55301,
+        )
+        outbound_c = _make_view(
+            key_suffix="inspector-out-c",
+            app_path="/usr/bin/curl",
+            app_name="curl",
+            remote_host="93.184.216.35",
+            local_port=55302,
+        )
+        inbound = _make_view(
+            key_suffix="inspector-in",
+            app_path="/usr/bin/sshd",
+            app_name="sshd",
+            remote_host="10.0.0.9",
+            local_port=22,
+            inbound=True,
+            direction="Receiving",
+        )
+        self._inject([outbound_a, outbound_c, inbound])
+        page = self.window.activity_page
+        rows = page.conn_holder.findChildren(QtWidgets.QFrame, "ConnectionRow")
+
+        def row_for(path):
+            return next(r for r in rows if r.view.app_path == path)
+
+        # Open an outbound row so the drawer creates action buttons.
+        row_for("/usr/lib/firefox/firefox").clicked.emit(
+            row_for("/usr/lib/firefox/firefox").view
+        )
+        _pump(self.app, 140)
+        self.assertTrue(
+            any(
+                b.text() == "Allow once"
+                for b in page.inspector.findChildren(QtWidgets.QPushButton)
+            )
+        )
+        # Switch to an inbound/read-only row; process deferred deletes and
+        # force inspector refreshes/busy toggles to ensure no dead widgets.
+        row_for("/usr/bin/sshd").clicked.emit(row_for("/usr/bin/sshd").view)
+        _pump(self.app, 160)
+        self.assertFalse(
+            any(
+                b.text() == "Allow once"
+                for b in page.inspector.findChildren(QtWidgets.QPushButton)
+            )
+        )
+        page.inspector.set_busy(True, inbound.key)
+        page.inspector.set_busy(False)
+        page._refresh_inspector(inbound, force=True)
+        _pump(self.app, 80)
+
+        # Single-flight: a decision on one row disables another row's actions
+        # until the in-flight operation completes.
+        calls = []
+        original = self.controller.add_rule_from_connection_async
+
+        def fake_add(connection_like, action, duration, scope, callback=None):
+            calls.append((action, duration, scope, callback))
+
+        self.controller.add_rule_from_connection_async = fake_add
+        try:
+            rows = page.conn_holder.findChildren(
+                QtWidgets.QFrame, "ConnectionRow"
+            )
+            row_for("/usr/lib/firefox/firefox").clicked.emit(
+                row_for("/usr/lib/firefox/firefox").view
+            )
+            _pump(self.app, 120)
+            buttons = {
+                b.text(): b
+                for b in page.inspector.findChildren(QtWidgets.QPushButton)
+            }
+            buttons["Allow once"].click()
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(page._inspector_busy)
+            row_for("/usr/bin/curl").clicked.emit(
+                row_for("/usr/bin/curl").view
+            )
+            _pump(self.app, 120)
+            buttons = {
+                b.text(): b
+                for b in page.inspector.findChildren(QtWidgets.QPushButton)
+            }
+            self.assertFalse(buttons["Allow once"].isEnabled())
+            page.inspector._emit_decision(
+                outbound_c, "allow", DURATION_ALWAYS, "app"
+            )
+            self.assertEqual(len(calls), 1)
+            # Finishing the first operation re-enables the new row's buttons.
+            calls[0][3](SimpleNamespace(ok=False, error="test stop"))
+            _pump(self.app, 120)
+            self.assertFalse(page._inspector_busy)
+            buttons = {
+                b.text(): b
+                for b in page.inspector.findChildren(QtWidgets.QPushButton)
+            }
+            self.assertTrue(buttons["Allow once"].isEnabled())
+        finally:
+            self.controller.add_rule_from_connection_async = original
+
+    def test_inspector_always_allow_with_multiple_pending_groups_creates_one_rule(self):
+        daemon = self.connect_daemon()
+        before = {r.name for r in self.controller.rules}
+        future_dns = daemon.send_askrule(
+            make_connection("firefox", "example.com")
+        )
+        future_ip = daemon.send_askrule(
+            make_connection("firefox", "93.184.216.34")
+        )
+        _wait_until(self.app, lambda: len(self.controller.pending) == 2)
+        _wait_until(
+            self.app, lambda: len(self.controller.pending_groups()) == 2
+        )
+        self.window.controller.worker.stop()
+        _pump(self.app, 100)
+        view = _make_view(
+            key_suffix="multi-pending-always",
+            app_path="/usr/lib/firefox/firefox",
+            app_name="Firefox",
+            remote_host="93.184.216.34",
+            local_port=55400,
+        )
+        self._inject([view])
+        page = self.window.activity_page
+        rows = page.conn_holder.findChildren(QtWidgets.QFrame, "ConnectionRow")
+        self.assertEqual(len(rows), 1)
+        rows[0].clicked.emit(rows[0].view)
+        _pump(self.app, 140)
+        buttons = {
+            b.text(): b
+            for b in page.inspector.findChildren(QtWidgets.QPushButton)
+        }
+        buttons["Always allow"].click()
+        rule_dns = future_dns.result(timeout=5.0)
+        rule_ip = future_ip.result(timeout=5.0)
+        self.assertEqual(rule_dns.name, rule_ip.name)
+        self.assertEqual(rule_dns.action, ACTION_ALLOW)
+        self.assertEqual(rule_dns.duration, DURATION_ALWAYS)
+        self.assertEqual(rule_ip.action, ACTION_ALLOW)
+        self.assertEqual(rule_ip.duration, DURATION_ALWAYS)
+        _wait_until(
+            self.app, lambda: len(self.controller.pending) == 0
+        )
+        _wait_until(
+            self.app,
+            lambda: any(
+                r.name == rule_dns.name for r in self.controller.rules
+            ),
+        )
+        after = {r.name for r in self.controller.rules}
+        self.assertEqual(after - before, {rule_dns.name})
+
+    def test_apps_system_row_keeps_normal_cards_in_place(self):
+        self.connect_daemon()
+        self.window.controller.worker.stop()
+        _pump(self.app, 100)
+        self.window._select_page(1)
+        _pump(self.app, 120)
+        page = self.window.apps_page
+        view_firefox = _make_view(
+            key_suffix="system-inplace-ff",
+            app_path="/usr/lib/firefox/firefox",
+            app_name="Firefox",
+            remote_host="93.184.216.34",
+            local_port=55601,
+            destination=self._dest("Site A"),
+        )
+        system_view = _make_view(
+            key_suffix="system-inplace-bg",
+            app_path="",
+            app_name="Background process",
+            process_pid=111,
+            remote_host="93.184.216.40",
+            local_port=55602,
+            destination=self._dest("Site S", host="93.184.216.40"),
+        )
+        self._inject([view_firefox, system_view])
+        self.window._select_page(1)
+        _pump(self.app, 120)
+        card_before = next(
+            c
+            for c in page.findChildren(QtWidgets.QFrame, "AppCard")
+            if c.app_data["name"] == "Firefox"
+        )
+        # A second Firefox connection changes the app signature; the system
+        # row remains, so the rendered order (normal then system) must still
+        # allow in-place updates of the existing card.
+        view_firefox_2 = _make_view(
+            key_suffix="system-inplace-ff2",
+            app_path="/usr/lib/firefox/firefox",
+            app_name="Firefox",
+            remote_host="198.51.100.9",
+            local_port=55603,
+            destination=self._dest("Site B", host="198.51.100.9"),
+        )
+        self._inject([view_firefox, view_firefox_2, system_view])
+        card_after = next(
+            c
+            for c in page.findChildren(QtWidgets.QFrame, "AppCard")
+            if c.app_data["name"] == "Firefox"
+        )
+        self.assertIs(card_after, card_before)
+        self.assertIn("2 active", card_after._subtitle_label.text())
+
+    def test_ping_with_version_refreshes_status_ui(self):
+        daemon = self.connect_daemon()
+        self.assertEqual(self.controller.daemon_version(), "1.6.9")
+        stub = daemon._require_stub()
+        reply = stub.Ping(
+            ui_pb2.PingRequest(
+                id=77,
+                stats=ui_pb2.Statistics(daemon_version="1.6.10"),
+            ),
+            timeout=5.0,
+        )
+        self.assertEqual(reply.id, 77)
+        _wait_until(
+            self.app, lambda: self.controller.daemon_version() == "1.6.10"
+        )
+        _wait_until(
+            self.app,
+            lambda: self.window.sidebar_daemon.text() == "OpenSnitch 1.6.10",
+        )
+
+    def test_activity_connection_churn_reuses_header_and_updates_row_status(self):
+        self.connect_daemon()
+        self.window.controller.worker.stop()
+        _pump(self.app, 100)
+        self.window._select_page(0)
+        _pump(self.app, 100)
+        page = self.window.activity_page
+        view_1 = _make_view(
+            key_suffix="churn-1",
+            app_path="/usr/lib/firefox/firefox",
+            app_name="Firefox",
+            remote_host="93.184.216.34",
+            local_port=55201,
+            destination=self._dest("Site One"),
+        )
+        self._inject([view_1])
+        headers = page.conn_holder.findChildren(QtWidgets.QFrame, "AppTreeHeader")
+        self.assertEqual(len(headers), 1)
+        header_before = headers[0]
+        header_before.toggled.emit(header_before.group_key)
+        _pump(self.app, 120)
+        rows = page.conn_holder.findChildren(QtWidgets.QFrame, "ConnectionRow")
+        self.assertEqual(len(rows), 1)
+        row_before = rows[0]
+
+        # Connection churn: same app group, different connection key.
+        view_2 = _make_view(
+            key_suffix="churn-2",
+            app_path="/usr/lib/firefox/firefox",
+            app_name="Firefox",
+            remote_host="93.184.216.36",
+            local_port=55202,
+            destination=self._dest("Site Two", host="93.184.216.36"),
+        )
+        self._inject([view_2])
+        headers = page.conn_holder.findChildren(QtWidgets.QFrame, "AppTreeHeader")
+        rows = page.conn_holder.findChildren(QtWidgets.QFrame, "ConnectionRow")
+        self.assertEqual(len(headers), 1)
+        self.assertEqual(len(rows), 1)
+        self.assertIs(headers[0], header_before)
+        self.assertIsNot(rows[0], row_before)
+        self.assertIn("Site Two", rows[0]._bottom_label.full_text())
+        row_before_status = rows[0]
+
+        # Same row key, but its permission status changed: update in place.
+        result = self.server.service.toggle_rule("allow-firefox", False)
+        self.assertTrue(result.ok, result.error)
+        _wait_until(
+            self.app,
+            lambda: self.controller.permission_status(view_2)
+            == ("No permission", "neutral"),
+        )
+        _pump(self.app, 120)
+        headers = page.conn_holder.findChildren(QtWidgets.QFrame, "AppTreeHeader")
+        rows = page.conn_holder.findChildren(QtWidgets.QFrame, "ConnectionRow")
+        self.assertEqual(len(headers), 1)
+        self.assertEqual(len(rows), 1)
+        self.assertIs(headers[0], header_before)
+        self.assertIs(rows[0], row_before_status)
+        self.assertEqual(rows[0]._status_label, "No permission")
+        self.assertEqual(rows[0]._status_badge.text(), "No permission")
+
+    def test_lookup_helper_permissions_are_auto_created_as_visible_rules(self):
+        self.controller.worker.resolver.enabled = True
+        mapping = {"whois": "/usr/bin/whois", "getent": "/usr/bin/getent"}
+        with mock.patch(
+            "gatekeeper.gui.controller.shutil.which",
+            side_effect=lambda name: mapping.get(name),
+        ):
+            daemon = self.connect_daemon()
+
+            def controller_helper_rules():
+                found = set()
+                for rule in self.controller.rules:
+                    for op in flatten_operators(rule.operator):
+                        if (
+                            op.operand == OPERAND_PROCESS_PATH
+                            and op.data in mapping.values()
+                        ):
+                            found.add(
+                                (
+                                    op.data,
+                                    rule.action,
+                                    rule.duration,
+                                    rule.enabled,
+                                )
+                            )
+                return found
+
+            _wait_until(
+                self.app,
+                lambda: len(controller_helper_rules()) == 2,
+                message="lookup helper permissions were not created",
+            )
+            found = controller_helper_rules()
+            self.assertEqual(
+                {path for path, *_ in found},
+                {"/usr/bin/whois", "/usr/bin/getent"},
+            )
+            for _path, action, duration, enabled in found:
+                self.assertEqual(action, ACTION_ALLOW)
+                self.assertEqual(duration, DURATION_ALWAYS)
+                self.assertTrue(enabled)
+
+            def daemon_helper_paths():
+                paths = set()
+                for rule in daemon.rules_snapshot().values():
+                    for op in flatten_operators(rule.operator):
+                        if (
+                            op.operand == OPERAND_PROCESS_PATH
+                            and op.data in mapping.values()
+                        ):
+                            paths.add(op.data)
+                return paths
+
+            _wait_until(self.app, lambda: len(daemon_helper_paths()) == 2)
+            # They are ordinary permissions visible on the Permissions page.
+            self.window._select_page(2)
+            _pump(self.app, 140)
+            labels = [
+                lbl.text()
+                for lbl in self.window.permissions_page.findChildren(
+                    QtWidgets.QLabel
+                )
+            ]
+            joined = "\n".join(labels).lower()
+            self.assertIn("whois", joined)
+            self.assertIn("getent", joined)
+
+
+if __name__ == "__main__":
+    unittest.main()

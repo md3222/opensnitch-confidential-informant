@@ -5,4 +5,4 @@ set -euo pipefail
 SOURCE="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
 REPO_DIR="$(cd "$(dirname "$SOURCE")/.." && pwd)"
 export PYTHONPATH="${REPO_DIR}${PYTHONPATH:+:${PYTHONPATH}}"
-exec /usr/bin/python3 -m gatekeeper "$@"
+exec /usr/bin/python3 -P -m gatekeeper "$@"

@@ -16,6 +16,7 @@ from typing import Callable, Iterable
 
 from .. import netcommon
 from ..rules import (
+    endpoint_protocol,
     friendly_app_name,
     is_remote_access_identifier,
     normalize_domain,
@@ -110,10 +111,17 @@ class DestinationResolver:
 
     def __init__(self, enabled: bool = True, whois_timeout: float = 6.0):
         self.enabled = bool(enabled)
-        self.enricher = netcommon.Enricher(enabled=self.enabled, timeout=whois_timeout)
+        try:
+            self.enricher = netcommon.Enricher(
+                enabled=self.enabled, timeout=whois_timeout
+            )
+        except Exception:  # pragma: no cover - corrupt cache/startup safety
+            LOG.exception("WHOIS cache unavailable; continuing with lookups disabled")
+            self.enricher = netcommon.Enricher(enabled=False, timeout=whois_timeout)
         try:
             self.ptr = netcommon.PtrResolver(enabled=self.enabled)
         except Exception:  # pragma: no cover - old netcommon fallback
+            LOG.exception("PTR cache unavailable; continuing without reverse DNS")
             self.ptr = None
 
     def prefetch(self, hosts: Iterable[str]) -> None:
@@ -538,11 +546,13 @@ class NetwatchWorker:
                     remote_port = int(conn.remote.port)
                 except (TypeError, ValueError):
                     remote_port = 0
+                src_ip = netcommon.strip_ip_zone(conn.local.host)
+                dst_ip = netcommon.strip_ip_zone(conn.remote.host)
                 fields = {
-                    "protocol": str(conn.proto),
-                    "src_ip": netcommon.normalize_host(conn.local.host),
+                    "protocol": endpoint_protocol(conn.proto, dst_ip, src_ip),
+                    "src_ip": src_ip,
                     "src_port": local_port,
-                    "dst_ip": netcommon.normalize_host(conn.remote.host),
+                    "dst_ip": dst_ip,
                     # PTR text is only a display hint (often an ISP/hosting
                     # reverse name); it is not a verified destination hostname
                     # for matching or host-scoped permissions.

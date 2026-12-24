@@ -13,7 +13,7 @@ SOCKET="${GATEKEEPER_SOCKET:-unix:///tmp/osui.sock}"
 log() { printf '[rollback] %s\n' "$*"; }
 die() { printf '[rollback] ERROR: %s\n' "$*" >&2; exit 1; }
 
-if ! SOCKET_PATH="$(/usr/bin/python3 - "$SOCKET" <<'PY'
+if ! SOCKET_PATH="$(/usr/bin/python3 -P - "$SOCKET" <<'PY'
 import sys
 uri = (sys.argv[1] or "").strip()
 if uri.startswith("unix://"):
@@ -29,6 +29,27 @@ PY
 )"; then
   die "Invalid GATEKEEPER_SOCKET (expected unix:///path): ${SOCKET}"
 fi
+
+# Same XDG paths used by install-local.sh so rollback removes the artifacts
+# that were actually installed.
+DATA_HOME="${XDG_DATA_HOME:-}"
+if [[ -z "$DATA_HOME" || "$DATA_HOME" != /* ]]; then
+  DATA_HOME="${HOME}/.local/share"
+fi
+resolve_desktop_dir() {
+  local dir=""
+  if command -v xdg-user-dir >/dev/null 2>&1; then
+    dir="$(xdg-user-dir DESKTOP 2>/dev/null || true)"
+  fi
+  if [[ -z "$dir" && -n "${XDG_DESKTOP_DIR:-}" ]]; then
+    dir="${XDG_DESKTOP_DIR}"
+  fi
+  if [[ -z "$dir" || "$dir" != /* || "$dir" == "$HOME" ]]; then
+    dir="${HOME}/Desktop"
+  fi
+  printf '%s\n' "$dir"
+}
+DESKTOP_DIR="$(resolve_desktop_dir)"
 
 usage() {
   cat <<EOF
@@ -60,13 +81,14 @@ while [[ $# -gt 0 ]]; do
 done
 
 gatekeeper_pids() {
+  local py_re='(^|/)python3(\.[0-9]+|[0-9]+(\.[0-9]+)?)?( -[^ ]+)* -m gatekeeper( |$)'
   {
-    pgrep -u "$(id -u)" -f '(^|/)python3(\.[0-9]+|[0-9]+(\.[0-9]+)?)? -m gatekeeper( |$)' 2>/dev/null || true
+    pgrep -u "$(id -u)" -f "$py_re" 2>/dev/null || true
     local pidfile="${HOME}/.cache/gatekeeper/gatekeeper.pid" pid=""
     if [[ -f "$pidfile" ]]; then
       pid="$(cat "$pidfile" 2>/dev/null || true)"
       if [[ "$pid" =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null; then
-        if ps -p "$pid" -o args= 2>/dev/null | grep -Eq '(^|/)python3(\.[0-9]+|[0-9]+(\.[0-9]+)?)? -m gatekeeper( |$)'; then
+        if ps -p "$pid" -o args= 2>/dev/null | grep -Eq "$py_re"; then
           printf '%s\n' "$pid"
         fi
       fi
@@ -82,7 +104,7 @@ stock_ui_pids() {
 # proves a socket is stale; permission errors and timeouts never authorize
 # deleting the path.
 socket_state() {
-  /usr/bin/python3 - "$SOCKET_PATH" <<'PY'
+  /usr/bin/python3 -P - "$SOCKET_PATH" <<'PY'
 import errno, socket, sys
 path = sys.argv[1]
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -119,7 +141,7 @@ socket_live() {
 # Remove a stale socket only after verifying it is our own socket, probing it
 # as stale, and confirming the same inode is still there before unlinking.
 cleanup_stale_socket() {
-  /usr/bin/python3 - "$SOCKET_PATH" <<'PY'
+  /usr/bin/python3 -P - "$SOCKET_PATH" <<'PY'
 import errno, os, socket, stat, sys
 path = sys.argv[1]
 if not os.path.lexists(path):
@@ -216,7 +238,8 @@ fi
 # --- Restore autostart ----------------------------------------------------
 STOCK_AUTOSTART="${HOME}/.config/autostart/opensnitch_ui.desktop"
 DISABLED="${STOCK_AUTOSTART}.disabled"
-mkdir -p "${HOME}/.config/autostart"
+AUTOSTART_DIR="${HOME}/.config/autostart"
+mkdir -p "$AUTOSTART_DIR"
 if [[ -f "$DISABLED" ]]; then
   mv "$DISABLED" "$STOCK_AUTOSTART"
   log "Restored stock autostart entry."
@@ -227,11 +250,32 @@ else
   log "No stock autostart backup found; leaving autostart as-is."
 fi
 
-if [[ -f "${HOME}/.config/autostart/gatekeeper.desktop" ]]; then
-  mv "${HOME}/.config/autostart/gatekeeper.desktop" \
-     "${HOME}/.config/autostart/gatekeeper.desktop.disabled"
-  log "Disabled Gatekeeper autostart."
+GATEKEEPER_AUTOSTART="${AUTOSTART_DIR}/gatekeeper.desktop"
+GATEKEEPER_AUTOSTART_DISABLED="${GATEKEEPER_AUTOSTART}.disabled"
+if [[ -n "$BACKUP_DIR" && -f "${BACKUP_DIR}/autostart/gatekeeper.desktop.pre-existing" ]]; then
+  rm -f -- "$GATEKEEPER_AUTOSTART" "$GATEKEEPER_AUTOSTART_DISABLED"
+  cp -a -- "${BACKUP_DIR}/autostart/gatekeeper.desktop.pre-existing" "$GATEKEEPER_AUTOSTART"
+  log "Restored pre-existing Gatekeeper autostart entry from backup."
+else
+  if [[ -L "$GATEKEEPER_AUTOSTART" || -f "$GATEKEEPER_AUTOSTART" ]]; then
+    rm -f -- "$GATEKEEPER_AUTOSTART"
+    log "Removed Gatekeeper autostart entry."
+  fi
+  rm -f -- "$GATEKEEPER_AUTOSTART_DISABLED"
 fi
+
+# --- Clean up Gatekeeper-installed launcher/menu/desktop artifacts --------
+remove_gatekeeper_artifact() {
+  local path="$1"
+  if [[ -L "$path" || -f "$path" ]]; then
+    rm -f -- "$path"
+    log "Removed Gatekeeper artifact: ${path}"
+  fi
+}
+remove_gatekeeper_artifact "${HOME}/.local/bin/gatekeeper"
+remove_gatekeeper_artifact "${DATA_HOME}/applications/gatekeeper.desktop"
+remove_gatekeeper_artifact "${DESKTOP_DIR}/Gatekeeper.desktop"
+remove_gatekeeper_artifact "${DATA_HOME}/icons/hicolor/256x256/apps/gatekeeper.png"
 
 # --- Start stock UI -------------------------------------------------------
 log "Starting stock OpenSnitch UI…"

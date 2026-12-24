@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import logging
 import re
+import shutil
 import threading
 from concurrent import futures
 from dataclasses import dataclass
@@ -13,7 +14,7 @@ from typing import Callable, Iterable
 
 from PyQt5.QtCore import QObject, QSettings, QTimer, pyqtSignal
 
-from ..netcommon import normalize_host
+from ..netcommon import strip_ip_zone
 from ..proto_bridge import (
     ACTION_DENY,
     DURATION_ALWAYS,
@@ -23,6 +24,7 @@ from ..rules import (
     ACTION_ALLOW,
     app_identifier_for_rule,
     build_rule,
+    is_app_wide_rule,
     normalize_domain,
     normalize_protocol,
     permission_for_connection,
@@ -73,7 +75,7 @@ class PendingGroup:
 
 
 def _canonical_ip(value: object) -> str:
-    raw = normalize_host(str(value or ""))
+    raw = strip_ip_zone(str(value or ""))
     if not raw:
         return ""
     try:
@@ -155,6 +157,9 @@ class GatekeeperController(QObject):
         self._mask = bool(self.settings.value("privacy/mask", False, type=bool))
         self._shutting_down = False
         self._pending_refresh_scheduled = False
+        self._lookup_helpers_inflight = False
+        self._lookup_helpers_retry = False
+        self._lookup_helpers_failed = False
 
         self._snapshot_bridge = _SnapshotBridge()
         self._snapshot_bridge.snapshot.connect(self._on_snapshot)
@@ -225,6 +230,7 @@ class GatekeeperController(QObject):
     def start(self) -> None:
         self.worker.start()
         self.emit_all_state()
+        self._ensure_lookup_helpers_async()
 
     def emit_all_state(self) -> None:
         self.status_changed.emit(self.status)
@@ -288,6 +294,7 @@ class GatekeeperController(QObject):
             if name == "node_subscribed":
                 self._refresh_status()
                 self._refresh_rules()
+                self._ensure_lookup_helpers_async()
             elif name in ("node_online", "node_offline", "status_changed"):
                 self._refresh_status()
             elif name == "rules_changed":
@@ -302,9 +309,10 @@ class GatekeeperController(QObject):
                     self.pending_confirmed.emit(clone(payload["rule"]))
             elif name == "ping":
                 if isinstance(payload, dict):
-                    version = str(payload.get("daemon_version", "") or "")
-                    if version:
+                    version = str(payload.get("daemon_version", "") or "").strip()
+                    if version and version != self._daemon_version:
                         self._daemon_version = version
+                        self._refresh_status()
             elif name == "alert":
                 if isinstance(payload, dict):
                     alert = payload.get("alert")
@@ -313,6 +321,111 @@ class GatekeeperController(QObject):
                     self.alert_received.emit(payload, kind)
         except Exception:
             LOG.exception("error handling core event %s", name)
+
+    # -- Gatekeeper lookup helper allow rules ------------------------------
+
+    def _lookup_helper_paths(self) -> list[tuple[str, str]]:
+        """Executables Gatekeeper itself spawns for WHOIS/PTR enrichment."""
+        if not getattr(getattr(self.worker, "resolver", None), "enabled", True):
+            return []
+        helpers: list[tuple[str, str]] = []
+        whois = shutil.which("whois")
+        if whois:
+            helpers.append(
+                (whois, "Gatekeeper can look up domain owners with WHOIS — Always")
+            )
+        getent = shutil.which("getent")
+        if getent:
+            helpers.append(
+                (getent, "Gatekeeper can look up host names (reverse DNS) — Always")
+            )
+        return helpers
+
+    def _ensure_lookup_helpers_async(self) -> None:
+        """Auto-allow Gatekeeper's own WHOIS/PTR helper binaries.
+
+        Other firewalls don't prompt for their own enrichment lookups. Each
+        helper gets an ordinary, visible app-wide allow permission (never a
+        hidden auto-decision) so OpenSnitch stops asking about whois/getent.
+        """
+        if self._shutting_down:
+            return
+        helpers = self._lookup_helper_paths()
+        if not helpers:
+            return
+        if self._lookup_helpers_inflight:
+            # A reconnect/subscribe event arrived while the add request was
+            # in flight; replay once the current attempt finishes.
+            self._lookup_helpers_retry = True
+            return
+        self._lookup_helpers_inflight = True
+        self._lookup_helpers_retry = False
+
+        def fn() -> OperationResult:
+            failed = False
+            try:
+                rules = self.service.get_rules()
+                existing = {
+                    app_identifier_for_rule(r)
+                    for r in self._app_only_rules_for_all(rules)
+                }
+                existing_names = [r.name for r in rules]
+                for path, description in helpers:
+                    if path in existing:
+                        continue
+                    pseudo = SimpleNamespace(
+                        process_path=path,
+                        process_args=[],
+                        process_id=0,
+                        dst_host="",
+                        dst_ip="",
+                        dst_port=0,
+                        protocol="",
+                    )
+                    rule = build_rule(
+                        pseudo,
+                        ACTION_ALLOW,
+                        DURATION_ALWAYS,
+                        scope="app",
+                        existing_names=existing_names,
+                        description=description,
+                    )
+                    res = self.service.add_rule(rule)
+                    if res.ok:
+                        existing_names.append(rule.name)
+                        existing.add(path)
+                    else:
+                        failed = True
+                result = OperationResult(True)
+                result.lookup_failed = failed
+                return result
+            finally:
+                self._lookup_helpers_inflight = False
+
+        def done(res) -> None:
+            failed = bool(getattr(res, "lookup_failed", False))
+            retry_after_failure = False
+            if failed:
+                # Retry once automatically (for example if the daemon was
+                # reconnecting), but never spin forever on a failing service.
+                retry_after_failure = not self._lookup_helpers_failed
+                self._lookup_helpers_failed = True
+            else:
+                self._lookup_helpers_failed = False
+            should_retry = self._lookup_helpers_retry or retry_after_failure
+            self._lookup_helpers_retry = False
+            if should_retry and not self._shutting_down:
+                QTimer.singleShot(0, self._ensure_lookup_helpers_async)
+
+        self._run_async(fn, done)
+
+    @staticmethod
+    def _app_only_rules_for_all(rules):
+        return [
+            r
+            for r in rules
+            if is_app_wide_rule(r) and app_identifier_for_rule(r)
+        ]
 
     # -- privacy mask ------------------------------------------------------
 
@@ -360,8 +473,9 @@ class GatekeeperController(QObject):
         return ("No permission", "neutral")
 
     def _same_connection(self, view: ConnectionView, conn) -> bool:
-        proc = str(getattr(conn, "process_path", "") or "")
-        if proc and view.app_path and proc != view.app_path:
+        proc = str(getattr(conn, "process_path", "") or "").strip()
+        view_app = str(getattr(view, "app_path", "") or "").strip()
+        if proc != view_app and (proc or view_app):
             return False
         dst_ip = _canonical_ip(getattr(conn, "dst_ip", "") or "")
         view_ip = _canonical_ip(getattr(view, "remote_host", "") or "")
@@ -380,7 +494,9 @@ class GatekeeperController(QObject):
         ip_match = bool(dst_ip and view_ip and dst_ip == view_ip)
         if dst_ip and view_ip and not ip_match:
             return False
-        if dst_port and view_port and dst_port != view_port:
+        if dst_port and dst_port != view_port:
+            # A pending request with a concrete port must never match a live
+            # row whose port is unknown/zero (e.g. mis-parsed link-local row).
             return False
         if protocol and view_proto and protocol != view_proto:
             return False
@@ -418,6 +534,26 @@ class GatekeeperController(QObject):
                 tokens.append(int(info.token))
         return sorted(set(tokens))
 
+    def pending_group_tokens_for_view(self, view: ConnectionView) -> list[list[int]]:
+        """Return matching pending tokens grouped by pending group_key.
+
+        One live row can match several pending groups (for example one request
+        with a DNS hostname and one without). The service resolves one group at
+        a time, so callers need each group's tokens separately.
+        """
+        groups: dict[tuple, list[int]] = {}
+        order: list[tuple] = []
+        for info in self._pending:
+            if info.peer and not info.peer.startswith("unix"):
+                continue
+            if self._same_connection(view, info.connection):
+                key = getattr(info, "group_key", None)
+                if key not in groups:
+                    groups[key] = []
+                    order.append(key)
+                groups[key].append(int(info.token))
+        return [sorted(set(groups[key])) for key in order]
+
     # -- pending decisions -------------------------------------------------
 
     def resolve_pending(
@@ -426,17 +562,80 @@ class GatekeeperController(QObject):
         action: str,
         duration: str,
         scope: str = "app",
+        ignore_stale: bool = False,
     ) -> OperationResult:
         # Core resolve only builds the rule and wakes AskRule threads; it
         # never blocks on gRPC, so it is safe on the GUI thread.
         try:
-            res = self.service.resolve_pending(tokens, action, duration, scope=scope)
+            if ignore_stale:
+                res = self.service.resolve_pending(
+                    tokens, action, duration, scope=scope, ignore_stale=True
+                )
+            else:
+                res = self.service.resolve_pending(tokens, action, duration, scope=scope)
         except Exception as exc:
             LOG.exception("resolve_pending failed")
             return OperationResult(False, str(exc))
         if res.ok:
             # Remove the card/banner immediately; do not wait for the coalesced
             # timer or for the daemon RPC to finish returning.
+            try:
+                self._refresh_pending()
+            except Exception:
+                LOG.exception("error refreshing pending decisions")
+        return res
+
+    def resolve_pending_groups(
+        self,
+        token_groups: Iterable[Iterable[int]],
+        action: str,
+        duration: str,
+        scope: str = "app",
+        ignore_stale: bool = False,
+    ) -> OperationResult:
+        """Resolve multiple matching pending groups with one shared rule."""
+        fn = getattr(self.service, "resolve_pending_groups", None)
+        try:
+            if callable(fn):
+                res = fn(
+                    token_groups,
+                    action,
+                    duration,
+                    scope=scope,
+                    ignore_stale=ignore_stale,
+                )
+            else:
+                # Compatibility fallback for lightweight test/controller
+                # stand-ins: sequential resolution (no cross-group sharing).
+                results = []
+                for tokens in token_groups:
+                    res = self.resolve_pending(
+                        tokens,
+                        action,
+                        duration,
+                        scope=scope,
+                        ignore_stale=ignore_stale,
+                    )
+                    if not res.ok:
+                        break
+                    results.append(res)
+                else:
+                    res = OperationResult(
+                        True, rule=results[0].rule if results else None
+                    )
+                    res.resolved_tokens = sum(
+                        int(getattr(item, "resolved_tokens", 0))
+                        for item in results
+                    )
+                    res.resolved_groups = len(results)
+                    res.rules = [
+                        item.rule for item in results if item.rule is not None
+                    ]
+                    return res
+        except Exception as exc:
+            LOG.exception("resolve_pending_groups failed")
+            return OperationResult(False, str(exc))
+        if res.ok:
             try:
                 self._refresh_pending()
             except Exception:
@@ -571,7 +770,13 @@ class GatekeeperController(QObject):
                 if blocked:
                     active = [rule for rule in matches if rule.enabled]
                     if active:
-                        return OperationResult(True, rule=clone(active[0]))
+                        result = OperationResult(True, rule=clone(active[0]))
+                        # No change was made: preserve the existing state so
+                        # an Undo action can never delete an already-active
+                        # block, and let the UI suppress Undo for a no-op.
+                        result.previous_rule = clone(active[0])
+                        result.changed = False
+                        return result
                     if matches:
                         existing = matches[0]
                         previous = clone(existing)
@@ -636,7 +841,7 @@ class GatekeeperController(QObject):
             return []
         out = []
         for rule in rules:
-            if rule_has_dest_constraint(rule):
+            if not is_app_wide_rule(rule):
                 continue
             rule_app = app_identifier_for_rule(rule)
             if rule_app == ident:
@@ -651,11 +856,29 @@ class GatekeeperController(QObject):
         pool = enabled or rules
         return max(pool, key=lambda r: (int(r.created), r.name))
 
+    @staticmethod
+    def _app_match_fields(app_identifier: str) -> dict:
+        ident = (app_identifier or "").strip()
+        return {
+            "process_path": ident,
+            "process_command": ident,
+            "process_id": None,
+            "user_id": None,
+        }
+
+    def _effective_app_rule(self, app_identifier: str, rules=None):
+        """Return (rule, action) with the daemon's FindFirstMatch semantics."""
+        app_rules = self._app_only_rules(app_identifier, rules)
+        return permission_for_connection(
+            app_rules, self._app_match_fields(app_identifier)
+        )
+
     def app_permission_state(self, app_identifier: str) -> str:
-        rules = self._app_only_rules(app_identifier)
-        target = self._canonical_app_rule(rules)
-        if target is not None and target.enabled:
-            return "allowed" if target.action == ACTION_ALLOW else "blocked"
+        _rule, action = self._effective_app_rule(app_identifier)
+        if action == ACTION_ALLOW:
+            return "allowed"
+        if action:
+            return "blocked"
         return "waiting"
 
     def set_app_permission_async(
@@ -669,6 +892,7 @@ class GatekeeperController(QObject):
             with self._rule_mutation_lock:
                 rules = self.service.get_rules()
                 app_rules = self._app_only_rules(app_identifier, rules)
+                previous_rules = [clone(r) for r in app_rules]
                 if state == "waiting":
                     deleted = []
                     for rule in app_rules:
@@ -680,11 +904,13 @@ class GatekeeperController(QObject):
                                 self.service.restore_rule(done_rule)
                             return res
                         deleted.append(clone(rule))
-                    return OperationResult(
+                    result = OperationResult(
                         True,
                         rule=app_rules[0] if app_rules else None,
                         previous_rule=None,
                     )
+                    result.previous_rules = previous_rules
+                    return result
                 action = ACTION_ALLOW if state == "allowed" else "deny"
                 target = self._canonical_app_rule(app_rules)
                 if target is not None:
@@ -698,9 +924,33 @@ class GatekeeperController(QObject):
 
                     updated.description = rule_sentence(updated)
                     res = self.service.edit_rule(updated)
-                    if res.ok:
-                        res.previous_rule = previous
-                    return res
+                    if not res.ok:
+                        return res
+                    # Deny/reject short-circuits FindFirstMatch, and multiple
+                    # app-only rules disagreeing with the master control must
+                    # not silently keep the app in the opposite state.
+                    for other in app_rules:
+                        if other.name == target.name:
+                            continue
+                        if not other.enabled:
+                            continue
+                        other_action = str(getattr(other, "action", "") or "")
+                        if (action == ACTION_ALLOW and other_action != ACTION_ALLOW) or (
+                            action != ACTION_ALLOW and other_action == ACTION_ALLOW
+                        ):
+                            toggle = self.service.toggle_rule(other, False)
+                            if not toggle.ok:
+                                # Roll back target edit and any already-disabled
+                                # rules so a partial failure is never left.
+                                self.service.restore_rule(previous)
+                                for done in previous_rules:
+                                    if done.name != target.name and done.enabled:
+                                        self.service.restore_rule(done)
+                                return toggle
+                    res.previous_rule = previous
+                    result = res
+                    result.previous_rules = previous_rules
+                    return result
                 pseudo = SimpleNamespace(
                     process_path=app_identifier,
                     process_args=[],
@@ -721,6 +971,10 @@ class GatekeeperController(QObject):
                 res = self.service.add_rule(rule)
                 if res.ok:
                     res.previous_rule = None
+                    try:
+                        res.previous_rules = previous_rules
+                    except Exception:
+                        pass
                 return res
 
         self._run_async(fn, callback)

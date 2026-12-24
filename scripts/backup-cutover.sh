@@ -11,6 +11,7 @@ REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SCRIPT_NAME="$(basename "$0")"
 ASSUME_YES=0
 BACKUP_DIR=""
+AUTOSTART_TMP=""
 
 log() { printf '[cutover] %s\n' "$*"; }
 die() { printf '[cutover] ERROR: %s\n' "$*" >&2; exit 1; }
@@ -47,6 +48,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+if [[ ! -x /usr/bin/opensnitch-ui ]]; then
+  die "Rollback target /usr/bin/opensnitch-ui is missing or not executable; refusing to cut over."
+fi
+
 STAMP="$(date +%Y%m%d-%H%M%S)"
 if [[ -z "$BACKUP_DIR" ]]; then
   BACKUP_DIR="${HOME}/gatekeeper-backup-${STAMP}"
@@ -69,7 +74,7 @@ chmod 0700 "$LOG_DIR"
 LOG_FILE="${LOG_DIR}/gatekeeper.log"
 SOCKET="${GATEKEEPER_SOCKET:-unix:///tmp/osui.sock}"
 
-if ! SOCKET_PATH="$(/usr/bin/python3 - "$SOCKET" <<'PY'
+if ! SOCKET_PATH="$(/usr/bin/python3 -P - "$SOCKET" <<'PY'
 import sys
 uri = (sys.argv[1] or "").strip()
 if uri.startswith("unix://"):
@@ -94,7 +99,7 @@ stock_ui_pids() {
 # proves a socket is stale; permission errors and timeouts are never treated
 # as permission to remove it.
 socket_state() {
-  /usr/bin/python3 - "$SOCKET_PATH" <<'PY'
+  /usr/bin/python3 -P - "$SOCKET_PATH" <<'PY'
 import errno, socket, sys
 path = sys.argv[1]
 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -135,9 +140,9 @@ log "Backup directory: $BACKUP_DIR"
 
 # Sanity check imports before touching the stock UI.
 log "Checking Gatekeeper imports…"
-if ! PYTHONPATH="$REPO_DIR" QT_QPA_PLATFORM=offscreen /usr/bin/python3 -c \
+if ! PYTHONPATH="$REPO_DIR" QT_QPA_PLATFORM=offscreen /usr/bin/python3 -P -c \
   "import gatekeeper.daemon_server, gatekeeper.gui.application, gatekeeper.gui.main_window" >/dev/null 2>&1; then
-  PYTHONPATH="$REPO_DIR" QT_QPA_PLATFORM=offscreen /usr/bin/python3 -c \
+  PYTHONPATH="$REPO_DIR" QT_QPA_PLATFORM=offscreen /usr/bin/python3 -P -c \
     "import gatekeeper.daemon_server, gatekeeper.gui.application, gatekeeper.gui.main_window" || true
   die "Gatekeeper failed to import; aborting before touching the stock UI."
 fi
@@ -236,6 +241,9 @@ fi
 # recovery instructions, whether it exits via die, set -e, or a signal.
 cutover_failed() {
   local status="$1"
+  if [[ -n "${AUTOSTART_TMP:-}" ]]; then
+    rm -f -- "$AUTOSTART_TMP" || true
+  fi
   if [[ "$status" -ne 0 ]]; then
     log "WARNING: cutover failed after the stock OpenSnitch UI was stopped (exit ${status})."
     log "Recovery: ${REPO_DIR}/scripts/rollback.sh --backup-dir \"${BACKUP_DIR}\""
@@ -262,7 +270,8 @@ fi
 bash "${REPO_DIR}/scripts/install-local.sh"
 
 mkdir -p "${HOME}/.config/autostart"
-cat > "${HOME}/.config/autostart/gatekeeper.desktop" <<EOF
+AUTOSTART_TMP="$(mktemp "${HOME}/.config/autostart/.gatekeeper.desktop.XXXXXX")"
+cat > "$AUTOSTART_TMP" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Gatekeeper
@@ -275,7 +284,9 @@ Categories=System;Security;Monitor;Network;
 X-GNOME-Autostart-Delay=3
 X-GNOME-Autostart-enabled=true
 EOF
-chmod 0644 "${HOME}/.config/autostart/gatekeeper.desktop"
+chmod 0644 "$AUTOSTART_TMP"
+mv -fT -- "$AUTOSTART_TMP" "${HOME}/.config/autostart/gatekeeper.desktop"
+AUTOSTART_TMP=""
 log "Installed Gatekeeper autostart entry."
 
 # --- Start Gatekeeper -----------------------------------------------------

@@ -110,6 +110,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             QtWidgets.QMessageBox.critical(None, title, message)
 
+    def show_startup_info(title: str, message: str) -> None:
+        if QApplication.platformName() == "offscreen":
+            print(f"gatekeeper: {message}", file=sys.stderr)
+        else:
+            QtWidgets.QMessageBox.information(None, title, message)
+
     try:
         server = GatekeeperServer(socket_uri=args.socket, event_sink=bridge.emit_event)
     except (SocketSetupError, OSError, ValueError) as exc:
@@ -145,14 +151,13 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         server.start()
-    except AlreadyRunningError as exc:
+    except AlreadyRunningError:
         controller.shutdown()
-        message = (
-            f"{exc}\n\nIf the stock OpenSnitch UI is still running, stop it first "
-            "(the cutover/rollback scripts can do this) and then start Gatekeeper again."
+        show_startup_info(
+            "Gatekeeper is already running",
+            "Gatekeeper is already running. You can open it from its tray icon.",
         )
-        show_startup_error("Gatekeeper is already running", message)
-        return 1
+        return 0
     except (SocketSetupError, OSError) as exc:
         controller.shutdown()
         show_startup_error(

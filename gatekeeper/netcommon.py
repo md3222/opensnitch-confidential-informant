@@ -11,6 +11,7 @@ from __future__ import annotations
 import functools
 import ipaddress
 import json
+import math
 import os
 import pwd
 import queue
@@ -57,6 +58,20 @@ def split_endpoint(text: str) -> Endpoint:
         if idx != -1:
             host = text[: idx + 1]
             rest = text[idx + 1 :]
+            # `ss` renders IPv6 zone-scoped endpoints like
+            # `[fe80::1]%tetrd0:39496`: the zone sits between `]` and `:`.
+            # Keep it inside the brackets for display/masking, but parse the
+            # numeric port after the colon.
+            if rest.startswith("%"):
+                zone_end = rest.find(":")
+                if zone_end == -1:
+                    zone = rest[1:]
+                    rest = ""
+                else:
+                    zone = rest[1:zone_end]
+                    rest = rest[zone_end:]
+                if zone:
+                    host = f"{host[:-1]}%{zone}]"
             port = rest[1:] if rest.startswith(":") else (rest or "*")
             return Endpoint(host, port or "*")
     host, sep, port = text.rpartition(":")
@@ -112,6 +127,8 @@ def _run_ss() -> str | None:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=4,
             check=False,
         )
@@ -221,6 +238,12 @@ def _proc_net_fallback() -> list[Conn]:
         "05": "FIN-WAIT-2", "06": "TIME-WAIT", "07": "CLOSE", "08": "CLOSE-WAIT",
         "09": "LAST-ACK", "0A": "LISTEN", "0B": "CLOSING", "0C": "NEW-SYN-RECV",
     }
+    # UDP reuses the TCP state enum in /proc/net/udp*: 07 (TCP_CLOSE) means
+    # an unconnected socket that should show as UNCONN instead of being
+    # discarded by group_connections() as CLOSE.
+    udp_states = {
+        code: ("ESTAB" if code == "01" else "UNCONN") for code in states
+    }
 
     def decode_addr(value: str, v6: bool) -> Endpoint:
         hex_host, _, hex_port = value.partition(":")
@@ -251,11 +274,13 @@ def _proc_net_fallback() -> list[Conn]:
                 lines = fh.readlines()[1:]
         except OSError:
             continue
+        state_map = udp_states if proto == "udp" else states
         for line in lines:
             fields = line.split()
             if len(fields) < 10:
                 continue
-            state = states.get(fields[3].upper(), fields[3].upper())
+            code = fields[3].upper()
+            state = state_map.get(code, code)
             local = decode_addr(fields[1], v6)
             remote = decode_addr(fields[2], v6)
             inode = fields[9]
@@ -264,14 +289,24 @@ def _proc_net_fallback() -> list[Conn]:
 
 
 def load_conns() -> list[Conn]:
-    text = _run_ss()
-    if text is None:
+    try:
+        text = _run_ss()
+        if text is None:
+            return _proc_net_fallback()
+        return parse_ss_output(text)
+    except UnicodeDecodeError:
         return _proc_net_fallback()
-    return parse_ss_output(text)
 
 
 def port_int(port: str) -> int:
-    return int(port) if port.isdigit() else 0
+    if not isinstance(port, str) or not port.isascii() or not port.isdigit():
+        return 0
+    if len(port) > 5:
+        return 0
+    try:
+        return int(port)
+    except ValueError:
+        return 0
 
 
 def _sort_proc(conn: Conn) -> tuple[str, int]:
@@ -326,16 +361,30 @@ def normalize_host(host: str) -> str:
     return h
 
 
+def strip_ip_zone(host: str) -> str:
+    """Remove IPv6 brackets and any ``%zone`` suffix for matching/parsing."""
+    h = normalize_host(host)
+    if "%" in h:
+        h = h.split("%", 1)[0]
+    # A zone after the closing bracket (`[fe80::1]%eth0`) is not fully
+    # bracketed, so normalize_host() above left the brackets in place.
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    return h
+
+
 def classify_host(host: str) -> tuple[str | None, str]:
     """Return (category, label). category None means a public IP -> WHOIS."""
     h = (host or "").strip()
     if h == "?":
         return ("unknown", "unknown")
-    if h in ("", "*", "0.0.0.0", "::", "[::]"):
+    if h in ("", "*"):
         return ("wildcard", "all interfaces")
-    h = normalize_host(h)
+    clean = strip_ip_zone(h)
+    if clean in ("0.0.0.0", "::"):
+        return ("wildcard", "all interfaces")
     try:
-        ip = ipaddress.ip_address(h)
+        ip = ipaddress.ip_address(clean)
     except ValueError:
         return ("name", h)
     if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
@@ -429,6 +478,8 @@ def query_whois(host: str, timeout: float) -> tuple[bool, str]:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
@@ -450,6 +501,83 @@ def _whois_cache_path() -> str:
     return os.path.join(base, "netwatch", "whois.json")
 
 
+CACHE_MAX_BYTES = 8 * 1024 * 1024
+CACHE_MAX_ENTRIES = 5000
+
+
+def _quarantine_cache(path: str) -> None:
+    """Move an invalid/oversized cache file aside without ever raising."""
+    try:
+        if os.path.isfile(path):
+            os.replace(path, f"{path}.invalid")
+    except OSError:
+        pass
+
+
+def _load_cache_json(path: str) -> object | None:
+    """Read a size-capped cache JSON file; return None on any failure."""
+    try:
+        if not os.path.isfile(path):
+            return None
+        if os.path.getsize(path) > CACHE_MAX_BYTES:
+            _quarantine_cache(path)
+            return None
+        with open(path, "rb") as fh:
+            raw = fh.read(CACHE_MAX_BYTES + 1)
+    except OSError:
+        return None
+    if len(raw) > CACHE_MAX_BYTES:
+        _quarantine_cache(path)
+        return None
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except (ValueError, RecursionError, OSError):
+        _quarantine_cache(path)
+        return None
+    except Exception:
+        _quarantine_cache(path)
+        return None
+
+
+def _safe_timestamp(value: object) -> float | None:
+    """Convert a cache timestamp safely; reject bools, overflow and non-finite."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        ts = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(ts):
+        return None
+    return ts
+
+
+def _prune_cache_entries(
+    entries: dict, ttl: float, fail_ttl: float, now: float | None = None,
+) -> dict:
+    """Drop malformed/expired entries and cap to the newest N entries."""
+    if now is None:
+        now = time.time()
+    kept: dict = {}
+    for key, entry in entries.items():
+        if not isinstance(key, str) or not isinstance(entry, dict):
+            continue
+        ts = _safe_timestamp(entry.get("ts"))
+        if ts is None:
+            continue
+        max_age = ttl if entry.get("ok") else fail_ttl
+        if now - ts < max_age:
+            kept[key] = entry
+    if len(kept) > CACHE_MAX_ENTRIES:
+        newest = sorted(
+            kept.items(),
+            key=lambda item: _safe_timestamp(item[1].get("ts")) or 0.0,
+            reverse=True,
+        )
+        kept = dict(newest[:CACHE_MAX_ENTRIES])
+    return kept
+
+
 class Enricher:
     """Background, cached WHOIS lookups; never blocks the live UI."""
 
@@ -467,30 +595,33 @@ class Enricher:
         self._load()
 
     def _load(self) -> None:
-        try:
-            with open(self.cache_path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        except (OSError, ValueError):
+        if not self.enabled:
+            return
+        data = _load_cache_json(self.cache_path)
+        if data is None:
             return
         raw = data.get("entries") if isinstance(data, dict) else None
         if not isinstance(raw, dict):
             return
         now = time.time()
+        candidates: dict[str, dict] = {}
         for host, entry in raw.items():
             if not isinstance(host, str) or not isinstance(entry, dict):
                 continue
             summary = entry.get("summary")
             ts = entry.get("ts")
             ok = bool(entry.get("ok"))
-            if not isinstance(summary, str) or not isinstance(ts, (int, float)):
+            safe_ts = _safe_timestamp(ts)
+            if not isinstance(summary, str) or safe_ts is None:
                 continue
-            max_age = WHOIS_TTL if ok else WHOIS_FAIL_TTL
-            if now - float(ts) < max_age:
-                self.entries[host] = {"ts": float(ts), "ok": ok, "summary": summary}
+            candidates[host] = {"ts": safe_ts, "ok": ok, "summary": summary}
+        pruned = _prune_cache_entries(candidates, WHOIS_TTL, WHOIS_FAIL_TTL, now)
+        self.entries.update(pruned)
 
     def _save(self) -> None:
         with self.lock:
             entries = dict(self.entries)
+        entries = _prune_cache_entries(entries, WHOIS_TTL, WHOIS_FAIL_TTL)
         with self.save_lock:
             try:
                 directory = os.path.dirname(self.cache_path)
@@ -651,6 +782,8 @@ def query_ptr(host: str, timeout: float) -> tuple[bool, str]:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=timeout,
             check=False,
         )
@@ -693,30 +826,33 @@ class PtrResolver:
         self._load()
 
     def _load(self) -> None:
-        try:
-            with open(self.cache_path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-        except (OSError, ValueError):
+        if not self.enabled:
+            return
+        data = _load_cache_json(self.cache_path)
+        if data is None:
             return
         raw = data.get("entries") if isinstance(data, dict) else None
         if not isinstance(raw, dict):
             return
         now = time.time()
+        candidates: dict[str, dict] = {}
         for host, entry in raw.items():
             if not isinstance(host, str) or not isinstance(entry, dict):
                 continue
             name = entry.get("name")
             ts = entry.get("ts")
             ok = bool(entry.get("ok"))
-            if not isinstance(name, str) or not isinstance(ts, (int, float)):
+            safe_ts = _safe_timestamp(ts)
+            if not isinstance(name, str) or safe_ts is None:
                 continue
-            max_age = PTR_TTL if ok else PTR_FAIL_TTL
-            if now - float(ts) < max_age:
-                self.entries[host] = {"ts": float(ts), "ok": ok, "name": name}
+            candidates[host] = {"ts": safe_ts, "ok": ok, "name": name}
+        pruned = _prune_cache_entries(candidates, PTR_TTL, PTR_FAIL_TTL, now)
+        self.entries.update(pruned)
 
     def _save(self) -> None:
         with self.lock:
             entries = dict(self.entries)
+        entries = _prune_cache_entries(entries, PTR_TTL, PTR_FAIL_TTL)
         with self.save_lock:
             try:
                 directory = os.path.dirname(self.cache_path)
@@ -897,11 +1033,35 @@ UDP_PORT_INFO: dict[int, tuple[str, str]] = {
 }
 
 
+def _normalize_proto(proto: str) -> str:
+    p = (proto or "").strip().lower()
+    if p == "tcp6":
+        return "tcp"
+    if p == "udp6":
+        return "udp"
+    return p
+
+
 @functools.lru_cache(maxsize=512)
 def _port_service_cached(proto: str, port: str) -> tuple[str, str, str]:
-    p = port_int(port)
-    if not port or port in ("*", "0") or p == 0:
+    proto = _normalize_proto(proto)
+    raw_port = (port or "").strip()
+    if not raw_port or raw_port == "*":
         return ("none", "*", "any port / no peer")
+    if (
+        not raw_port.isascii()
+        or not raw_port.isdigit()
+        or len(raw_port) > 5
+    ):
+        return ("custom", "invalid port", "invalid or out-of-range port number")
+    try:
+        p = int(raw_port)
+    except ValueError:
+        return ("custom", "invalid port", "invalid or out-of-range port number")
+    if p == 0:
+        return ("none", "*", "any port / no peer")
+    if p > 65535:
+        return ("custom", "invalid port", "invalid or out-of-range port number")
     if proto == "udp":
         if p in UDP_PORT_INFO:
             label, purpose = UDP_PORT_INFO[p]
@@ -909,10 +1069,12 @@ def _port_service_cached(proto: str, port: str) -> tuple[str, str, str]:
     elif p in PORT_INFO:
         label, purpose = PORT_INFO[p]
         return ("known", label, purpose)
-    try:
-        name = socket.getservbyport(p, proto)
-    except OSError:
-        name = ""
+    name = ""
+    if proto.isascii() and proto.isalnum():
+        try:
+            name = socket.getservbyport(p, proto)
+        except (OSError, OverflowError, ValueError):
+            name = ""
     if name:
         label = name.upper() if len(name) <= 12 else name
         return ("known", label, f"registered {proto.upper()} service from /etc/services")
@@ -924,7 +1086,11 @@ def _port_service_cached(proto: str, port: str) -> tuple[str, str, str]:
 
 
 def port_service(proto: str, port: str) -> tuple[str, str, str]:
-    return _port_service_cached((proto or "").lower(), str(port or "*"))
+    proto_s = _normalize_proto(str(proto or ""))
+    raw_port = str(port).strip() if port is not None else ""
+    if not raw_port:
+        raw_port = "*"
+    return _port_service_cached(proto_s, raw_port)
 
 
 def proc_name(proc_label: str) -> str:
@@ -1046,6 +1212,8 @@ def proc_details(pid: int) -> dict:
         exe = os.readlink(f"{base}/exe")
     except OSError:
         exe = ""
+    if exe.endswith(" (deleted)"):
+        exe = exe[: -len(" (deleted)")]
 
     cwd = ""
     try:

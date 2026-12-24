@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 import pwd
@@ -16,6 +17,58 @@ import unittest
 from unittest import mock
 
 from gatekeeper import netcommon as nc
+
+
+class EndpointParsingTests(unittest.TestCase):
+    def test_split_endpoint_ipv6_zones(self):
+        self.assertEqual(
+            nc.split_endpoint("[fe80::1]%tetrd0:39496"),
+            nc.Endpoint("[fe80::1%tetrd0]", "39496"),
+        )
+        self.assertEqual(
+            nc.split_endpoint("[fe80::1]:39496"),
+            nc.Endpoint("[fe80::1]", "39496"),
+        )
+        self.assertEqual(
+            nc.split_endpoint("[fe80::1]%eth0:*"),
+            nc.Endpoint("[fe80::1%eth0]", "*"),
+        )
+        self.assertEqual(
+            nc.split_endpoint("[fe80::1%eth0]:443"),
+            nc.Endpoint("[fe80::1%eth0]", "443"),
+        )
+        self.assertEqual(
+            nc.split_endpoint("10.0.0.1:80"),
+            nc.Endpoint("10.0.0.1", "80"),
+        )
+        self.assertEqual(
+            nc.split_endpoint("0.0.0.0:*"),
+            nc.Endpoint("0.0.0.0", "*"),
+        )
+        self.assertEqual(nc.strip_ip_zone("[fe80::1%tetrd0]"), "fe80::1")
+        self.assertEqual(nc.strip_ip_zone("fe80::1%eth0"), "fe80::1")
+        self.assertEqual(nc.strip_ip_zone("[2001:db8::1]"), "2001:db8::1")
+
+    def test_parse_ss_output_with_scoped_ipv6_and_classify(self):
+        text = (
+            "udp UNCONN 0 0 [fe80::1]%tetrd0:39496 [::]:* "
+            'users:(("app",pid=7,fd=3))\n'
+        )
+        conns = nc.parse_ss_output(text)
+        self.assertEqual(len(conns), 1)
+        self.assertEqual(conns[0].local, nc.Endpoint("[fe80::1%tetrd0]", "39496"))
+        self.assertEqual(conns[0].remote, nc.Endpoint("[::]", "*"))
+        self.assertEqual(conns[0].proc_label, "app(7)")
+        self.assertEqual(
+            nc.classify_host("[fe80::1%tetrd0]"),
+            ("link-local", "link-local (LAN/phone)"),
+        )
+        self.assertEqual(
+            nc.classify_host("fe80::1%eth0"),
+            ("link-local", "link-local (LAN/phone)"),
+        )
+        self.assertEqual(nc.classify_host("[::]%lo"), ("wildcard", "all interfaces"))
+        self.assertEqual(nc.normalize_host("[fe80::1%tetrd0]"), "fe80::1%tetrd0")
 
 
 class ClassifyHostTests(unittest.TestCase):
@@ -68,6 +121,41 @@ class PortAndServiceTests(unittest.TestCase):
         self.assertEqual(nc.port_service("tcp", "*"), ("none", "*", "any port / no peer"))
         self.assertEqual(nc.port_service("tcp", "65000")[0], "ephemeral")
         self.assertEqual(nc.port_service("tcp", "9999")[0], "custom")
+
+    def test_port_service_protocol_normalization_and_invalid_inputs(self):
+        nc._port_service_cached.cache_clear()
+        self.addCleanup(nc._port_service_cached.cache_clear)
+        self.assertEqual(nc.port_service("tcp6", "443")[:2], ("known", "HTTPS"))
+        self.assertEqual(nc.port_service("UDP6", "443")[:2], ("known", "QUIC"))
+        for port in ("70000", "65536", "-1", "abc", "1.5", "+80", "9" * 5000):
+            with self.subTest(port=port[:12]):
+                kind, label, purpose = nc.port_service("tcp", port)
+                self.assertEqual(kind, "custom")
+                self.assertIsInstance(label, str)
+                self.assertTrue(label)
+                self.assertIsInstance(purpose, str)
+                self.assertTrue(purpose)
+        self.assertEqual(
+            nc.port_service("tcp", "0"), ("none", "*", "any port / no peer")
+        )
+        self.assertEqual(
+            nc.port_service("tcp", "   "), ("none", "*", "any port / no peer")
+        )
+        kind, label, purpose = nc.port_service("tcp\x00", "12345")
+        self.assertEqual(kind, "custom")
+        self.assertIsInstance(label, str)
+        self.assertIsInstance(purpose, str)
+        self.assertEqual(nc.port_int("9" * 5000), 0)
+
+        for port, exc in (
+            ("23456", OverflowError("boom")),
+            ("23457", ValueError("bad")),
+            ("23458", OSError("nope")),
+        ):
+            with self.subTest(port=port), mock.patch.object(
+                nc.socket, "getservbyport", side_effect=exc
+            ):
+                self.assertEqual(nc.port_service("tcp", port)[0], "custom")
 
     def test_conn_service(self):
         https = nc.Conn(
@@ -209,6 +297,94 @@ class FormattingTests(unittest.TestCase):
         self.assertEqual(nc.parse_whois(sample), "Example Org [US] AS64500")
 
 
+class SubprocessAndFallbackTests(unittest.TestCase):
+    def test_subprocess_calls_use_utf8_replace(self):
+        with mock.patch.object(nc.subprocess, "run") as run:
+            run.return_value = types.SimpleNamespace(returncode=0, stdout="ok\n")
+            self.assertEqual(nc._run_ss(), "ok\n")
+            kwargs = run.call_args.kwargs
+            self.assertEqual(kwargs.get("encoding"), "utf-8")
+            self.assertEqual(kwargs.get("errors"), "replace")
+
+        with mock.patch.object(nc.subprocess, "run") as run:
+            run.return_value = types.SimpleNamespace(returncode=0, stdout="")
+            self.assertEqual(
+                nc.query_whois("8.8.8.8", 1.0),
+                (False, "whois no reply (blocked?)"),
+            )
+            kwargs = run.call_args.kwargs
+            self.assertEqual(kwargs.get("encoding"), "utf-8")
+            self.assertEqual(kwargs.get("errors"), "replace")
+
+        with mock.patch.object(nc.subprocess, "run") as run:
+            run.return_value = types.SimpleNamespace(
+                returncode=0, stdout="8.8.8.8 dns.google\n"
+            )
+            self.assertEqual(nc.query_ptr("8.8.8.8", 1.0), (True, "dns.google"))
+            kwargs = run.call_args.kwargs
+            self.assertEqual(kwargs.get("encoding"), "utf-8")
+            self.assertEqual(kwargs.get("errors"), "replace")
+
+    def test_load_conns_unicode_decode_error_falls_back(self):
+        fallback = [
+            nc.Conn(
+                "udp", "UNCONN", nc.Endpoint("0.0.0.0", "5353"),
+                nc.Endpoint("0.0.0.0", "*"), "mdns(1)",
+            )
+        ]
+        error = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+        with mock.patch.object(nc, "_run_ss", side_effect=error), mock.patch.object(
+            nc, "_proc_net_fallback", return_value=fallback
+        ) as fallback_mock:
+            self.assertEqual(nc.load_conns(), fallback)
+            fallback_mock.assert_called_once()
+
+    def test_proc_net_fallback_udp_states(self):
+        header = (
+            "  sl  local_address rem_address   st tx_queue rx_queue "
+            "tr tm->when retrnsmt   uid  timeout inode\n"
+        )
+        tcp_line = (
+            "   0: 0100007F:0016 00000000:0000 0A "
+            "00000000:00000000 00:00000000 00000000 0 0 1111\n"
+        )
+        udp_line = (
+            "   0: 00000000:14E9 00000000:0000 07 "
+            "00000000:00000000 00:00000000 00000000 0 0 2222\n"
+        )
+        udp6_line = (
+            "   0: 00000000000000000000000000000000:0035 "
+            "00000000000000000000000000000000:0000 01 "
+            "00000000:00000000 00:00000000 00000000 0 0 3333\n"
+        )
+        contents = {
+            "/proc/net/tcp": header + tcp_line,
+            "/proc/net/udp": header + udp_line,
+            "/proc/net/udp6": header + udp6_line,
+        }
+
+        def fake_open(path, *args, **kwargs):
+            if path in contents:
+                return io.StringIO(contents[path])
+            raise OSError("missing")
+
+        with mock.patch.object(nc.os, "listdir", return_value=[]), mock.patch(
+            "builtins.open", side_effect=fake_open
+        ):
+            conns = nc._proc_net_fallback()
+
+        self.assertEqual(
+            [(c.proto, c.state, c.local) for c in conns],
+            [
+                ("tcp", "LISTEN", nc.Endpoint("127.0.0.1", "22")),
+                ("udp", "UNCONN", nc.Endpoint("0.0.0.0", "5353")),
+                ("udp", "ESTAB", nc.Endpoint("[::]", "53")),
+            ],
+        )
+        groups = nc.group_connections(conns)
+        self.assertIn(conns[1], groups["other"])
+
+
 class ProcDetailsTests(unittest.TestCase):
     def test_proc_details_current_process(self):
         pid = os.getpid()
@@ -251,6 +427,212 @@ class ProcDetailsTests(unittest.TestCase):
         self.assertEqual(root["pid"], 1)
         self.assertIsInstance(root["exe"], str)
         self.assertIsInstance(root["cmdline"], list)
+
+    def test_proc_details_strips_deleted_exe_suffix(self):
+        pid = os.getpid()
+        real_readlink = os.readlink
+
+        def fake_readlink(path):
+            if path == f"/proc/{pid}/exe":
+                return "/usr/bin/example (deleted)"
+            return real_readlink(path)
+
+        with mock.patch.object(nc.os, "readlink", side_effect=fake_readlink):
+            details = nc.proc_details(pid)
+        self.assertEqual(details["exe"], "/usr/bin/example")
+
+
+class CacheHardeningTests(unittest.TestCase):
+    def test_ptr_cache_deeply_nested_json_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"XDG_CACHE_HOME": tmp}
+        ):
+            cache_dir = os.path.join(tmp, "netwatch")
+            os.makedirs(cache_dir)
+            path = os.path.join(cache_dir, "ptr.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("[" * 20000 + "]" * 20000)
+            resolver = nc.PtrResolver(enabled=True)
+            self.assertEqual(resolver.entries, {})
+            self.assertFalse(os.path.exists(path))
+            self.assertTrue(os.path.exists(path + ".invalid"))
+
+    def test_enricher_cache_deeply_nested_json_does_not_crash(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"XDG_CACHE_HOME": tmp}
+        ), mock.patch.object(nc.shutil, "which", return_value="/usr/bin/whois"):
+            cache_dir = os.path.join(tmp, "netwatch")
+            os.makedirs(cache_dir)
+            path = os.path.join(cache_dir, "whois.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("[" * 20000 + "]" * 20000)
+            enricher = nc.Enricher(enabled=True)
+            self.assertEqual(enricher.entries, {})
+            self.assertFalse(os.path.exists(path))
+
+    def test_cache_rejects_overflowing_and_nonfinite_timestamps(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"XDG_CACHE_HOME": tmp}
+        ), mock.patch.object(nc.shutil, "which", return_value="/usr/bin/whois"):
+            cache_dir = os.path.join(tmp, "netwatch")
+            os.makedirs(cache_dir)
+            now = time.time()
+            huge = int("1" + "0" * 400)
+            ptr_entries = {
+                "8.8.8.8": {
+                    "ts": now,
+                    "ok": True,
+                    "name": "dns.google",
+                },
+                "1.1.1.1": {"ts": huge, "ok": True, "name": "bad-huge"},
+                "9.9.9.9": {"ts": float("nan"), "ok": True, "name": "bad-nan"},
+                "4.2.2.2": {"ts": float("inf"), "ok": True, "name": "bad-inf"},
+                "8.8.4.4": {"ts": "123", "ok": True, "name": "bad-str"},
+            }
+            with open(os.path.join(cache_dir, "ptr.json"), "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "entries": ptr_entries}, fh)
+            whois_entries = {
+                "8.8.8.8": {
+                    "ts": now,
+                    "ok": True,
+                    "summary": "Example",
+                },
+                "1.1.1.1": {"ts": huge, "ok": True, "summary": "bad"},
+                "9.9.9.9": {"ts": float("nan"), "ok": True, "summary": "bad"},
+            }
+            with open(
+                os.path.join(cache_dir, "whois.json"), "w", encoding="utf-8"
+            ) as fh:
+                json.dump({"version": 1, "entries": whois_entries}, fh)
+
+            resolver = nc.PtrResolver(enabled=True)
+            enricher = nc.Enricher(enabled=True)
+            self.assertEqual(set(resolver.entries), {"8.8.8.8"})
+            self.assertEqual(set(enricher.entries), {"8.8.8.8"})
+            # Pruning/saving must also drop bad timestamps without raising.
+            pruned = nc._prune_cache_entries(
+                {
+                    "ok": {"ts": now, "ok": True},
+                    "huge": {"ts": huge, "ok": True},
+                    "nan": {"ts": float("nan"), "ok": True},
+                    "str": {"ts": "1", "ok": True},
+                },
+                nc.PTR_TTL,
+                nc.PTR_FAIL_TTL,
+                now=now,
+            )
+            self.assertEqual(set(pruned), {"ok"})
+            self.assertIsNone(nc._safe_timestamp(True))
+            self.assertIsNone(nc._safe_timestamp(huge))
+            self.assertIsNotNone(nc._safe_timestamp(now))
+
+    def test_disabled_resolvers_skip_cache_load(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"XDG_CACHE_HOME": tmp}
+        ), mock.patch.object(nc.shutil, "which", return_value="/usr/bin/whois"):
+            cache_dir = os.path.join(tmp, "netwatch")
+            os.makedirs(cache_dir)
+            now = time.time()
+            with open(
+                os.path.join(cache_dir, "ptr.json"), "w", encoding="utf-8"
+            ) as fh:
+                json.dump(
+                    {
+                        "version": 1,
+                        "entries": {
+                            "8.8.8.8": {"ts": now, "ok": True, "name": "dns.google"}
+                        },
+                    },
+                    fh,
+                )
+            with open(
+                os.path.join(cache_dir, "whois.json"), "w", encoding="utf-8"
+            ) as fh:
+                json.dump(
+                    {
+                        "version": 1,
+                        "entries": {
+                            "8.8.8.8": {"ts": now, "ok": True, "summary": "Example"}
+                        },
+                    },
+                    fh,
+                )
+            resolver = nc.PtrResolver(enabled=False)
+            enricher = nc.Enricher(enabled=False)
+            self.assertEqual(resolver.entries, {})
+            self.assertEqual(enricher.entries, {})
+            self.assertTrue(os.path.exists(os.path.join(cache_dir, "ptr.json")))
+            self.assertTrue(os.path.exists(os.path.join(cache_dir, "whois.json")))
+
+    def test_cache_size_cap_and_invalid_file_are_quarantined(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"XDG_CACHE_HOME": tmp}
+        ):
+            cache_dir = os.path.join(tmp, "netwatch")
+            os.makedirs(cache_dir)
+            path = os.path.join(cache_dir, "ptr.json")
+            with open(path, "wb") as fh:
+                fh.truncate(nc.CACHE_MAX_BYTES + 1)
+            resolver = nc.PtrResolver(enabled=True)
+            self.assertEqual(resolver.entries, {})
+            self.assertFalse(os.path.exists(path))
+
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write("{not valid json")
+            resolver = nc.PtrResolver(enabled=True)
+            self.assertEqual(resolver.entries, {})
+            self.assertFalse(os.path.exists(path))
+
+    def test_save_prunes_expired_and_caps_entries(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"XDG_CACHE_HOME": tmp}
+        ):
+            now = time.time()
+            resolver = nc.PtrResolver(enabled=True)
+            resolver.entries = {
+                "8.8.8.8": {"ts": now, "ok": True, "name": "dns.google"},
+                "1.1.1.1": {
+                    "ts": now - nc.PTR_TTL - 10,
+                    "ok": True,
+                    "name": "stale",
+                },
+            }
+            resolver._save()
+            with open(resolver.cache_path, "r", encoding="utf-8") as fh:
+                saved = json.load(fh)
+            self.assertIn("8.8.8.8", saved["entries"])
+            self.assertNotIn("1.1.1.1", saved["entries"])
+
+            with mock.patch.object(nc, "CACHE_MAX_ENTRIES", 3):
+                resolver.entries = {
+                    f"10.0.0.{i}": {
+                        "ts": now - i,
+                        "ok": True,
+                        "name": f"h{i}.example",
+                    }
+                    for i in range(5)
+                }
+                resolver._save()
+            with open(resolver.cache_path, "r", encoding="utf-8") as fh:
+                saved = json.load(fh)
+            self.assertEqual(len(saved["entries"]), 3)
+            self.assertIn("10.0.0.0", saved["entries"])
+            self.assertNotIn("10.0.0.4", saved["entries"])
+
+            enricher = nc.Enricher(enabled=False)
+            enricher.entries = {
+                "8.8.8.8": {"ts": now, "ok": True, "summary": "Example"},
+                "1.1.1.1": {
+                    "ts": now - nc.WHOIS_TTL - 10,
+                    "ok": True,
+                    "summary": "stale",
+                },
+            }
+            enricher._save()
+            with open(enricher.cache_path, "r", encoding="utf-8") as fh:
+                saved = json.load(fh)
+            self.assertIn("8.8.8.8", saved["entries"])
+            self.assertNotIn("1.1.1.1", saved["entries"])
 
 
 class PtrResolverTests(unittest.TestCase):

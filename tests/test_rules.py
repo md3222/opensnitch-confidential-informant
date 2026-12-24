@@ -8,11 +8,13 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from gatekeeper import rules as rules_mod
 from gatekeeper.proto_bridge import (
     ACTION_ALLOW,
     ACTION_DENY,
@@ -554,7 +556,8 @@ class RuleMatchingTests(unittest.TestCase):
         )
         empty_list_rule.operator.type = RULE_TYPE_LIST
         empty_list_rule.operator.operand = RULE_TYPE_LIST
-        self.assertIsNone(rule_matches_fields(empty_list_rule, self.fields))
+        # OpenSnitch listMatch starts with true, so an empty list matches.
+        self.assertIs(rule_matches_fields(empty_list_rule, self.fields), True)
 
     def test_host_rule_and_list_tri_state(self):
         host_rule = build_rule(
@@ -768,6 +771,404 @@ class RuleMatchingTests(unittest.TestCase):
         self.assertEqual(flatten_operators(None), [])
         self.assertIn(r"example\.com", regexp_domain_pattern("Example.COM."))
 
+
+class HardeningRegressionTests(unittest.TestCase):
+    def setUp(self):
+        self.fields = {
+            "process_path": "/usr/lib/firefox/Firefox",
+            "process_command": "/usr/bin/Firefox --new-instance",
+            "process_id": 4242,
+            "user_id": 1000,
+            "dst_ip": "2001:db8::1",
+            "dst_host": "www.example.com",
+            "dst_port": 443,
+            "protocol": "tcp6",
+            "src_ip": "2001:db8::2",
+            "src_port": 51000,
+        }
+
+    def test_ipv6_endpoint_scope_uses_tcp6_and_udp6_protocol_tokens(self):
+        conn = firefox_connection(
+            dst_ip="2001:db8::1", dst_host="", dst_port=443, protocol="tcp"
+        )
+        rule = build_rule(conn, ACTION_DENY, DURATION_ALWAYS, scope=SCOPE_ENDPOINT)
+        ops = {op.operand: op.data for op in flatten_operators(rule.operator)}
+        self.assertEqual(ops[OPERAND_PROTOCOL], "tcp6")
+        self.assertIs(rule_matches_fields(rule, self.fields), True)
+        self.assertIs(
+            rule_matches_fields(rule, {**self.fields, "protocol": "tcp"}), False
+        )
+
+        udp = firefox_connection(
+            dst_ip="2001:db8::1", dst_host="", dst_port=443, protocol="udp6"
+        )
+        udp_rule = build_rule(udp, ACTION_DENY, DURATION_ALWAYS, scope=SCOPE_ENDPOINT)
+        ops = {op.operand: op.data for op in flatten_operators(udp_rule.operator)}
+        self.assertEqual(ops[OPERAND_PROTOCOL], "udp6")
+
+    def test_live_connection_fields_derive_ipv6_protocol_from_address_family(self):
+        conn = SimpleNamespace(
+            proto="tcp",
+            local=SimpleNamespace(host="[2001:db8::2]", port="51000"),
+            remote=SimpleNamespace(host="[2001:db8::1]", port="443"),
+            state="ESTAB",
+        )
+        fields = connection_fields(conn)
+        self.assertEqual(fields["protocol"], "tcp6")
+        self.assertEqual(fields["dst_ip"], "2001:db8::1")
+
+    def test_regex_engine_rejects_catastrophic_and_crashing_patterns(self):
+        import time as _time
+
+        for pattern in ("(" * 600, "a{99999999999999999999}", "^(a+)+$"):
+            rule = ui_pb2.Rule(
+                name="bad", enabled=True, action=ACTION_ALLOW, duration=DURATION_ALWAYS
+            )
+            rule.operator.type = RULE_TYPE_REGEXP
+            rule.operator.operand = OPERAND_PROCESS_PATH
+            rule.operator.data = pattern
+            started = _time.monotonic()
+            self.assertIs(
+                rule_matches_fields(rule, {"process_path": "a" * 200 + "!"}), False
+            )
+            self.assertLess(_time.monotonic() - started, 0.5)
+
+    def test_regex_rejects_chained_unbounded_quantifiers(self):
+        import time as _time
+
+        for pattern in (
+            "^" + "a*" * 8 + "b$",
+            "^a+a+a+a+b$",
+            r"^\w+\w+$",
+            "^.*.*$",
+        ):
+            with self.subTest(pattern=pattern):
+                rule = ui_pb2.Rule(
+                    name="redos-chain",
+                    enabled=True,
+                    action=ACTION_ALLOW,
+                    duration=DURATION_ALWAYS,
+                )
+                rule.operator.type = RULE_TYPE_REGEXP
+                rule.operator.operand = OPERAND_PROCESS_PATH
+                rule.operator.data = pattern
+                started = _time.monotonic()
+                self.assertIs(
+                    rule_matches_fields(
+                        rule, {"process_path": "a" * 40 + "c"}
+                    ),
+                    False,
+                )
+                self.assertLess(_time.monotonic() - started, 0.5)
+        # Ordinary single-quantifier patterns still work.
+        safe = ui_pb2.Rule(
+            name="safe-domain",
+            enabled=True,
+            action=ACTION_ALLOW,
+            duration=DURATION_ALWAYS,
+        )
+        safe.operator.type = RULE_TYPE_REGEXP
+        safe.operator.operand = OPERAND_PROCESS_PATH
+        safe.operator.data = r"^/opt/.*\.appimage$"
+        self.assertIs(
+            rule_matches_fields(
+                safe, {"process_path": "/opt/App/foo.AppImage"}
+            ),
+            True,
+        )
+
+    def test_libpsl_only_public_suffix_detection_prevents_overbroad_domains(self):
+        if rules_mod._libpsl_public_suffix("foo.kawasaki.jp") is None:
+            self.skipTest("libpsl is not available on this system")
+        # Simulate a system without PSL text files: libpsl is the only source.
+        with mock.patch.object(
+            rules_mod, "_psl_loaded", True
+        ), mock.patch.object(
+            rules_mod, "_psl_exact", frozenset()
+        ), mock.patch.object(
+            rules_mod, "_psl_wildcard", frozenset()
+        ), mock.patch.object(
+            rules_mod, "_psl_exception", frozenset()
+        ):
+            for host in ("foo.ck", "foo.kawasaki.jp"):
+                with self.subTest(host=host):
+                    rule = build_rule(
+                        firefox_connection(dst_host=host),
+                        ACTION_ALLOW,
+                        DURATION_ALWAYS,
+                        scope=SCOPE_DOMAIN,
+                    )
+                    host_ops = [
+                        op
+                        for op in flatten_operators(rule.operator)
+                        if op.operand == OPERAND_DEST_HOST
+                    ]
+                    self.assertEqual(len(host_ops), 1)
+                    self.assertEqual(host_ops[0].type, RULE_TYPE_SIMPLE)
+                    self.assertEqual(host_ops[0].data, host)
+            self.assertEqual(
+                rules_mod.base_domain("www.city.kawasaki.jp"),
+                "city.kawasaki.jp",
+            )
+            city_rule = build_rule(
+                firefox_connection(dst_host="www.city.kawasaki.jp"),
+                ACTION_ALLOW,
+                DURATION_ALWAYS,
+                scope=SCOPE_DOMAIN,
+            )
+            city_ops = [
+                op
+                for op in flatten_operators(city_rule.operator)
+                if op.operand == OPERAND_DEST_HOST
+            ]
+            self.assertEqual(len(city_ops), 1)
+            self.assertEqual(city_ops[0].type, RULE_TYPE_REGEXP)
+            self.assertIn(r"city\.kawasaki\.jp", city_ops[0].data)
+
+    def test_ipv6_zone_spellings_normalize_for_rules_and_fields(self):
+        for dst_ip in ("[fe80::1]%eth0", "[fe80::1%eth0]", "fe80::1%eth0"):
+            with self.subTest(dst_ip=dst_ip):
+                conn = firefox_connection(
+                    dst_ip=dst_ip,
+                    dst_host="",
+                    dst_port=443,
+                    protocol="tcp",
+                )
+                fields = connection_fields(conn)
+                self.assertEqual(fields["dst_ip"], "fe80::1")
+                self.assertEqual(fields["protocol"], "tcp6")
+                rule = build_rule(
+                    conn,
+                    ACTION_ALLOW,
+                    DURATION_ALWAYS,
+                    scope=SCOPE_ENDPOINT,
+                )
+                ops = {
+                    op.operand: op.data
+                    for op in flatten_operators(rule.operator)
+                }
+                self.assertEqual(ops[OPERAND_DEST_IP], "fe80::1")
+                self.assertEqual(ops[OPERAND_PROTOCOL], "tcp6")
+                self.assertIs(rule_matches_fields(rule, fields), True)
+
+    def test_sensitive_regex_and_true_operand_match_daemon(self):
+        sensitive = ui_pb2.Rule(
+            name="case", enabled=True, action=ACTION_ALLOW, duration=DURATION_ALWAYS
+        )
+        sensitive.operator.type = RULE_TYPE_REGEXP
+        sensitive.operator.operand = OPERAND_PROCESS_COMMAND
+        sensitive.operator.data = "--NEW-instance$"
+        sensitive.operator.sensitive = True
+        self.assertIs(
+            rule_matches_fields(
+                sensitive, {**self.fields, "process_command": "/bin/app --new-instance"}
+            ),
+            False,
+        )
+        sensitive.operator.sensitive = False
+        self.assertIs(
+            rule_matches_fields(
+                sensitive, {**self.fields, "process_command": "/bin/app --NEW-INSTANCE"}
+            ),
+            True,
+        )
+
+        true_rule = ui_pb2.Rule(
+            name="always", enabled=True, action=ACTION_ALLOW, duration=DURATION_ALWAYS
+        )
+        true_rule.operator.type = RULE_TYPE_SIMPLE
+        true_rule.operator.operand = "true"
+        true_rule.operator.data = "true"
+        self.assertIs(rule_matches_fields(true_rule, {"process_path": "/x"}), True)
+
+    def test_domain_scope_falls_back_to_exact_host_for_shared_and_public_suffixes(self):
+        for host in ("github.io", "s3.amazonaws.com", "co.uk", "www.myapp.github.io"):
+            with self.subTest(host=host):
+                conn = firefox_connection(dst_host=host)
+                rule = build_rule(conn, ACTION_ALLOW, DURATION_ALWAYS, scope=SCOPE_DOMAIN)
+                host_ops = [
+                    op
+                    for op in flatten_operators(rule.operator)
+                    if op.operand == OPERAND_DEST_HOST
+                ]
+                self.assertEqual(len(host_ops), 1)
+                self.assertEqual(host_ops[0].type, RULE_TYPE_SIMPLE)
+                self.assertEqual(host_ops[0].data, host)
+                self.assertIs(
+                    rule_matches_fields(
+                        rule,
+                        {
+                            "process_path": "/usr/lib/firefox/firefox",
+                            "dst_host": host,
+                        },
+                    ),
+                    True,
+                )
+                self.assertIs(
+                    rule_matches_fields(
+                        rule,
+                        {
+                            "process_path": "/usr/lib/firefox/firefox",
+                            "dst_host": "other." + host,
+                        },
+                    ),
+                    False,
+                )
+
+
+
+    def test_regex_rejects_overlapping_alternation_under_repetition(self):
+        import time as _time
+
+        for pattern in (
+            "^(a|aa)+$",
+            "^(a|aa){1,}$",
+            "^(a|a?)+$",
+            "^((a|aa))+$",
+        ):
+            rule = ui_pb2.Rule(
+                name="redos",
+                enabled=True,
+                action=ACTION_ALLOW,
+                duration=DURATION_ALWAYS,
+            )
+            rule.operator.type = RULE_TYPE_REGEXP
+            rule.operator.operand = OPERAND_PROCESS_PATH
+            rule.operator.data = pattern
+            started = _time.monotonic()
+            self.assertIs(
+                rule_matches_fields(rule, {"process_path": "a" * 40 + "!"}),
+                False,
+            )
+            self.assertLess(_time.monotonic() - started, 0.5)
+        # Unrepeated alternation groups remain valid.
+        safe = ui_pb2.Rule(
+            name="safe",
+            enabled=True,
+            action=ACTION_ALLOW,
+            duration=DURATION_ALWAYS,
+        )
+        safe.operator.type = RULE_TYPE_REGEXP
+        safe.operator.operand = OPERAND_PROCESS_PATH
+        safe.operator.data = r"^/usr/(bin|lib)/(firefox|thunderbird)$"
+        self.assertIs(
+            rule_matches_fields(safe, {"process_path": "/usr/lib/firefox"}),
+            True,
+        )
+        self.assertIs(
+            rule_matches_fields(safe, {"process_path": "/usr/lib/chrome"}),
+            False,
+        )
+
+    def test_psl_wildcards_and_exceptions_scope_domains_safely(self):
+        with mock.patch.object(rules_mod, "_psl_loaded", True), mock.patch.object(
+            rules_mod, "_psl_exact", frozenset({"com", "jp"})
+        ), mock.patch.object(
+            rules_mod, "_psl_wildcard", frozenset({"ck", "kawasaki.jp"})
+        ), mock.patch.object(
+            rules_mod, "_psl_exception", frozenset({"city.kawasaki.jp"})
+        ):
+            self.assertTrue(rules_mod._is_public_suffix("foo.ck"))
+            self.assertFalse(rules_mod._is_public_suffix("city.kawasaki.jp"))
+            self.assertFalse(
+                rules_mod._is_public_suffix("www.city.kawasaki.jp")
+            )
+
+            conn_ck = firefox_connection(dst_host="foo.ck")
+            ck_rule = build_rule(
+                conn_ck, ACTION_ALLOW, DURATION_ALWAYS, scope=SCOPE_DOMAIN
+            )
+            host_ops = [
+                op
+                for op in flatten_operators(ck_rule.operator)
+                if op.operand == OPERAND_DEST_HOST
+            ]
+            self.assertEqual(len(host_ops), 1)
+            self.assertEqual(host_ops[0].type, RULE_TYPE_SIMPLE)
+            self.assertEqual(host_ops[0].data, "foo.ck")
+
+            conn_city = firefox_connection(
+                dst_host="www.city.kawasaki.jp"
+            )
+            city_rule = build_rule(
+                conn_city, ACTION_ALLOW, DURATION_ALWAYS, scope=SCOPE_DOMAIN
+            )
+            city_ops = [
+                op
+                for op in flatten_operators(city_rule.operator)
+                if op.operand == OPERAND_DEST_HOST
+            ]
+            self.assertEqual(len(city_ops), 1)
+            self.assertEqual(city_ops[0].type, RULE_TYPE_REGEXP)
+            self.assertIn(r"city\.kawasaki\.jp", city_ops[0].data)
+            base_fields = {
+                "process_path": "/usr/lib/firefox/firefox",
+                "process_command": "/usr/lib/firefox/firefox",
+            }
+            self.assertIs(
+                rule_matches_fields(
+                    city_rule,
+                    {**base_fields, "dst_host": "www.city.kawasaki.jp"},
+                ),
+                True,
+            )
+            self.assertIs(
+                rule_matches_fields(
+                    city_rule,
+                    {**base_fields, "dst_host": "api.city.kawasaki.jp"},
+                ),
+                True,
+            )
+            self.assertIs(
+                rule_matches_fields(
+                    city_rule,
+                    {**base_fields, "dst_host": "evilcity.kawasaki.jp"},
+                ),
+                False,
+            )
+
+    def test_endpoint_scope_rejects_invalid_or_out_of_range_ports(self):
+        def conn_with_port(port):
+            return SimpleNamespace(
+                protocol="tcp",
+                src_ip="192.168.1.10",
+                src_port=51000,
+                dst_ip="93.184.216.34",
+                dst_host="example.com",
+                dst_port=port,
+                process_id=42,
+                user_id=1000,
+                process_path="/usr/lib/firefox/firefox",
+                process_args=["firefox"],
+            )
+
+        for port in (70000, -1, "abc", 443.5, True):
+            with self.subTest(port=port):
+                with self.assertRaises(ValueError):
+                    build_rule(
+                        conn_with_port(port),
+                        ACTION_ALLOW,
+                        DURATION_ALWAYS,
+                        scope=SCOPE_ENDPOINT,
+                    )
+        # Other scopes do not depend on the destination port.
+        app_rule = build_rule(
+            conn_with_port(70000),
+            ACTION_ALLOW,
+            DURATION_ALWAYS,
+            scope=SCOPE_APP,
+        )
+        self.assertEqual(app_rule.action, ACTION_ALLOW)
+
+    def test_connection_fields_for_proto_connection_derives_ipv6_protocol(self):
+        conn = firefox_connection(
+            dst_ip="2001:db8::1",
+            src_ip="2001:db8::2",
+            protocol="tcp",
+        )
+        fields = connection_fields(conn)
+        self.assertEqual(fields["protocol"], "tcp6")
+        self.assertEqual(fields["dst_ip"], "2001:db8::1")
 
 if __name__ == "__main__":
     unittest.main()

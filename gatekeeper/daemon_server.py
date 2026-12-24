@@ -15,6 +15,7 @@ Design rules from PLAN.md:
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import fcntl
 import hashlib
@@ -42,6 +43,7 @@ from .proto_bridge import (
 )
 from .rules import (
     SCOPE_APP,
+    SCOPES,
     build_rule,
     delete_stub,
     normalize_domain,
@@ -150,6 +152,9 @@ class _PendingEntry:
     decision: object | None = None
     resolved: bool = False
     cancelled: bool = False
+    async_event: object | None = None
+    loop: object | None = None
+    missed_recorded: bool = False
 
 
 @dataclass
@@ -168,6 +173,8 @@ class _NodeState:
     pending_replies: dict = field(default_factory=dict)
     stream_id: int = 0
     stream_close_event: threading.Event | None = None
+    async_loop: object | None = None
+    async_notify_event: object | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +195,18 @@ def socket_path_from_uri(uri: str) -> str:
         )
     if not path or not path.startswith("/"):
         raise SocketSetupError(f"Invalid unix socket path: {uri!r}")
+    if "\x00" in path:
+        raise SocketSetupError("Unix socket path must not contain NUL bytes")
+    try:
+        encoded_len = len(os.fsencode(path))
+    except Exception as exc:
+        raise SocketSetupError(f"Invalid unix socket path: {uri!r}") from exc
+    # Linux sockaddr_un.sun_path is 108 bytes including the terminating NUL.
+    if encoded_len > 107:
+        raise SocketSetupError(
+            "Unix socket path is too long (maximum 107 bytes): "
+            f"{len(os.fsencode(path))} bytes"
+        )
     return path
 
 
@@ -201,7 +220,11 @@ def _lock_path_for_socket(path: str) -> str:
         base = os.path.join(os.path.expanduser("~"), ".cache", "gatekeeper")
     else:
         base = os.path.join(base, "gatekeeper")
-    digest = hashlib.sha256(path.encode("utf-8", "replace")).hexdigest()[:16]
+    try:
+        canonical = os.path.realpath(os.path.abspath(path))
+    except Exception:
+        canonical = path
+    digest = hashlib.sha256(canonical.encode("utf-8", "replace")).hexdigest()[:16]
     return os.path.join(base, f"instance-{digest}.lock")
 
 
@@ -383,6 +406,31 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
             sink(name, payload)
         except Exception:  # never let UI callback errors break RPCs
             LOG.exception("event sink failed for %s", name)
+
+    @staticmethod
+    def _signal_node_notify(node: _NodeState) -> None:
+        event = getattr(node, "async_notify_event", None)
+        loop = getattr(node, "async_loop", None)
+        if event is not None and loop is not None:
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except Exception:
+                pass
+
+    @staticmethod
+    def _wake_entry(entry: _PendingEntry) -> None:
+        """Wake either the sync AskRule waiter or an aio await without threads."""
+        try:
+            entry.event.set()
+        except Exception:
+            pass
+        async_event = getattr(entry, "async_event", None)
+        loop = getattr(entry, "loop", None)
+        if async_event is not None and loop is not None:
+            try:
+                loop.call_soon_threadsafe(async_event.set)
+            except Exception:
+                pass
 
     # -- snapshots ---------------------------------------------------------
 
@@ -644,6 +692,19 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
                     if close_event.is_set():
                         break
                     continue
+                # If the sender's wait already timed out and removed its
+                # waiter, do not deliver a stale queued rule mutation later.
+                try:
+                    item_id = int(getattr(item, "id", 0) or 0)
+                except Exception:
+                    item_id = 0
+                if item_id:
+                    with self._lock:
+                        if (
+                            node.stream_id != stream_id
+                            or item_id not in node.pending_replies
+                        ):
+                            continue
                 yield item
         finally:
             close_event.set()
@@ -651,9 +712,18 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
 
     def _context_active(self, context) -> bool:
         try:
-            return bool(context.is_active())
+            is_active = getattr(context, "is_active", None)
+            if callable(is_active):
+                return bool(is_active())
+            cancelled = getattr(context, "cancelled", None)
+            if callable(cancelled):
+                return not bool(cancelled())
+            done = getattr(context, "done", None)
+            if callable(done):
+                return not bool(done())
         except Exception:
-            return True
+            pass
+        return True
 
     def _read_notification_replies(
         self, node, stream_id, request_iterator, close_event, stream_queue
@@ -736,6 +806,7 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
             notif.id = self._next_notification_id_locked()
             node.pending_replies[int(notif.id)] = waiter
             node.notify_queue.put(notif)
+            self._signal_node_notify(node)
         notified = waiter.event.wait(timeout)
         with self._lock:
             node.pending_replies.pop(int(notif.id), None)
@@ -909,6 +980,8 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
             args = []
         if args:
             return " ".join(args)
+        # ui_pb2.Connection has no process_command field; derive it from args
+        # if a caller supplied an object with that attribute (e.g. tests).
         cmd = str(getattr(connection, "process_command", "") or "").strip()
         if cmd:
             return cmd
@@ -917,7 +990,7 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
             return f"pid:{pid}"
         return ""
 
-    def AskRule(self, request, context):
+    def _ask_register(self, request, context, async_event=None, loop=None):
         peer = self._peer_of(context)
         created = time.time()
         connection = clone(request)
@@ -943,6 +1016,8 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
                 created=created,
                 group_key=group_key,
                 event=threading.Event(),
+                async_event=async_event,
+                loop=loop,
             )
             self._pending[token] = entry
             info = self._pending_info(entry)
@@ -950,53 +1025,68 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
             if node is not None:
                 node.last_seen = created
         self._emit("pending_added", info)
+        return token, entry, peer, connection, group_key
 
-        def on_context_done():
-            # RPC cancelled/closed before (or after) a decision.  If it is
-            # still pending, remove it and keep it as a missed request; never
-            # manufacture a decision.
-            removed_info = None
-            missed_payload = None
-            with self._lock:
-                cur = self._pending.pop(token, None)
-                if cur is not None:
-                    cur.cancelled = True
-                    cur.event.set()
-                    missed = MissedInfo(
-                        token=cur.token,
-                        peer=cur.peer,
-                        connection=clone(cur.connection),
-                        missed_at=time.time(),
-                        reason="cancelled",
-                        group_key=cur.group_key,
-                    )
-                    self._missed.append(missed)
-                    if len(self._missed) > 50:
-                        self._missed = self._missed[-50:]
-                    removed_info = self._pending_info(cur)
-                    missed_payload = [clone(m.connection) for m in self._missed]
-            if removed_info is not None:
-                self._emit(
-                    "pending_removed",
-                    {"token": token, "reason": "cancelled", "entry": removed_info, "missed": True},
+    def _cancel_pending_ask(self, token: int) -> None:
+        """Remove a still-pending AskRule request and record it as missed.
+
+        Never manufactures a decision; safe to call more than once.
+        """
+        removed_info = None
+        missed_payload = None
+        with self._lock:
+            cur = self._pending.pop(token, None)
+            if cur is not None:
+                cur.cancelled = True
+                cur.missed_recorded = True
+                self._wake_entry(cur)
+                missed = MissedInfo(
+                    token=cur.token,
+                    peer=cur.peer,
+                    connection=clone(cur.connection),
+                    missed_at=time.time(),
+                    reason="cancelled",
+                    group_key=cur.group_key,
                 )
-                self._emit("missed_changed", missed_payload)
+                self._missed.append(missed)
+                if len(self._missed) > 50:
+                    self._missed = self._missed[-50:]
+                removed_info = self._pending_info(cur)
+                missed_payload = [clone(m.connection) for m in self._missed]
+        if removed_info is not None:
+            self._emit(
+                "pending_removed",
+                {"token": token, "reason": "cancelled", "entry": removed_info, "missed": True},
+            )
+            self._emit("missed_changed", missed_payload)
 
-        callback_registered = False
-        try:
-            callback_registered = bool(context.add_callback(on_context_done))
-        except Exception:
-            callback_registered = False
-        if not callback_registered or not self._context_active(context):
-            # The RPC was already cancelled before/while registering the
-            # callback; clean up immediately rather than waiting forever.
-            on_context_done()
-            return None
+    def _record_missed_cancelled(
+        self, entry, token, peer, connection, group_key, rule_name: str = ""
+    ) -> None:
+        """Record a decided-but-undelivered AskRule and release its name once."""
+        with self._lock:
+            if entry is not None:
+                if entry.missed_recorded:
+                    return
+                entry.missed_recorded = True
+            if rule_name:
+                self._reserved_rule_names.discard(rule_name)
+            self._missed.append(
+                MissedInfo(
+                    token=token,
+                    peer=peer,
+                    connection=clone(connection),
+                    missed_at=time.time(),
+                    reason="cancelled",
+                    group_key=group_key,
+                )
+            )
+            if len(self._missed) > 50:
+                self._missed = self._missed[-50:]
+            missed_payload = [clone(m.connection) for m in self._missed]
+        self._emit("missed_changed", missed_payload)
 
-        # The core requirement: wait indefinitely for an explicit decision.
-        # There is intentionally no timeout, countdown or default here.
-        entry.event.wait()
-
+    def _ask_finalize(self, entry, token, peer, connection, group_key, context):
         with self._lock:
             decided = entry.decision is not None and not entry.cancelled
             rule = clone(entry.decision) if decided else None
@@ -1009,22 +1099,9 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
         if not self._context_active(context):
             # Decision was made but the daemon cancelled the RPC before we
             # could return it.  Do not persist/update UI; record as missed.
-            with self._lock:
-                self._reserved_rule_names.discard(rule.name)
-                self._missed.append(
-                    MissedInfo(
-                        token=token,
-                        peer=peer,
-                        connection=clone(connection),
-                        missed_at=time.time(),
-                        reason="cancelled",
-                        group_key=group_key,
-                    )
-                )
-                if len(self._missed) > 50:
-                    self._missed = self._missed[-50:]
-            missed_payload = [clone(m.connection) for m in self.get_missed()]
-            self._emit("missed_changed", missed_payload)
+            self._record_missed_cancelled(
+                entry, token, peer, connection, group_key, rule.name
+            )
             return None
         # AskRule returns the rule directly; daemon applies/persists it.  Do
         # NOT send CHANGE_RULE for it.  Reflect non-once decisions in local
@@ -1052,21 +1129,59 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
         )
         return rule
 
+    def AskRule(self, request, context):
+        registered = self._ask_register(request, context)
+        if registered is None:
+            return None
+        token, entry, peer, connection, group_key = registered
+
+        callback_registered = False
+        try:
+            callback_registered = bool(
+                context.add_callback(lambda: self._cancel_pending_ask(token))
+            )
+        except Exception:
+            callback_registered = False
+        if not callback_registered or not self._context_active(context):
+            # The RPC was already cancelled before/while registering the
+            # callback; clean up immediately rather than waiting forever.
+            self._cancel_pending_ask(token)
+            return None
+
+        # The core requirement: wait indefinitely for an explicit decision.
+        # There is intentionally no timeout, countdown or default here.
+        entry.event.wait()
+        return self._ask_finalize(
+            entry, token, peer, connection, group_key, context
+        )
+
     def resolve_pending(
         self,
         tokens: Iterable[int],
         action: str,
         duration: str,
         scope: str = SCOPE_APP,
+        ignore_stale: bool = False,
     ) -> OperationResult:
         """Resolve one pending group with an explicit user decision.
 
         Returns the rule that will be returned to the daemon for the pending
         RPCs.  No notification is sent: AskRule itself carries the rule back.
+        With ``ignore_stale=True`` tokens that were cancelled/moved between
+        reading and resolving are skipped instead of failing the whole batch.
         """
-        token_list = sorted(set(int(t) for t in tokens))
+        try:
+            token_list = sorted({int(t) for t in tokens})
+        except (TypeError, ValueError, OverflowError):
+            return OperationResult(False, "Invalid pending token")
         with self._lock:
-            if not token_list or any(t not in self._pending for t in token_list):
+            if ignore_stale:
+                token_list = [t for t in token_list if t in self._pending]
+                if not token_list:
+                    result = OperationResult(True, rule=None)
+                    result.resolved_tokens = 0
+                    return result
+            elif not token_list or any(t not in self._pending for t in token_list):
                 return OperationResult(False, "That request is no longer waiting")
             entries = [self._pending[t] for t in token_list]
             peers = {e.peer for e in entries}
@@ -1101,14 +1216,164 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
                 self._pending.pop(entry.token, None)
                 entry.decision = clone(rule)
                 entry.resolved = True
-                entry.event.set()
+                self._wake_entry(entry)
                 removed.append(self._pending_info(entry))
         for info in removed:
             self._emit(
                 "pending_removed",
                 {"token": info.token, "reason": "decided", "entry": info, "missed": False},
             )
-        return OperationResult(True, rule=rule)
+        result = OperationResult(True, rule=rule)
+        result.resolved_tokens = len(removed)
+        return result
+
+    def resolve_pending_groups(
+        self,
+        token_groups: Iterable[Iterable[int]],
+        action: str,
+        duration: str,
+        scope: str = SCOPE_APP,
+        ignore_stale: bool = False,
+    ) -> OperationResult:
+        """Resolve several pending groups atomically with de-duplicated rules.
+
+        The inspector can match more than one pending group for one live row
+        (for example the same request once with a DNS hostname and once with
+        the literal IP).  Building one rule per group produced duplicate
+        permissions, so equivalent rules are shared and delivered to every
+        group's AskRule RPC.  If any group cannot build the requested scope
+        (for example host scope for a group without a hostname), nothing is
+        resolved and the error is returned so the caller can choose a valid
+        scope.
+        """
+        if action not in ACTIONS:
+            return OperationResult(False, f"Unsupported action: {action!r}")
+        if duration not in UI_DURATIONS:
+            return OperationResult(False, f"Unsupported duration: {duration!r}")
+        if scope not in SCOPES:
+            return OperationResult(False, f"Unsupported scope: {scope!r}")
+        try:
+            raw_groups = [list(group) for group in token_groups]
+        except TypeError:
+            return OperationResult(False, "Invalid pending group list")
+
+        removed = []
+        group_rules = []
+        new_names: list[str] = []
+        with self._lock:
+            if self._shutting_down:
+                return OperationResult(False, "Gatekeeper is shutting down")
+            group_entries_list = []
+            seen_tokens: set[int] = set()
+            seen_group_keys: set = set()
+            for raw_tokens in raw_groups:
+                try:
+                    token_list = sorted({int(t) for t in raw_tokens})
+                except (TypeError, ValueError):
+                    return OperationResult(False, "Invalid pending token")
+                if not token_list:
+                    if ignore_stale:
+                        continue
+                    return OperationResult(False, "No pending requests selected")
+                if ignore_stale:
+                    token_list = [t for t in token_list if t in self._pending]
+                    if not token_list:
+                        continue
+                elif any(t not in self._pending for t in token_list):
+                    return OperationResult(False, "That request is no longer waiting")
+                for token in token_list:
+                    if token in seen_tokens:
+                        return OperationResult(False, "Duplicate pending token")
+                    seen_tokens.add(token)
+                entries = [self._pending[t] for t in token_list]
+                group_keys = {entry.group_key for entry in entries}
+                if len(group_keys) != 1:
+                    return OperationResult(
+                        False,
+                        "Those tokens belong to different pending groups; decide them separately",
+                    )
+                group_key = next(iter(group_keys))
+                if group_key in seen_group_keys:
+                    return OperationResult(False, "Duplicate pending group")
+                seen_group_keys.add(group_key)
+                group_entries_list.append((token_list, entries))
+            if not group_entries_list:
+                result = OperationResult(True, rule=None)
+                result.resolved_tokens = 0
+                result.resolved_groups = 0
+                result.rules = []
+                return result
+            all_entries = [
+                entry
+                for _tokens, entries in group_entries_list
+                for entry in entries
+            ]
+            peers = {entry.peer for entry in all_entries}
+            if len(peers) != 1:
+                return OperationResult(
+                    False,
+                    "Those requests belong to different protection engines; decide them separately",
+                )
+            peer = next(iter(peers))
+            node = self._nodes.get(peer)
+            existing_names = [r.name for r in node.rules] if node else []
+            existing_names = sorted(
+                set(existing_names) | self._reserved_rule_names
+            )
+            built_by_sig = {}
+            try:
+                for token_list, entries in group_entries_list:
+                    first = min(entries, key=lambda e: (e.created, e.token))
+                    rule = build_rule(
+                        first.connection,
+                        action,
+                        duration,
+                        scope=scope,
+                        existing_names=existing_names,
+                    )
+                    sig = (
+                        rule.action,
+                        rule.duration,
+                        scope,
+                        rule.operator.SerializeToString(),
+                    )
+                    shared = built_by_sig.get(sig)
+                    if shared is None:
+                        built_by_sig[sig] = rule
+                        existing_names.append(rule.name)
+                        self._reserved_rule_names.add(rule.name)
+                        new_names.append(rule.name)
+                        shared = rule
+                    group_rules.append((entries, shared))
+            except ValueError as exc:
+                for name in new_names:
+                    self._reserved_rule_names.discard(name)
+                return OperationResult(False, str(exc))
+            except Exception as exc:
+                for name in new_names:
+                    self._reserved_rule_names.discard(name)
+                LOG.exception("resolve_pending_groups failed while building rules")
+                return OperationResult(False, str(exc))
+            for entries, rule in group_rules:
+                for entry in entries:
+                    self._pending.pop(entry.token, None)
+                    entry.decision = clone(rule)
+                    entry.resolved = True
+                    self._wake_entry(entry)
+                    removed.append(self._pending_info(entry))
+            unique_rules = [clone(rule) for rule in built_by_sig.values()]
+        for info in removed:
+            self._emit(
+                "pending_removed",
+                {"token": info.token, "reason": "decided", "entry": info, "missed": False},
+            )
+        result = OperationResult(
+            True, rule=clone(group_rules[0][1]) if group_rules else None
+        )
+        result.resolved_tokens = len(removed)
+        result.resolved_groups = len(group_rules)
+        result.rules = unique_rules
+        return result
 
     # -- RPC: PostAlert ----------------------------------------------------
 
@@ -1131,7 +1396,7 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
             self._pending.clear()
             for entry in entries:
                 entry.cancelled = True
-                entry.event.set()
+                self._wake_entry(entry)
             for node in self._nodes.values():
                 waiters.extend(node.pending_replies.values())
                 node.pending_replies.clear()
@@ -1139,6 +1404,7 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
                 if close_event is not None:
                     close_event.set()
                 node.notify_queue.put(None)
+                self._signal_node_notify(node)
                 nodes.append(node)
         for waiter in waiters:
             waiter.error = "Gatekeeper is shutting down"
@@ -1158,13 +1424,222 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
             )
 
 
+class AsyncGatekeeperService(GatekeeperService):
+    """grpc.aio adapters over the synchronous GatekeeperService core.
+
+    Ping/Subscribe/PostAlert stay quick synchronous state updates.  AskRule
+    awaits an asyncio.Event instead of blocking a gRPC worker thread, and the
+    Notifications stream awaits asynchronously, so a burst of paused prompts
+    can never starve Ping/Subscribe/Notifications/new prompts.
+    """
+
+    async def Ping(self, request, context):
+        return GatekeeperService.Ping(self, request, context)
+
+    async def Subscribe(self, node_config, context):
+        return GatekeeperService.Subscribe(self, node_config, context)
+
+    async def PostAlert(self, alert, context):
+        return GatekeeperService.PostAlert(self, alert, context)
+
+    async def AskRule(self, request, context):
+        loop = asyncio.get_running_loop()
+        async_event = asyncio.Event()
+        # Attach the async waiter before the entry becomes visible to
+        # resolve_pending/cancel callers, otherwise an immediate decision
+        # could set entry.event before async_event exists and this coroutine
+        # would wait forever.
+        registered = self._ask_register(
+            request, context, async_event=async_event, loop=loop
+        )
+        if registered is None:
+            return None
+        token, entry, peer, connection, group_key = registered
+
+        def on_done(_ctx=None):
+            # Covers cancellation paths that do not cancel this coroutine.
+            self._cancel_pending_ask(token)
+
+        try:
+            context.add_done_callback(on_done)
+        except Exception:
+            pass
+        if not self._context_active(context):
+            self._cancel_pending_ask(token)
+            return None
+        try:
+            await async_event.wait()
+        except asyncio.CancelledError:
+            self._cancel_pending_ask(token)
+            # resolve_pending may have popped the entry and set a decision
+            # just before cancellation arrived; _ask_finalize will not run in
+            # that case, so release the reserved name and record the missed
+            # request here.
+            if entry.decision is not None and not entry.cancelled:
+                self._record_missed_cancelled(
+                    entry,
+                    token,
+                    peer,
+                    connection,
+                    group_key,
+                    str(getattr(entry.decision, "name", "") or ""),
+                )
+            raise
+        return self._ask_finalize(
+            entry, token, peer, connection, group_key, context
+        )
+
+    async def Notifications(self, request_iterator, context):
+        peer = self._peer_of(context)
+        with self._lock:
+            node = self._nodes.get(peer)
+            if node is None:
+                node = _NodeState(peer=peer)
+                self._nodes[peer] = node
+            self._next_stream_id += 1
+            stream_id = self._next_stream_id
+            old_close = node.stream_close_event
+            old_queue = node.notify_queue
+            old_waiters = list(node.pending_replies.values())
+            old_loop = getattr(node, "async_loop", None)
+            old_async_event = getattr(node, "async_notify_event", None)
+            node.pending_replies.clear()
+            node.stream_id = stream_id
+            close_event = threading.Event()
+            node.stream_close_event = close_event
+            my_queue: "queue.Queue" = queue.Queue()
+            node.notify_queue = my_queue
+            notify_event = asyncio.Event()
+            node.async_loop = asyncio.get_running_loop()
+            node.async_notify_event = notify_event
+            node.online = True
+            node.last_seen = time.time()
+            summary = self._node_summary(node)
+        if old_close is not None:
+            old_close.set()
+        if old_loop is not None and old_async_event is not None:
+            try:
+                old_loop.call_soon_threadsafe(old_async_event.set)
+            except Exception:
+                pass
+        try:
+            old_queue.put(None)
+        except Exception:
+            pass
+        with self._lock:
+            for waiter in old_waiters:
+                waiter.error = "Protection engine reconnected before replying"
+                waiter.event.set()
+        LOG.info("node notifications stream online: peer=%s", peer)
+        self._emit("node_online", summary)
+        self._emit("status_changed", self.primary_status())
+
+        async def read_replies():
+            try:
+                async for reply in request_iterator:
+                    if reply is None:
+                        continue
+                    if close_event.is_set():
+                        break
+                    with self._lock:
+                        if node.stream_id != stream_id:
+                            break
+                        try:
+                            reply_id = int(reply.id)
+                        except Exception:
+                            continue
+                        waiter = node.pending_replies.pop(reply_id, None)
+                        if waiter is not None:
+                            waiter.reply = clone(reply)
+                            waiter.event.set()
+            except asyncio.CancelledError:
+                pass
+            except Exception as exc:
+                if not isinstance(exc, grpc.RpcError):
+                    LOG.exception("notification reply reader failed")
+            finally:
+                close_event.set()
+                try:
+                    my_queue.put(None)
+                except Exception:
+                    pass
+                try:
+                    notify_event.set()
+                except Exception:
+                    pass
+                self._finish_stream(node, stream_id)
+
+        reader_task = asyncio.create_task(read_replies())
+
+        def on_done(_ctx=None):
+            close_event.set()
+            try:
+                my_queue.put(None)
+            except Exception:
+                pass
+            try:
+                notify_event.set()
+            except Exception:
+                pass
+            self._finish_stream(node, stream_id)
+
+        try:
+            context.add_done_callback(on_done)
+        except Exception:
+            pass
+
+        try:
+            while not close_event.is_set():
+                try:
+                    item = my_queue.get_nowait()
+                except queue.Empty:
+                    notify_event.clear()
+                    if not my_queue.empty():
+                        continue
+                    if not self._context_active(context):
+                        break
+                    await notify_event.wait()
+                    continue
+                if close_event.is_set():
+                    break
+                if item is None:
+                    if close_event.is_set():
+                        break
+                    continue
+                try:
+                    item_id = int(getattr(item, "id", 0) or 0)
+                except Exception:
+                    item_id = 0
+                if item_id:
+                    with self._lock:
+                        if (
+                            node.stream_id != stream_id
+                            or item_id not in node.pending_replies
+                        ):
+                            continue
+                yield item
+        except asyncio.CancelledError:
+            raise
+        finally:
+            close_event.set()
+            try:
+                my_queue.put(None)
+            except Exception:
+                pass
+            self._finish_stream(node, stream_id)
+            try:
+                reader_task.cancel()
+            except Exception:
+                pass
+
+
 # ---------------------------------------------------------------------------
 # Server lifecycle wrapper
 # ---------------------------------------------------------------------------
 
 
 class GatekeeperServer:
-    """Owns the socket lock, socket permissions and the gRPC server."""
+    """Owns the socket lock, socket permissions and the grpc.aio server."""
 
     def __init__(
         self,
@@ -1175,11 +1650,100 @@ class GatekeeperServer:
         self.socket_uri = socket_uri
         self.socket_path = socket_path_from_uri(socket_uri)
         self.max_workers = max_workers
-        self.service = GatekeeperService(event_sink=event_sink)
-        self._server: Optional[grpc.Server] = None
+        self.service = AsyncGatekeeperService(event_sink=event_sink)
+        self._server = None
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._loop_thread: threading.Thread | None = None
+        self._loop_ready = threading.Event()
         self._instance_lock: Optional[InstanceLock] = None
         self._socket_identity: tuple[int, int] | None = None
         self._started = False
+
+    def _loop_main(self) -> None:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self._loop = loop
+        loop.call_soon(self._loop_ready.set)
+        try:
+            loop.run_forever()
+        finally:
+            try:
+                pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    loop.run_until_complete(
+                        asyncio.gather(*pending, return_exceptions=True)
+                    )
+            except Exception:
+                pass
+            try:
+                loop.close()
+            except Exception:
+                pass
+
+    def _ensure_loop(self) -> None:
+        if self._loop is not None and self._loop_thread is not None and self._loop_thread.is_alive():
+            return
+        self._loop_ready = threading.Event()
+        self._loop_thread = threading.Thread(
+            target=self._loop_main,
+            name="gatekeeper-grpc-loop",
+            daemon=True,
+        )
+        self._loop_thread.start()
+        if not self._loop_ready.wait(timeout=5.0):
+            raise SocketSetupError("Timed out starting the Gatekeeper gRPC loop")
+
+    def _stop_loop(self) -> None:
+        loop = self._loop
+        thread = self._loop_thread
+        if loop is not None:
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except Exception:
+                pass
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=5.0)
+        self._loop = None
+        self._loop_thread = None
+
+    async def _async_start(self, bind_target: str):
+        server = grpc.aio.server(
+            options=(
+                ("grpc.keepalive_time_ms", 5000),
+                ("grpc.keepalive_timeout_ms", 20000),
+                ("grpc.keepalive_permit_without_calls", True),
+                ("grpc.max_send_message_length", MAX_GRPC_MESSAGE_BYTES),
+                ("grpc.max_receive_message_length", MAX_GRPC_MESSAGE_BYTES),
+            ),
+        )
+        ui_pb2_grpc.add_UIServicer_to_server(self.service, server)
+        old_umask = os.umask(0o027)
+        try:
+            bound = server.add_insecure_port(bind_target)
+            if not bound:
+                raise SocketSetupError(f"Failed to bind {self.socket_path}")
+            # Tighten permissions before the socket starts accepting
+            # connections (umask already restricts creation to 0640/0700).
+            os.chmod(self.socket_path, 0o640)
+            await server.start()
+        except Exception:
+            try:
+                await server.stop(0)
+            except Exception:
+                pass
+            raise
+        finally:
+            os.umask(old_umask)
+        return server
+
+    @staticmethod
+    async def _async_stop(server, grace: float) -> None:
+        try:
+            await server.stop(grace)
+        except Exception:
+            pass
 
     def start(self) -> "GatekeeperServer":
         if self._started:
@@ -1187,7 +1751,7 @@ class GatekeeperServer:
         if getattr(self.service, "_shutting_down", False):
             # A stopped service is one-shot (AskRule/notifications refuse to
             # run); recreate it so a restarted server is fully usable.
-            self.service = GatekeeperService(
+            self.service = AsyncGatekeeperService(
                 event_sink=getattr(self.service, "_event_sink", None)
             )
         lock = InstanceLock(self.socket_path).acquire()
@@ -1196,40 +1760,17 @@ class GatekeeperServer:
             parent = os.path.dirname(self.socket_path) or "/"
             if not os.path.isdir(parent):
                 raise SocketSetupError(f"Socket directory does not exist: {parent}")
-            old_umask = os.umask(0o027)
-            server = None
+            self._ensure_loop()
+            bind_target = socket_uri_from_path(self.socket_path)
             try:
-                server = grpc.server(
-                    futures.ThreadPoolExecutor(
-                        max_workers=self.max_workers,
-                        thread_name_prefix="gatekeeper-grpc",
-                    ),
-                    options=(
-                        ("grpc.keepalive_time_ms", 5000),
-                        ("grpc.keepalive_timeout_ms", 20000),
-                        ("grpc.keepalive_permit_without_calls", True),
-                        ("grpc.max_send_message_length", MAX_GRPC_MESSAGE_BYTES),
-                        ("grpc.max_receive_message_length", MAX_GRPC_MESSAGE_BYTES),
-                    ),
+                fut = asyncio.run_coroutine_threadsafe(
+                    self._async_start(bind_target), self._loop
                 )
-                ui_pb2_grpc.add_UIServicer_to_server(self.service, server)
-                bind_target = socket_uri_from_path(self.socket_path)
-                bound = server.add_insecure_port(bind_target)
-                if not bound:
-                    raise SocketSetupError(f"Failed to bind {self.socket_path}")
-                # Tighten permissions before the socket starts accepting
-                # connections (umask already restricts creation to 0640/0700).
-                os.chmod(self.socket_path, 0o640)
-                server.start()
-            except Exception:
-                if server is not None:
-                    try:
-                        server.stop(0)
-                    except Exception:
-                        pass
+                server = fut.result(timeout=15.0)
+            except SocketSetupError:
                 raise
-            finally:
-                os.umask(old_umask)
+            except RuntimeError as exc:
+                raise SocketSetupError(str(exc)) from exc
             try:
                 os.chmod(self.socket_path, 0o640)
                 st = os.lstat(self.socket_path)
@@ -1245,16 +1786,20 @@ class GatekeeperServer:
                     )
                 self._socket_identity = (st.st_dev, st.st_ino)
             except Exception:
-                try:
-                    server.stop(0)
-                except Exception:
-                    pass
+                if self._loop is not None:
+                    try:
+                        asyncio.run_coroutine_threadsafe(
+                            self._async_stop(server, 0), self._loop
+                        ).result(timeout=5.0)
+                    except Exception:
+                        pass
                 raise
             self._server = server
             self._instance_lock = lock
             self._started = True
             return self
         except Exception:
+            self._stop_loop()
             lock.release()
             raise
 
@@ -1265,11 +1810,15 @@ class GatekeeperServer:
         self.service.shutdown()
         server = self._server
         self._server = None
-        if server is not None:
+        loop = self._loop
+        if server is not None and loop is not None:
             try:
-                server.stop(grace)
+                asyncio.run_coroutine_threadsafe(
+                    self._async_stop(server, grace), loop
+                ).result(timeout=max(5.0, float(grace) + 3.0))
             except Exception:
                 pass
+        self._stop_loop()
         # Remove the socket only if it is still the exact socket we created.
         if self._socket_identity is not None:
             try:

@@ -80,6 +80,18 @@ def format_elapsed(seconds: float) -> str:
     return f"{hours}h {minutes:02d}m ago"
 
 
+def _advanced_operand_hidden(operand: str) -> bool:
+    return operand in DESTINATION_OPERANDS or operand == OPERAND_PROCESS_COMMAND
+
+
+def format_rule_created(value) -> str:
+    """Format a daemon-supplied int64 timestamp without trusting its range."""
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(int(value or 0)))
+    except (OSError, OverflowError, ValueError, TypeError):
+        return "Unknown"
+
+
 def format_last_seen(view: ConnectionView, now: float | None = None) -> str:
     now = time.time() if now is None else now
     delta = max(0.0, now - view.last_seen)
@@ -269,7 +281,7 @@ def _scope_detail_for_proto(scope: str, connection, mask: bool) -> str:
         text = f"Only {dst_ip or 'this destination'}"
         if dst_port:
             text += f" port {dst_port}"
-        if protocol in ("TCP", "UDP"):
+        if protocol and protocol not in ("ANY",):
             text += f" ({protocol})"
         return text + "."
     return ""
@@ -472,16 +484,34 @@ class ElidedLabel(QtWidgets.QLabel):
             painter.end()
 
 
+_BADGE_OBJECT_NAMES = {
+    "allowed": "BadgeAllowed",
+    "blocked": "BadgeBlocked",
+    "waiting": "BadgeWaiting",
+    "neutral": "BadgeNeutral",
+}
+
+
+def _badge_object_name(kind: str) -> str:
+    return _BADGE_OBJECT_NAMES.get(kind, "BadgeNeutral")
+
+
+def _update_badge(label: QtWidgets.QLabel, text: str, kind: str) -> None:
+    if label.text() != text:
+        label.setText(text)
+    obj = _badge_object_name(kind)
+    if label.objectName() != obj:
+        label.setObjectName(obj)
+        try:
+            label.style().unpolish(label)
+            label.style().polish(label)
+        except Exception:
+            pass
+
+
 def make_badge(text: str, kind: str = "neutral") -> QtWidgets.QLabel:
     label = QtWidgets.QLabel(text)
-    label.setObjectName(
-        {
-            "allowed": "BadgeAllowed",
-            "blocked": "BadgeBlocked",
-            "waiting": "BadgeWaiting",
-            "neutral": "BadgeNeutral",
-        }.get(kind, "BadgeNeutral")
-    )
+    label.setObjectName(_badge_object_name(kind))
     label.setAlignment(Qt.AlignCenter)
     return label
 
@@ -940,13 +970,11 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         header.addWidget(app_icon_label, 0, Qt.AlignTop)
         text_col = QtWidgets.QVBoxLayout()
         text_col.setSpacing(2)
-        if group.count > 1:
-            title_text = f"{app_name} has tried {group.count} times"
-        else:
-            title_text = f"{app_name} wants to connect"
-        title = QtWidgets.QLabel(title_text)
+        self._app_name = app_name
+        title = QtWidgets.QLabel(self._title_text(group.count))
         title.setObjectName("DecisionTitle")
         title.setWordWrap(True)
+        self._title_label = title
         text_col.addWidget(title)
         subtitle = QtWidgets.QLabel("A connection is paused until you choose.")
         subtitle.setObjectName("MutedLabel")
@@ -984,12 +1012,10 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         service.setObjectName("MutedLabel")
         service.setWordWrap(True)
         summary_layout.addWidget(service)
-        since = time.strftime("%H:%M:%S", time.localtime(group.created))
-        waiting = QtWidgets.QLabel(
-            f"Waiting since {since} · paused until you answer"
-        )
+        waiting = QtWidgets.QLabel(self._waiting_text(group.created))
         waiting.setObjectName("MutedLabel")
         waiting.setWordWrap(True)
+        self._waiting_label = waiting
         summary_layout.addWidget(waiting)
         outer.addWidget(summary)
 
@@ -1084,6 +1110,45 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         except Exception:
             pass
 
+    def _title_text(self, count: int) -> str:
+        if count > 1:
+            return f"{self._app_name} has tried {count} times"
+        return f"{self._app_name} wants to connect"
+
+    @staticmethod
+    def _waiting_text(created) -> str:
+        try:
+            since = time.strftime("%H:%M:%S", time.localtime(float(created)))
+        except (OSError, OverflowError, ValueError, TypeError):
+            since = "earlier"
+        return f"Waiting since {since} · paused until you answer"
+
+    def set_group(self, group) -> None:
+        """Refresh live tokens/count while the dialog stays open.
+
+        A duplicate AskRule can be cancelled while another token with the same
+        group_key remains; keeping the old token list made every button click
+        fail with 'That request is no longer waiting'.
+        """
+        if group is None:
+            return
+        old = self.group
+        self.group = group
+        if old is None or group.count != getattr(old, "count", None):
+            try:
+                self._title_label.setText(self._title_text(group.count))
+                self._waiting_label.setText(self._waiting_text(group.created))
+            except Exception:
+                pass
+        if not self._busy:
+            self._sync_buttons_for_group()
+
+    def _sync_buttons_for_group(self) -> None:
+        # Nothing to select: the token list is read from self.group on click.
+        # This hook exists so tests can verify the dialog points at the live
+        # group after refresh.
+        pass
+
     def _on_scope_changed(self, _index: int) -> None:
         scope = self._scope_combo.currentData() or SCOPE_APP
         conn = self.group.representative.connection
@@ -1173,6 +1238,8 @@ class AppTreeHeader(QtWidgets.QFrame):
         self.group_key = group_key
         self.views = list(views)
         self.mask = bool(mask)
+        self._title = title
+        self._expanded = bool(expanded)
         self.setObjectName("AppTreeHeader")
         self.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.setCursor(Qt.PointingHandCursor)
@@ -1184,6 +1251,7 @@ class AppTreeHeader(QtWidgets.QFrame):
         chevron = QtWidgets.QLabel("▾" if expanded else "▸")
         chevron.setObjectName("TreeChevron")
         chevron.setFixedWidth(14)
+        self._chevron_label = chevron
         layout.addWidget(chevron, 0, Qt.AlignVCenter)
         icon_label = QtWidgets.QLabel()
         icon_label.setPixmap(
@@ -1200,6 +1268,7 @@ class AppTreeHeader(QtWidgets.QFrame):
         top.setSpacing(6)
         app_label = QtWidgets.QLabel(title or first.app_name)
         app_label.setObjectName("RowTitle")
+        self._app_label = app_label
         top.addWidget(app_label)
         active_n = sum(1 for v in self.views if not v.is_listening)
         listening_n = len(self.views) - active_n
@@ -1209,20 +1278,25 @@ class AppTreeHeader(QtWidgets.QFrame):
         if listening_n:
             count_bits.append(f"{listening_n} listening")
         count_badge = make_badge(" · ".join(count_bits) or "0 active", "neutral")
+        self._count_badge = count_badge
         top.addWidget(count_badge)
         counts = {"waiting": 0, "allowed": 0, "blocked": 0, "neutral": 0}
         for view in self.views:
             _label, kind = statuses.get(view.key, ("", "neutral"))
             counts[kind if kind in counts else "neutral"] += 1
-        for kind, label in (
-            ("waiting", "waiting"),
-            ("allowed", "allowed"),
-            ("blocked", "blocked"),
-        ):
-            if counts[kind]:
-                top.addWidget(make_badge(f"{counts[kind]} {label}", kind))
-        if any(v.is_remote_access for v in self.views):
-            top.addWidget(make_badge("Remote access", "blocked"))
+        self._counts_snapshot = counts
+        self._status_badges = {}
+        for kind in ("waiting", "allowed", "blocked"):
+            badge = make_badge("", kind)
+            badge.setVisible(bool(counts.get(kind)))
+            if counts.get(kind):
+                badge.setText(f"{counts[kind]} {kind}")
+            top.addWidget(badge)
+            self._status_badges[kind] = badge
+        remote_badge = make_badge("Remote access", "blocked")
+        remote_badge.setVisible(any(v.is_remote_access for v in self.views))
+        self._remote_badge = remote_badge
+        top.addWidget(remote_badge)
         top.addStretch(1)
         text_col.addLayout(top)
         summary = ElidedLabel(self._summary_text(self.views, mask))
@@ -1285,6 +1359,47 @@ class AppTreeHeader(QtWidgets.QFrame):
             self.up_label.setText(up_text)
         if self.down_label.text() != down_text:
             self.down_label.setText(down_text)
+
+    def update_data(self, views, statuses, expanded, mask, title="") -> None:
+        """Update labels/badges/counts in place without recreating the header."""
+        self.views = list(views)
+        self.mask = bool(mask)
+        self._expanded = bool(expanded)
+        chevron = "▾" if expanded else "▸"
+        if self._chevron_label.text() != chevron:
+            self._chevron_label.setText(chevron)
+        if views:
+            first = views[0]
+            name = title or first.app_name
+            if self._app_label.text() != name:
+                self._app_label.setText(name)
+        active_n = sum(1 for v in self.views if not v.is_listening)
+        listening_n = len(self.views) - active_n
+        count_bits = []
+        if active_n:
+            count_bits.append(f"{active_n} active")
+        if listening_n:
+            count_bits.append(f"{listening_n} listening")
+        _update_badge(self._count_badge, " · ".join(count_bits) or "0 active", "neutral")
+        counts = {"waiting": 0, "allowed": 0, "blocked": 0, "neutral": 0}
+        for view in self.views:
+            _label, kind = statuses.get(view.key, ("", "neutral"))
+            counts[kind if kind in counts else "neutral"] += 1
+        for kind in ("waiting", "allowed", "blocked"):
+            badge = self._status_badges[kind]
+            count = counts.get(kind, 0)
+            if count:
+                if badge.text() != f"{count} {kind}":
+                    badge.setText(f"{count} {kind}")
+            hidden = not bool(count)
+            if badge.isHidden() != hidden:
+                badge.setVisible(not hidden)
+        remote = any(v.is_remote_access for v in self.views)
+        # isVisible() is false whenever the Activity page is hidden; use the
+        # explicit hidden state so a badge cannot go stale while on another tab.
+        if self._remote_badge.isHidden() != (not remote):
+            self._remote_badge.setVisible(remote)
+        self.update_live(self.views)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -1365,7 +1480,11 @@ class ConnectionRow(QtWidgets.QFrame):
             top.addWidget(app_label)
         if view.is_remote_access:
             top.addWidget(make_badge("Remote access", "blocked"))
-        top.addWidget(make_badge(status_label, status_kind))
+        status_badge = make_badge(status_label, status_kind)
+        self._status_badge = status_badge
+        self._status_label = status_label
+        self._status_kind = status_kind
+        top.addWidget(status_badge)
         top.addStretch(1)
         text_col.addLayout(top)
         dest = display_destination(view, mask)
@@ -1402,6 +1521,16 @@ class ConnectionRow(QtWidgets.QFrame):
         speed_col.addWidget(up_label)
         speed_col.addWidget(down_label)
         layout.addLayout(speed_col)
+
+    def update_status(self, status_label: str, status_kind: str) -> None:
+        if (
+            self._status_label == status_label
+            and self._status_kind == status_kind
+        ):
+            return
+        self._status_label = status_label
+        self._status_kind = status_kind
+        _update_badge(self._status_badge, status_label, status_kind)
 
     def update_live(self, view: ConnectionView, now: float | None = None) -> None:
         self.view = view
@@ -1441,6 +1570,9 @@ class InspectorDrawer(QtWidgets.QFrame):
         super().__init__(parent)
         self.controller = controller
         self.view: ConnectionView | None = None
+        self._busy = False
+        self._busy_key = None
+        self._action_buttons: list = []
         self.setObjectName("InspectorDrawer")
         self.setMinimumWidth(400)
         self.setMaximumWidth(450)
@@ -1487,6 +1619,9 @@ class InspectorDrawer(QtWidgets.QFrame):
             else 0
         )
         self.view = view
+        # Old action buttons are deleted below; drop stale references before
+        # any deferred deletion so set_busy() never touches dead widgets.
+        self._action_buttons = []
         clear_layout(self._content)
         mask = self.controller.mask
         path = view.app_path or view.app_name
@@ -1580,6 +1715,8 @@ class InspectorDrawer(QtWidgets.QFrame):
                 btn.setSizePolicy(
                     QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed
                 )
+                if self._busy:
+                    btn.setEnabled(False)
             buttons.addWidget(allow_once, 0, 0)
             buttons.addWidget(always_allow, 0, 1)
             buttons.addWidget(block, 1, 0, 1, 2)
@@ -1673,11 +1810,24 @@ class InspectorDrawer(QtWidgets.QFrame):
             if labels["Transferred"].text() != text:
                 labels["Transferred"].setText(text)
 
+    def set_busy(self, busy: bool, key=None) -> None:
+        self._busy = bool(busy)
+        self._busy_key = key if busy else None
+        # Inspector decisions are single-flight globally: another row's
+        # buttons stay disabled until the in-flight operation finishes.
+        disabled = self._busy
+        for btn in list(getattr(self, "_action_buttons", ())):
+            try:
+                btn.setEnabled(not disabled)
+            except RuntimeError:
+                pass
+
     def _emit_decision(self, view, action, duration, scope) -> None:
         # Prevent double-clicks from queueing duplicate async rule creation;
         # the drawer is rebuilt/refreshed when the operation completes.
-        for btn in getattr(self, "_action_buttons", ()):
-            btn.setEnabled(False)
+        if self._busy:
+            return
+        self.set_busy(True, getattr(view, "key", None))
         self.decision_requested.emit(view, action, duration, scope)
 
 
@@ -1884,38 +2034,16 @@ class AppCard(QtWidgets.QFrame):
         name = QtWidgets.QLabel(app_data["name"])
         name.setObjectName("CardTitle")
         name_row.addWidget(name, 0, Qt.AlignVCenter)
-        state = app_data["state"]
         identifier = app_data.get("identifier", "")
-        if not identifier:
-            badge_text, kind = "Info only", "neutral"
-        elif state == "allowed":
-            badge_text, kind = "Allowed", "allowed"
-        elif state == "blocked":
-            badge_text, kind = "Blocked", "blocked"
-        elif app_data.get("pending_count", 0) > 0:
-            badge_text, kind = "Waiting for you", "waiting"
-        else:
-            badge_text, kind = "Asks each time", "neutral"
-        name_row.addWidget(make_badge(badge_text, kind), 0, Qt.AlignVCenter)
+        badge_text, kind = self._badge_info(app_data)
+        badge_label = make_badge(badge_text, kind)
+        self._badge_label = badge_label
+        name_row.addWidget(badge_label, 0, Qt.AlignVCenter)
 
-        subtitle_bits = []
-        live_views = list(app_data.get("live") or [])
-        if live_views:
-            active_n = sum(1 for v in live_views if not v.is_listening)
-            listening_n = len(live_views) - active_n
-            if active_n:
-                subtitle_bits.append(f"{active_n} active")
-            if listening_n:
-                subtitle_bits.append(f"{listening_n} listening")
-        if app_data["rules"]:
-            count = len(app_data["rules"])
-            subtitle_bits.append(f"{count} permission" + ("s" if count != 1 else ""))
-        if app_data.get("pending_count", 0):
-            subtitle_bits.append(f"{app_data['pending_count']} waiting")
-        if not subtitle_bits:
-            subtitle_bits.append("No connections")
+        subtitle_bits = self._subtitle_text(app_data)
         subtitle = QtWidgets.QLabel(" · ".join(subtitle_bits))
         subtitle.setObjectName("MutedLabel")
+        self._subtitle_label = subtitle
         if app_data.get("description"):
             subtitle.setToolTip(app_data["description"])
         name_row.addWidget(subtitle, 0, Qt.AlignVCenter)
@@ -1958,6 +2086,53 @@ class AppCard(QtWidgets.QFrame):
             self._buttons = {}
             self._button_group = None
 
+    @staticmethod
+    def _badge_info(app_data: dict) -> tuple[str, str]:
+        state = app_data.get("state", "waiting")
+        identifier = app_data.get("identifier", "")
+        if not identifier:
+            return "Info only", "neutral"
+        if state == "allowed":
+            return "Allowed", "allowed"
+        if state == "blocked":
+            return "Blocked", "blocked"
+        if app_data.get("pending_count", 0) > 0:
+            return "Waiting for you", "waiting"
+        return "Asks each time", "neutral"
+
+    @staticmethod
+    def _subtitle_text(app_data: dict) -> list[str]:
+        subtitle_bits = []
+        live_views = list(app_data.get("live") or [])
+        if live_views:
+            active_n = sum(1 for v in live_views if not v.is_listening)
+            listening_n = len(live_views) - active_n
+            if active_n:
+                subtitle_bits.append(f"{active_n} active")
+            if listening_n:
+                subtitle_bits.append(f"{listening_n} listening")
+        if app_data.get("rules"):
+            count = len(app_data["rules"])
+            subtitle_bits.append(f"{count} permission" + ("s" if count != 1 else ""))
+        if app_data.get("pending_count", 0):
+            subtitle_bits.append(f"{app_data['pending_count']} waiting")
+        if not subtitle_bits:
+            subtitle_bits.append("No connections")
+        return subtitle_bits
+
+    def update_data(self, app_data: dict) -> None:
+        """Refresh badge/subtitle/segment state in place for stable app cards."""
+        self.app_data = app_data
+        badge_text, kind = self._badge_info(app_data)
+        _update_badge(self._badge_label, badge_text, kind)
+        subtitle_text = " · ".join(self._subtitle_text(app_data))
+        if self._subtitle_label.text() != subtitle_text:
+            self._subtitle_label.setText(subtitle_text)
+        description = app_data.get("description") or ""
+        if self._subtitle_label.toolTip() != description:
+            self._subtitle_label.setToolTip(description)
+        self._sync_buttons()
+
     def _sync_buttons(self) -> None:
         state = self.app_data.get("state", "waiting")
         for value, btn in self._buttons.items():
@@ -1968,6 +2143,10 @@ class AppCard(QtWidgets.QFrame):
         # already in force while the daemon request is still in flight, and an
         # exclusive group must never be left with nothing selected.
         self._sync_buttons()
+        # Redundant clicks must be a true no-op: this used to promote a
+        # session/timed "Blocked"/"Allowed" rule to a permanent Always rule.
+        if value == self.app_data.get("state", "waiting"):
+            return
         self.master_requested.emit(self.app_data.get("identifier", ""), value)
 
     def set_busy(self, busy: bool) -> None:
@@ -2282,11 +2461,11 @@ class AdvancedDialog(QtWidgets.QDialog):
                 duration_label(rule.duration),
                 str(rule.enabled),
                 " ; ".join(
-                    f"{op.type}:{op.operand}={('Hidden' if mask and op.operand in DESTINATION_OPERANDS else op.data)}"
+                    f"{op.type}:{op.operand}={('Hidden' if mask and _advanced_operand_hidden(op.operand) else op.data)}"
                     for op in flatten_operators(rule.operator)
                 ),
                 str(rule.precedence),
-                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(rule.created or 0)),
+                format_rule_created(rule.created),
             ]
             for col, value in enumerate(values):
                 self._rules_table.setItem(row, col, QtWidgets.QTableWidgetItem(value))

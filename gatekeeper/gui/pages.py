@@ -191,8 +191,14 @@ class ActivityPage(QtWidgets.QWidget):
         self._conn_structure_sig = None
         self._rows_by_key: dict = {}
         self._headers_by_group: dict = {}
+        self._child_holders_by_group: dict = {}
+        self._child_layouts_by_group: dict = {}
+        self._group_row_keys: dict = {}
+        self._conn_context_sig = None
         self._empty_label = None
         self._decision_dialog = None
+        self._inspector_busy = False
+        self._busy_view_key = None
         self._build_ui()
         self.controller.snapshot_changed.connect(self._on_snapshot)
         self.controller.pending_changed.connect(self._on_pending_changed)
@@ -346,10 +352,19 @@ class ActivityPage(QtWidgets.QWidget):
 
     def _on_pending_changed(self, pending, missed) -> None:
         if self._decision_dialog is not None:
-            current_keys = {g.group_key for g in self.controller.pending_groups()}
-            if getattr(self._decision_dialog, "_group_key", None) not in current_keys:
+            current = {
+                g.group_key: g for g in self.controller.pending_groups()
+            }
+            key = getattr(self._decision_dialog, "_group_key", None)
+            group = current.get(key)
+            if group is None:
                 try:
                     self._decision_dialog.close()
+                except Exception:
+                    pass
+            else:
+                try:
+                    self._decision_dialog.set_group(group)
                 except Exception:
                     pass
         self._rebuild_pending()
@@ -410,31 +425,35 @@ class ActivityPage(QtWidgets.QWidget):
             )
             self.pending_banner.set_summary(len(groups), max(1, unique_apps), total_frozen)
         pending_scroll_pos = self.pending_scroll.verticalScrollBar().value()
-        clear_layout(self.pending_layout)
-        self._pending_cards = []
-        current_keys = {g.group_key for g in groups}
-        self._parked_keys &= current_keys
-        if visible_groups:
-            for group in visible_groups:
-                card = PendingCard(
-                    self.controller,
-                    group,
-                    collapsed=group.group_key in self._parked_keys,
-                    mask=self.controller.mask,
-                )
-                card.decided.connect(self._on_pending_decided)
-                card.park_toggled.connect(self._on_park_toggled)
-                card.activated.connect(
-                    lambda k=group.group_key: self.open_decision_dialog(k)
-                )
-                self.pending_layout.addWidget(card)
-                self._pending_cards.append(card)
-            self.pending_layout.addStretch(1)
-        elif groups:
-            empty = QtWidgets.QLabel("No waiting requests match your search.")
-            empty.setObjectName("MutedLabel")
-            self.pending_layout.addWidget(empty)
-        self.pending_scroll.setVisible(bool(groups and visible_groups))
+        self.pending_holder.setUpdatesEnabled(False)
+        try:
+            clear_layout(self.pending_layout)
+            self._pending_cards = []
+            current_keys = {g.group_key for g in groups}
+            self._parked_keys &= current_keys
+            if visible_groups:
+                for group in visible_groups:
+                    card = PendingCard(
+                        self.controller,
+                        group,
+                        collapsed=group.group_key in self._parked_keys,
+                        mask=self.controller.mask,
+                    )
+                    card.decided.connect(self._on_pending_decided)
+                    card.park_toggled.connect(self._on_park_toggled)
+                    card.activated.connect(
+                        lambda k=group.group_key: self.open_decision_dialog(k)
+                    )
+                    self.pending_layout.addWidget(card)
+                    self._pending_cards.append(card)
+                self.pending_layout.addStretch(1)
+            elif groups:
+                empty = QtWidgets.QLabel("No waiting requests match your search.")
+                empty.setObjectName("MutedLabel")
+                self.pending_layout.addWidget(empty)
+        finally:
+            self.pending_holder.setUpdatesEnabled(True)
+        self.pending_scroll.setVisible(bool(groups))
         preserve_scroll(self.pending_scroll, pending_scroll_pos)
         self._update_missed()
 
@@ -759,11 +778,132 @@ class ActivityPage(QtWidgets.QWidget):
                     self._refresh_inspector(selected, force=force_inspector)
             return
 
+        # Connection churn (browsers opening/closing sockets) changes the
+        # structure signature every second, but the app groups stay the same.
+        # Update headers and rows in place in that common case instead of
+        # destroying/recreating the whole tree (which visibly flashed).
+        incremental_context = (
+            self._filter,
+            self._search,
+            mask,
+            self._selected_key,
+            bool(conns),
+            bool(filtered),
+        )
+        if (
+            filtered
+            and ordered_keys
+            and self._conn_context_sig == incremental_context
+            and self._group_keys == ordered_keys
+            and all(k in self._headers_by_group for k in ordered_keys)
+            and all(k in self._child_layouts_by_group for k in ordered_keys)
+        ):
+            latest = {view.key: view for view in filtered}
+            if self._selected_key is None or self._selected_key in latest:
+                for group_key in ordered_keys:
+                    views = grouped[group_key]
+                    expanded = expanded_by_group[group_key]
+                    statuses_subset = statuses
+                    header = self._headers_by_group[group_key]
+                    title = (
+                        "System / background"
+                        if group_key == "system-background"
+                        else ""
+                    )
+                    header.update_data(
+                        views, statuses_subset, expanded, mask, title=title
+                    )
+                    target_keys = [v.key for v in views]
+                    if self._group_row_keys.get(group_key) == target_keys:
+                        for view in views:
+                            row = self._rows_by_key.get(view.key)
+                            if row is None:
+                                continue
+                            label, kind = statuses[view.key]
+                            row.update_status(label, kind)
+                            row.update_live(view, now)
+                    else:
+                        child_layout = self._child_layouts_by_group[group_key]
+                        row_holder = self._child_holders_by_group.get(group_key)
+                        if row_holder is not None:
+                            row_holder.setUpdatesEnabled(False)
+                        try:
+                            clear_layout(child_layout)
+                            for view in views:
+                                label, kind = statuses[view.key]
+                                row = ConnectionRow(
+                                    view,
+                                    label,
+                                    kind,
+                                    mask,
+                                    selected=(view.key == self._selected_key),
+                                    now=now,
+                                    show_app=False,
+                                )
+                                row.clicked.connect(self._on_row_clicked)
+                                child_layout.addWidget(row)
+                                self._rows_by_key[view.key] = row
+                        finally:
+                            if row_holder is not None:
+                                row_holder.setUpdatesEnabled(True)
+                        self._group_row_keys[group_key] = target_keys
+                        # Drop stale row references from this group.
+                        for key in list(self._rows_by_key):
+                            if key not in latest:
+                                self._rows_by_key.pop(key, None)
+                    holder = self._child_holders_by_group.get(group_key)
+                    if holder is not None and holder.isHidden() != (not expanded):
+                        holder.setVisible(expanded)
+                self._group_keys = ordered_keys
+                self._last_expanded = expanded_by_group
+                self._conn_structure_sig = structure_sig
+                if self._selected_key is not None:
+                    selected = latest.get(self._selected_key)
+                    if selected is not None:
+                        self._refresh_inspector(selected, force=force_inspector)
+                return
+
         self._conn_structure_sig = structure_sig
+        self._conn_context_sig = incremental_context
         scroll_pos = self.conn_scroll.verticalScrollBar().value()
+        self.conn_holder.setUpdatesEnabled(False)
+        try:
+            self._rebuild_connections_full(
+                snap,
+                conns,
+                filtered,
+                grouped,
+                ordered_keys,
+                expanded_by_group,
+                statuses,
+                mask,
+                now,
+                force_inspector,
+                scroll_pos,
+            )
+        finally:
+            self.conn_holder.setUpdatesEnabled(True)
+
+    def _rebuild_connections_full(
+        self,
+        snap,
+        conns,
+        filtered,
+        grouped,
+        ordered_keys,
+        expanded_by_group,
+        statuses,
+        mask,
+        now,
+        force_inspector,
+        scroll_pos,
+    ) -> None:
         clear_layout(self.conn_layout)
         self._rows_by_key = {}
         self._headers_by_group = {}
+        self._child_holders_by_group = {}
+        self._child_layouts_by_group = {}
+        self._group_row_keys = {}
         self._empty_label = None
         selected_view = None
         if not conns:
@@ -830,6 +970,9 @@ class ActivityPage(QtWidgets.QWidget):
                     if view.key == self._selected_key:
                         selected_view = view
                 child_holder.setVisible(expanded)
+                self._child_holders_by_group[group_key] = child_holder
+                self._child_layouts_by_group[group_key] = child_layout
+                self._group_row_keys[group_key] = [v.key for v in views]
                 self.conn_layout.addWidget(child_holder)
             self.conn_layout.addStretch(1)
         preserve_scroll(self.conn_scroll, scroll_pos)
@@ -864,11 +1007,13 @@ class ActivityPage(QtWidgets.QWidget):
             self.inspector.update_live(view)
             return
         self._inspector_sig = sig
+        self.inspector.set_busy(self._inspector_busy, self._busy_view_key)
         self.inspector.set_connection(view)
 
     def _on_row_clicked(self, view: ConnectionView) -> None:
         self._selected_key = view.key
         self._inspector_sig = None
+        self.inspector.set_busy(self._inspector_busy, self._busy_view_key)
         self.inspector.set_connection(view)
         self._inspector_sig = self._inspector_signature(view)
         self._rebuild_connections()
@@ -889,14 +1034,41 @@ class ActivityPage(QtWidgets.QWidget):
                 7000,
             )
             return
+        if self._inspector_busy:
+            return
+        self._inspector_busy = True
+        self._busy_view_key = view.key
+        self.inspector.set_busy(True, view.key)
+
+        def finish_busy() -> None:
+            self._inspector_busy = False
+            self._busy_view_key = None
+            self.inspector.set_busy(False)
+
         # If this live row corresponds to one or more frozen AskRule requests,
         # the inspector decision must resolve those pending RPCs (the same
         # lifecycle as the pending card), not create an unrelated rule.
-        pending_tokens = self.controller.pending_tokens_for_view(view)
-        if pending_tokens:
-            res = self.controller.resolve_pending(
-                pending_tokens, action, duration, scope=scope
-            )
+        # A row can match several pending groups (for example with and without
+        # a DNS hostname); resolve them together with one de-duplicated rule.
+        pending_groups = self.controller.pending_group_tokens_for_view(view)
+        if pending_groups:
+            if len(pending_groups) == 1:
+                res = self.controller.resolve_pending(
+                    pending_groups[0],
+                    action,
+                    duration,
+                    scope=scope,
+                    ignore_stale=True,
+                )
+            else:
+                res = self.controller.resolve_pending_groups(
+                    pending_groups,
+                    action,
+                    duration,
+                    scope=scope,
+                    ignore_stale=True,
+                )
+            finish_busy()
             if not res.ok:
                 _toast_message(
                     self.toast,
@@ -904,8 +1076,8 @@ class ActivityPage(QtWidgets.QWidget):
                     None,
                     7000,
                 )
-                self._inspector_sig = None
-                self._rebuild_connections(force_inspector=True)
+            self._inspector_sig = None
+            self._rebuild_connections(force_inspector=True)
             return
 
         remote_host = view.remote_host
@@ -924,6 +1096,7 @@ class ActivityPage(QtWidgets.QWidget):
         app_name = view.app_name
 
         def done(res):
+            finish_busy()
             self._inspector_sig = None
             self._rebuild_connections(force_inspector=True)
             if not res.ok:
@@ -936,7 +1109,10 @@ class ActivityPage(QtWidgets.QWidget):
                 return
             rule = res.rule
             if action == "deny":
-                msg = f"Blocked {app_name} for this destination"
+                if scope == SCOPE_APP:
+                    msg = f"Blocked {app_name} from using the internet"
+                else:
+                    msg = f"Blocked {app_name} for this destination"
             elif duration == DURATION_ONCE:
                 msg = f"Allowed {app_name} once"
             elif duration == DURATION_ALWAYS:
@@ -987,6 +1163,7 @@ class AppsPage(QtWidgets.QWidget):
         self._drawer_sig = None
         self._expanded_apps: set[str] = set()
         self._system_expanded = False
+        self._busy_apps: set[str] = set()
         self._build_ui()
         self.controller.snapshot_changed.connect(self._on_snapshot)
         self.controller.pending_changed.connect(self._on_pending)
@@ -1046,11 +1223,70 @@ class AppsPage(QtWidgets.QWidget):
         self._apps_by_id = {a["key"]: a for a in apps}
         sig = self._apps_signature(apps)
         if sig != self._last_apps_sig:
-            self._render_apps(apps, sig)
+            if self._can_update_apps_in_place(apps):
+                self._update_apps_in_place(apps, sig)
+            else:
+                self._render_apps(apps, sig)
         else:
             self._refresh_open_drawer()
 
+    @staticmethod
+    def _app_meta(data: dict) -> tuple:
+        return (
+            data.get("identifier", ""),
+            data.get("name", ""),
+            data.get("description", ""),
+            data.get("icon_ident", ""),
+            tuple(data.get("args") or ()),
+        )
+
+    def _can_update_apps_in_place(self, apps: list) -> bool:
+        """True when existing cards can be refreshed without touching layout."""
+        if self._last_apps_sig is None:
+            return False
+        # _render_apps displays normal app cards first and system/background
+        # cards last, while _build_apps sorts them together by priority/name.
+        # Compare against that rendered order so a system row doesn't force a
+        # full rebuild on every snapshot.
+        current_keys = [a["key"] for a in apps if a.get("identifier")] + [
+            a["key"] for a in apps if not a.get("identifier")
+        ]
+        if current_keys != list(self._cards.keys()):
+            return False
+        rendered_meta = getattr(self, "_rendered_app_meta", {})
+        for data in apps:
+            if rendered_meta.get(data["key"]) != self._app_meta(data):
+                return False
+        # Collapsed child rows are rebuilt fresh when expanded (`_rebuild`),
+        # so only visible expanded children need a full rebuild when their
+        # content changed. Compare old/new app signatures per expanded key.
+        old_sig_by_key = {
+            row[0]: row for row in (self._last_apps_sig or ())
+        }
+        new_sig_by_key = {row[0]: row for row in self._apps_signature(apps)}
+        for key in self._expanded_apps:
+            if old_sig_by_key.get(key) != new_sig_by_key.get(key):
+                return False
+        if self._system_expanded:
+            for data in apps:
+                if not data.get("identifier"):
+                    if old_sig_by_key.get(data["key"]) != new_sig_by_key.get(data["key"]):
+                        return False
+        return True
+
+    def _update_apps_in_place(self, apps: list, sig: tuple) -> None:
+        self._last_apps_sig = sig
+        for data in apps:
+            card = self._cards.get(data["key"])
+            if card is None:
+                continue
+            card.update_data(data)
+            if data.get("identifier") in self._busy_apps:
+                card.set_busy(True)
+        self._refresh_open_drawer()
+
     def _apps_signature(self, apps: list) -> tuple:
+        mask = self.controller.mask
         return tuple(
             (
                 a["key"],
@@ -1061,7 +1297,19 @@ class AppsPage(QtWidgets.QWidget):
                 a["pending_count"],
                 len(a["rules"]),
                 len(a["live"]),
-                tuple(sorted(v.key for v in a["live"])),
+                tuple(
+                    (
+                        v.key,
+                        display_destination(v, mask),
+                        display_service(v, mask),
+                        v.direction,
+                        v.is_inbound,
+                        v.is_listening,
+                        v.remote_host if not mask else "",
+                        v.remote_port,
+                    )
+                    for v in a["live"]
+                ),
                 tuple((r.name, r.enabled, r.action, r.duration) for r in a["rules"]),
             )
             for a in apps
@@ -1215,61 +1463,71 @@ class AppsPage(QtWidgets.QWidget):
 
     def _render_apps(self, apps: list, sig: tuple) -> None:
         self._last_apps_sig = sig
+        self._rendered_app_meta = {a["key"]: self._app_meta(a) for a in apps}
         scroll_pos = self.scroll.verticalScrollBar().value()
-        clear_layout(self.list_layout)
-        self._cards = {}
-        if not apps:
-            if not self._search:
-                card, _empty = _empty_state_card(
-                    "No apps yet.",
-                    "Apps appear here as they connect or when permissions exist.",
-                    "shield",
-                )
+        holder = self.list_layout.parentWidget()
+        if holder is not None:
+            holder.setUpdatesEnabled(False)
+        try:
+            clear_layout(self.list_layout)
+            self._cards = {}
+            if not apps:
+                if not self._search:
+                    card, _empty = _empty_state_card(
+                        "No apps yet.",
+                        "Apps appear here as they connect or when permissions exist.",
+                        "shield",
+                    )
+                else:
+                    card, _empty = _empty_state_card(
+                        "No apps match your search.",
+                        "Try a shorter search or clear the search box.",
+                        "search",
+                    )
+                self.list_layout.addWidget(card, 0, Qt.AlignHCenter | Qt.AlignTop)
             else:
-                card, _empty = _empty_state_card(
-                    "No apps match your search.",
-                    "Try a shorter search or clear the search box.",
-                    "search",
-                )
-            self.list_layout.addWidget(card, 0, Qt.AlignHCenter | Qt.AlignTop)
-        else:
-            normal_apps = [a for a in apps if a.get("identifier")]
-            system_apps = [a for a in apps if not a.get("identifier")]
+                normal_apps = [a for a in apps if a.get("identifier")]
+                system_apps = [a for a in apps if not a.get("identifier")]
 
-            def add_app(data, target_layout):
-                key = data["key"]
-                expanded = key in self._expanded_apps
-                card = AppCard(data, expanded=expanded)
-                card.clicked.connect(self._on_app_clicked)
-                card.master_requested.connect(self._on_master_requested)
-                card.expand_toggled.connect(self._on_app_expanded)
-                target_layout.addWidget(card)
-                self._cards[key] = card
-                if data.get("live") or data.get("rules") or data.get("pending_count"):
-                    children = self._build_app_children(data)
-                    children.setVisible(expanded)
-                    target_layout.addWidget(children)
+                def add_app(data, target_layout):
+                    key = data["key"]
+                    expanded = key in self._expanded_apps
+                    card = AppCard(data, expanded=expanded)
+                    if data.get("identifier") in self._busy_apps:
+                        card.set_busy(True)
+                    card.clicked.connect(self._on_app_clicked)
+                    card.master_requested.connect(self._on_master_requested)
+                    card.expand_toggled.connect(self._on_app_expanded)
+                    target_layout.addWidget(card)
+                    self._cards[key] = card
+                    if data.get("live") or data.get("rules") or data.get("pending_count"):
+                        children = self._build_app_children(data)
+                        children.setVisible(expanded)
+                        target_layout.addWidget(children)
 
-            for data in normal_apps:
-                add_app(data, self.list_layout)
-            if system_apps:
-                section = TreeSectionHeader(
-                    "System / background",
-                    len(system_apps),
-                    expanded=self._system_expanded,
-                )
-                section.toggled.connect(self._on_system_toggled)
-                self.list_layout.addWidget(section)
-                system_holder = QtWidgets.QWidget()
-                system_holder.setObjectName("AppTreeChildren")
-                system_layout = QtWidgets.QVBoxLayout(system_holder)
-                system_layout.setContentsMargins(20, 0, 0, 0)
-                system_layout.setSpacing(4)
-                for data in system_apps:
-                    add_app(data, system_layout)
-                system_holder.setVisible(self._system_expanded)
-                self.list_layout.addWidget(system_holder)
-        self.list_layout.addStretch(1)
+                for data in normal_apps:
+                    add_app(data, self.list_layout)
+                if system_apps:
+                    section = TreeSectionHeader(
+                        "System / background",
+                        len(system_apps),
+                        expanded=self._system_expanded,
+                    )
+                    section.toggled.connect(self._on_system_toggled)
+                    self.list_layout.addWidget(section)
+                    system_holder = QtWidgets.QWidget()
+                    system_holder.setObjectName("AppTreeChildren")
+                    system_layout = QtWidgets.QVBoxLayout(system_holder)
+                    system_layout.setContentsMargins(20, 0, 0, 0)
+                    system_layout.setSpacing(4)
+                    for data in system_apps:
+                        add_app(data, system_layout)
+                    system_holder.setVisible(self._system_expanded)
+                    self.list_layout.addWidget(system_holder)
+            self.list_layout.addStretch(1)
+        finally:
+            if holder is not None:
+                holder.setUpdatesEnabled(True)
         preserve_scroll(self.scroll, scroll_pos)
         self._refresh_open_drawer(force=True)
 
@@ -1552,6 +1810,9 @@ class AppsPage(QtWidgets.QWidget):
         if not identifier:
             _toast_message(self.toast, "This process is hidden; its app path is not available.", None, 6000)
             return
+        if identifier in self._busy_apps:
+            return
+        self._busy_apps.add(identifier)
         app_name = friendly_app_name(identifier)
         app_key = None
         for data in self._apps_by_id.values():
@@ -1565,6 +1826,7 @@ class AppsPage(QtWidgets.QWidget):
         previous_rules = [clone(r) for r in self.controller._app_only_rules(identifier)]
 
         def done(res):
+            self._busy_apps.discard(identifier)
             self._rebuild()
             if not res.ok:
                 _toast_message(
@@ -1574,6 +1836,11 @@ class AppsPage(QtWidgets.QWidget):
                     7000,
                 )
                 return
+            # Prefer the controller's lock-protected snapshot; the local one
+            # may be stale if rules arrived/changed while the request ran.
+            result_previous = getattr(res, "previous_rules", None)
+            if result_previous is not None:
+                previous_rules = [clone(r) for r in result_previous]
             if state == "allowed":
                 msg = f"Allowed {app_name} to use the internet"
             elif state == "blocked":
@@ -1581,50 +1848,48 @@ class AppsPage(QtWidgets.QWidget):
             else:
                 msg = f"{app_name} will ask when it connects"
             undo = None
-            if state == "waiting":
-                if previous_rules:
-                    def undo():
-                        self._restore_rules_sequentially(previous_rules, 0)
-            else:
-                new_rule = res.rule
-                old = res.previous_rule
-                if old is not None:
-                    old_copy = clone(old)
+            if previous_rules:
+                def undo():
+                    self._restore_rules_sequentially(previous_rules, 0, delete_new=res.rule if state != "waiting" else None)
+            elif state != "waiting" and res.rule is not None:
+                rule_name = res.rule.name
 
-                    def undo():
-                        def restored(res2):
-                            if res2.ok:
-                                _toast_message(self.toast, "Internet access restored", None, 4000)
-                            else:
-                                _toast_message(
-                                    self.toast,
-                                    f"Couldn't undo: {res2.error or 'unknown error'}",
-                                    None,
-                                    7000,
-                                )
+                def undo():
+                    def deleted(res2):
+                        if res2.ok:
+                            _toast_message(self.toast, "Internet access restored", None, 4000)
+                        else:
+                            _toast_message(
+                                self.toast,
+                                f"Couldn't undo: {res2.error or 'unknown error'}",
+                                None,
+                                7000,
+                            )
 
-                        self.controller.restore_rule_async(old_copy, restored)
-                elif new_rule is not None:
-                    rule_name = new_rule.name
-
-                    def undo():
-                        def deleted(res2):
-                            if res2.ok:
-                                _toast_message(self.toast, "Internet access restored", None, 4000)
-                            else:
-                                _toast_message(
-                                    self.toast,
-                                    f"Couldn't undo: {res2.error or 'unknown error'}",
-                                    None,
-                                    7000,
-                                )
-
-                        self.controller.delete_rule_async(rule_name, deleted)
+                    self.controller.delete_rule_async(rule_name, deleted)
             _toast_message(self.toast, msg, undo, 10000)
 
         self.controller.set_app_permission_async(identifier, state, done)
 
-    def _restore_rules_sequentially(self, rules: list, index: int) -> None:
+    def _restore_rules_sequentially(self, rules: list, index: int, delete_new=None) -> None:
+        if index == 0 and delete_new is not None:
+            # A brand-new master rule was created (no prior app rules); undo
+            # removes it before restoring the snapshot.
+            new_name = str(getattr(delete_new, "name", "") or "")
+            if new_name and all(r.name != new_name for r in rules):
+                def deleted(res):
+                    if res.ok:
+                        self._restore_rules_sequentially(rules, 0)
+                    else:
+                        _toast_message(
+                            self.toast,
+                            f"Couldn't undo: {res.error or 'unknown error'}",
+                            None,
+                            7000,
+                        )
+
+                self.controller.delete_rule_async(new_name, deleted)
+                return
         if index >= len(rules):
             _toast_message(self.toast, "Internet access restored", None, 4000)
             return
@@ -2045,6 +2310,9 @@ class SettingsPage(QtWidgets.QWidget):
                 msg = f"Blocked {service.name} for all apps"
                 rule = res.rule
                 undo = None
+                if getattr(res, "changed", True) is False:
+                    msg = f"{service.name} is already blocked"
+                    rule = None
                 if rule is not None:
                     if getattr(res, "previous_rule", None) is not None:
                         previous = clone(res.previous_rule)
@@ -2080,26 +2348,40 @@ class SettingsPage(QtWidgets.QWidget):
                             self.controller.delete_rule_async(rule_name, restored)
             else:
                 msg = f"Unblocked {service.name}"
-                rule = res.rule
+                deleted_rules = getattr(res, "deleted_rules", None) or []
+                if not deleted_rules and res.rule is not None:
+                    deleted_rules = [res.rule]
+                restore_list = [clone(r) for r in deleted_rules if r is not None]
                 undo = None
-                if rule is not None:
-                    rule_copy = clone(rule)
-
+                if restore_list:
                     def undo():
-                        def restored(res2):
-                            if self.toast:
-                                _toast_message(
-                                    self.toast,
-                                    "Block restored" if res2.ok else f"Couldn't undo: {res2.error or 'unknown error'}",
-                                    None,
-                                    4000 if res2.ok else 7000,
-                                )
-
-                        self.controller.restore_rule_async(rule_copy, restored)
+                        self._restore_service_rules_sequentially(restore_list, 0)
             if self.toast:
                 _toast_message(self.toast, msg, undo, 10000)
 
         self.controller.set_service_block_async(key, bool(checked), done)
+
+    def _restore_service_rules_sequentially(self, rules: list, index: int) -> None:
+        if index >= len(rules):
+            self._sync_service_checks()
+            if self.toast:
+                _toast_message(self.toast, "Block restored", None, 4000)
+            return
+
+        def restored(res2):
+            if not res2.ok:
+                self._sync_service_checks()
+                if self.toast:
+                    _toast_message(
+                        self.toast,
+                        f"Couldn't undo: {res2.error or 'unknown error'}",
+                        None,
+                        7000,
+                    )
+                return
+            self._restore_service_rules_sequentially(rules, index + 1)
+
+        self.controller.restore_rule_async(rules[index], restored)
 
     def _update_status(self, status: dict) -> None:
         connected = bool(status.get("connected"))

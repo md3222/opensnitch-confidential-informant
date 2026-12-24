@@ -24,6 +24,7 @@ import grpc
 from gatekeeper.daemon_server import (
     AlreadyRunningError,
     GatekeeperServer,
+    GatekeeperService,
     SocketSetupError,
     socket_path_from_uri,
     socket_uri_from_path,
@@ -1275,6 +1276,302 @@ class ProtocolIntegrationTests(GatekeeperTestBase):
         self.assertEqual(server.service.get_missed(), [])
         self.assertEqual(len(daemon.received_notifications), 0)
 
+    def test_resolve_pending_ignore_stale_skips_cancelled_tokens(self):
+        server = self.start_server()
+        daemon = self.start_daemon()
+        conn = make_connection("firefox", "example.com")
+        future_1 = daemon.send_askrule(conn)
+        future_2 = daemon.send_askrule(conn)
+        wait_until(
+            lambda: server.service.pending_count() == 2,
+            timeout=5.0,
+            label="two duplicate pending tokens",
+        )
+        tokens = sorted(info.token for info in server.service.pending_snapshot())
+        self.assertEqual(len(tokens), 2)
+
+        # Default strict behavior is unchanged: a partly stale batch fails.
+        strict = server.service.resolve_pending(
+            [tokens[0], 999999], ACTION_ALLOW, DURATION_ONCE, scope=SCOPE_APP
+        )
+        self.assertFalse(strict.ok)
+        self.assertEqual(server.service.pending_count(), 2)
+
+        first = server.service.resolve_pending(
+            [tokens[0], 999999],
+            ACTION_ALLOW,
+            DURATION_ONCE,
+            scope=SCOPE_APP,
+            ignore_stale=True,
+        )
+        self.assertTrue(first.ok, first.error)
+        self.assertEqual(first.resolved_tokens, 1)
+        self.assertEqual(server.service.pending_count(), 1)
+        self.assertEqual(
+            server.service.pending_snapshot()[0].token, tokens[1]
+        )
+
+        second = server.service.resolve_pending(
+            [tokens[1], 888888, 777777],
+            ACTION_ALLOW,
+            DURATION_ONCE,
+            scope=SCOPE_APP,
+            ignore_stale=True,
+        )
+        self.assertTrue(second.ok, second.error)
+        self.assertEqual(second.resolved_tokens, 1)
+        self.assertEqual(server.service.pending_count(), 0)
+
+        for future in (future_1, future_2):
+            rule = future.result(timeout=5.0)
+            self.assertEqual(rule.action, ACTION_ALLOW)
+            self.assertEqual(rule.duration, DURATION_ONCE)
+        wait_until(
+            lambda: daemon.active_ask_count() == 0,
+            timeout=5.0,
+            label="duplicate asks finalized",
+        )
+
+        # A batch containing only stale tokens is a harmless no-op.
+        all_stale = server.service.resolve_pending(
+            [999999, 888888],
+            ACTION_ALLOW,
+            DURATION_ALWAYS,
+            scope=SCOPE_APP,
+            ignore_stale=True,
+        )
+        self.assertTrue(all_stale.ok, all_stale.error)
+        self.assertIsNone(all_stale.rule)
+        self.assertEqual(all_stale.resolved_tokens, 0)
+
+    def test_resolve_pending_groups_shares_rules_and_fails_atomically(self):
+        server = self.start_server()
+        daemon = self.start_daemon()
+        future_dns = daemon.send_askrule(
+            make_connection("firefox", "example.com", process_id=7001)
+        )
+        future_ip = daemon.send_askrule(
+            make_connection("firefox", "93.184.216.34", process_id=7001)
+        )
+        wait_until(
+            lambda: server.service.pending_count() == 2,
+            timeout=5.0,
+            label="two matching pending groups",
+        )
+        tokens = sorted(info.token for info in server.service.pending_snapshot())
+        # Mixing tokens from different pending groups in one raw group must
+        # not silently apply the first connection's rule to both.
+        mixed = server.service.resolve_pending_groups(
+            [[tokens[0], tokens[1]]],
+            ACTION_ALLOW,
+            DURATION_ALWAYS,
+            scope=SCOPE_APP,
+        )
+        self.assertFalse(mixed.ok)
+        self.assertIn("different pending groups", mixed.error or "")
+        self.assertEqual(server.service.pending_count(), 2)
+        before = set(daemon.rules_snapshot())
+        result = server.service.resolve_pending_groups(
+            [[tokens[0]], [tokens[1]]],
+            ACTION_ALLOW,
+            DURATION_ALWAYS,
+            scope=SCOPE_APP,
+        )
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(result.resolved_tokens, 2)
+        self.assertEqual(result.resolved_groups, 2)
+        self.assertEqual(len(result.rules), 1)
+        rule_dns = future_dns.result(timeout=5.0)
+        rule_ip = future_ip.result(timeout=5.0)
+        self.assertEqual(serialize(rule_dns), serialize(rule_ip))
+        self.assertEqual(rule_dns.name, result.rule.name)
+        wait_until(
+            lambda: daemon.active_ask_count() == 0,
+            timeout=5.0,
+            label="shared-rule asks finalized",
+        )
+        after = set(daemon.rules_snapshot())
+        self.assertEqual(after - before, {rule_dns.name})
+
+        # Host scope cannot be built for the literal-IP group: fail atomically
+        # without resolving either group or adding/removing rules.
+        port_future_dns = daemon.send_askrule(
+            make_connection("firefox", "example.com", process_id=7002)
+        )
+        port_future_ip = daemon.send_askrule(
+            make_connection("firefox", "93.184.216.34", process_id=7002)
+        )
+        wait_until(
+            lambda: server.service.pending_count() == 2,
+            timeout=5.0,
+            label="two pending groups for host-scope failure",
+        )
+        tokens = sorted(info.token for info in server.service.pending_snapshot())
+        before_host = set(daemon.rules_snapshot())
+        host_result = server.service.resolve_pending_groups(
+            [[tokens[0]], [tokens[1]]],
+            ACTION_ALLOW,
+            DURATION_ALWAYS,
+            scope=SCOPE_HOST,
+        )
+        self.assertFalse(host_result.ok)
+        self.assertIn("host name", host_result.error or "")
+        self.assertEqual(server.service.pending_count(), 2)
+        self.assertEqual(set(daemon.rules_snapshot()), before_host)
+        self.assertFalse(port_future_dns.done())
+        self.assertFalse(port_future_ip.done())
+        self.assertEqual(server.service._reserved_rule_names, set())
+
+        for future in (port_future_dns, port_future_ip):
+            future.cancel()
+        wait_until(
+            lambda: server.service.pending_count() == 0,
+            timeout=5.0,
+            label="host-scope failure prompts cancelled",
+        )
+
+    def test_resolve_pending_rejects_malformed_tokens_and_duplicate_groups(self):
+        service = GatekeeperService()
+        for malformed in (["abc"], [None], [{}], None, 123):
+            with self.subTest(malformed=malformed):
+                result = service.resolve_pending(
+                    malformed,
+                    ACTION_ALLOW,
+                    DURATION_ONCE,
+                    scope=SCOPE_APP,
+                    ignore_stale=True,
+                )
+                self.assertFalse(result.ok)
+                self.assertIn("Invalid pending token", result.error or "")
+
+        class Context:
+            def peer(self):
+                return "unix:test-peer"
+
+            def is_active(self):
+                return True
+
+            def add_callback(self, _callback):
+                return True
+
+        conn = make_connection("firefox", "example.com")
+        first = service._ask_register(conn, Context())
+        second = service._ask_register(conn, Context())
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        # Both tokens belong to the same pending group, so supplying them as
+        # separate groups is a duplicate group request and must be rejected.
+        duplicate = service.resolve_pending_groups(
+            [[first[0]], [second[0]]],
+            ACTION_ALLOW,
+            DURATION_ONCE,
+            scope=SCOPE_APP,
+            ignore_stale=True,
+        )
+        self.assertFalse(duplicate.ok)
+        self.assertIn("Duplicate pending group", duplicate.error or "")
+        self.assertEqual(service.pending_count(), 2)
+
+        other = service._ask_register(
+            make_connection("firefox", "example.org"), Context()
+        )
+        mixed = service.resolve_pending_groups(
+            [[first[0], other[0]]],
+            ACTION_ALLOW,
+            DURATION_ONCE,
+            scope=SCOPE_APP,
+            ignore_stale=True,
+        )
+        self.assertFalse(mixed.ok)
+        self.assertIn("different pending groups", mixed.error or "")
+        self.assertEqual(service.pending_count(), 3)
+
+    def test_cancelled_decided_ask_releases_reserved_name_once(self):
+        service = GatekeeperService()
+
+        class Context:
+            def peer(self):
+                return "unix:test-peer"
+
+            def is_active(self):
+                return True
+
+            def add_callback(self, _callback):
+                return True
+
+        conn = make_connection("firefox", "example.com")
+        token, entry, peer, connection, group_key = service._ask_register(
+            conn, Context()
+        )
+        resolved = service.resolve_pending(
+            [token], ACTION_ALLOW, DURATION_ALWAYS, scope=SCOPE_APP
+        )
+        self.assertTrue(resolved.ok, resolved.error)
+        rule_name = resolved.rule.name
+        self.assertIn(rule_name, service._reserved_rule_names)
+        # Simulate the async AskRule cancellation path firing after
+        # resolve_pending set the decision but before _ask_finalize ran.
+        service._record_missed_cancelled(
+            entry, token, peer, connection, group_key, rule_name
+        )
+        service._record_missed_cancelled(
+            entry, token, peer, connection, group_key, rule_name
+        )
+        self.assertNotIn(rule_name, service._reserved_rule_names)
+        missed = service.get_missed()
+        self.assertEqual(len(missed), 1)
+        self.assertEqual(missed[0].token, token)
+        self.assertEqual(missed[0].reason, "cancelled")
+
+    def test_many_pending_prompts_do_not_starve_ping_notifications_or_new_asks(self):
+        server = self.start_server()
+        daemon = self.start_daemon()
+        futures = []
+        for i in range(80):
+            conn = make_connection(
+                "firefox",
+                f"10.0.{i // 200}.{i % 200 + 1}",
+                process_id=5000 + i,
+            )
+            futures.append(daemon.send_askrule(conn))
+        wait_until(
+            lambda: server.service.pending_count() == 80,
+            timeout=15.0,
+            label="80 pending AskRule requests",
+        )
+
+        started = time.monotonic()
+        reply = daemon.ping(0x5151)
+        self.assertEqual(reply.id, 0x5151)
+        self.assertLess(time.monotonic() - started, 2.0)
+
+        started = time.monotonic()
+        added = server.service.add_rule(
+            make_basic_rule("responsive-rule", path="/usr/bin/curl")
+        )
+        self.assertTrue(added.ok, added.error)
+        self.assertLess(time.monotonic() - started, 2.0)
+
+        extra = daemon.send_askrule(
+            make_connection("curl", "example.org", process_id=6000)
+        )
+        wait_until(
+            lambda: server.service.pending_count() == 81,
+            timeout=5.0,
+            label="new AskRule while 80 prompts are pending",
+        )
+
+        for future in futures + [extra]:
+            try:
+                future.cancel()
+            except Exception:
+                pass
+        wait_until(
+            lambda: server.service.pending_count() == 0,
+            timeout=10.0,
+            label="cancelled burst cleaned up",
+        )
+
     def test_askrule_cancellation_by_cancel_and_channel_close(self):
         server = self.start_server()
         daemon = self.start_daemon()
@@ -1788,6 +2085,24 @@ class SocketSetupTests(GatekeeperTestBase):
             server2.start()
         self.assertNotIsInstance(ctx2.exception, AlreadyRunningError)
         self.assertFalse(server2._started)
+
+    def test_socket_uri_rejects_nul_and_overlong_paths(self):
+        max_path = "/" + "a" * 106
+        self.assertEqual(len(max_path.encode()), 107)
+        self.assertEqual(
+            socket_path_from_uri("unix://" + max_path), max_path
+        )
+        utf8_max = "/" + "é" * 53
+        self.assertEqual(len(utf8_max.encode()), 107)
+        self.assertEqual(socket_path_from_uri("unix://" + utf8_max), utf8_max)
+        for bad in (
+            "unix:///" + "a" * 107,
+            "unix:///" + "é" * 54,
+            "unix:///tmp/bad\x00sock",
+        ):
+            with self.subTest(uri=repr(bad)):
+                with self.assertRaises(SocketSetupError):
+                    socket_path_from_uri(bad)
 
     def test_socket_uri_validation(self):
         self.assertEqual(socket_path_from_uri("unix:///tmp/x.sock"), "/tmp/x.sock")

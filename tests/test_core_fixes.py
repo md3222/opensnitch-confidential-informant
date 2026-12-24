@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -124,7 +125,7 @@ class RuleMatchingDispatchTests(unittest.TestCase):
             "src_port": 51000,
         }
 
-    def test_simple_path_and_command_are_case_insensitive_and_ignore_sensitive(self):
+    def test_simple_path_and_command_case_sensitivity_matches_daemon(self):
         path_rule = make_rule(
             RULE_TYPE_SIMPLE, OPERAND_PROCESS_PATH, "/USR/LIB/FIREFOX/FIREFOX"
         )
@@ -141,7 +142,15 @@ class RuleMatchingDispatchTests(unittest.TestCase):
             "/usr/lib/firefox/firefox",
             sensitive=True,
         )
-        self.assertIs(rule_matches_fields(sensitive_rule, self.fields), True)
+        # OpenSnitch simpleCmp is exact when Sensitive=true; EqualFold otherwise.
+        self.assertIs(rule_matches_fields(sensitive_rule, self.fields), False)
+        exact_sensitive = make_rule(
+            RULE_TYPE_SIMPLE,
+            OPERAND_PROCESS_PATH,
+            "/usr/lib/firefox/Firefox",
+            sensitive=True,
+        )
+        self.assertIs(rule_matches_fields(exact_sensitive, self.fields), True)
         self.assertIsNone(
             rule_matches_fields(path_rule, {**self.fields, "process_path": ""})
         )
@@ -149,13 +158,13 @@ class RuleMatchingDispatchTests(unittest.TestCase):
     def test_regexp_dispatch_applies_to_all_sensible_operands(self):
         cases = [
             (OPERAND_PROCESS_PATH, r"^/usr/lib/firefox/", self.fields),
-            (OPERAND_PROCESS_COMMAND, r"--NEW-instance$", self.fields),
+            (OPERAND_PROCESS_COMMAND, r"--new-instance$", self.fields),
             (OPERAND_PROCESS_ID, r"^42\d+$", self.fields),
             (OPERAND_USER_ID, r"^1000$", self.fields),
             (OPERAND_DEST_IP, r"^2001:db8::1$", self.fields),
             (OPERAND_DEST_HOST, r"^www\.example\.com$", self.fields),
             (OPERAND_DEST_PORT, r"^44[0-9]$", self.fields),
-            (OPERAND_PROTOCOL, r"^tcp$", self.fields),
+            (OPERAND_PROTOCOL, r"^tcp6$", self.fields),
         ]
         for operand, pattern, fields in cases:
             with self.subTest(operand=operand):
@@ -439,6 +448,53 @@ class SameConnectionTests(unittest.TestCase):
         )
         self.assertFalse(self.same(wrong_view, udp_conn))
 
+    def test_ipv6_zone_forms_match_pending_and_live_rows(self):
+        for pending_ip in ("[fe80::1]%eth0", "[fe80::1%eth0]", "fe80::1%eth0"):
+            with self.subTest(pending_ip=pending_ip):
+                conn = make_connection(
+                    dst_ip=pending_ip,
+                    dst_host="",
+                    dst_port=443,
+                    protocol="tcp6",
+                )
+                for live_host in (
+                    "[fe80::1]%eth0",
+                    "[fe80::1%eth0]",
+                    "fe80::1%eth0",
+                    "[fe80::1]",
+                ):
+                    view = make_view(
+                        remote_host=live_host,
+                        remote_port=443,
+                        proto="tcp",
+                        ptr_host="",
+                    )
+                    self.assertTrue(self.same(view, conn))
+        pending = PendingInfo(
+            token=9,
+            peer="unix:test",
+            connection=make_connection(
+                dst_ip="[fe80::1]%eth0",
+                dst_host="",
+                dst_port=443,
+                protocol="tcp6",
+            ),
+            created=1.0,
+            group_key=("unix:test",),
+        )
+        fake = SimpleNamespace(_pending=[pending])
+        fake._same_connection = lambda view, conn: self.same(view, conn)
+        view = make_view(
+            remote_host="[fe80::1]%eth0",
+            remote_port=443,
+            proto="tcp",
+            ptr_host="",
+        )
+        self.assertEqual(
+            GatekeeperController.pending_group_tokens_for_view(fake, view),
+            [[9]],
+        )
+
     def test_ip_absent_stays_conservative_and_tokens_match(self):
         conn = make_connection(dst_ip="", dst_host="example.com")
         # Without an IP, an empty PTR cannot be assumed to equal DNS.
@@ -498,6 +554,23 @@ class FakeService:
                 self._rules[idx] = clone(rule)
                 self._emit_rules()
                 return OperationResult(True, rule=clone(rule))
+        return OperationResult(False, "not found")
+
+    def toggle_rule(self, rule_or_name, enabled):
+        name = (
+            rule_or_name
+            if isinstance(rule_or_name, str)
+            else rule_or_name.name
+        )
+        if name in getattr(self, "fail_toggle", set()):
+            return OperationResult(False, f"refusing to toggle {name}")
+        for idx, current in enumerate(self._rules):
+            if current.name == name:
+                updated = clone(current)
+                updated.enabled = bool(enabled)
+                self._rules[idx] = updated
+                self._emit_rules()
+                return OperationResult(True, rule=clone(updated))
         return OperationResult(False, "not found")
 
     def delete_rule(self, rule_or_name):
@@ -610,8 +683,8 @@ class ServicePresetTests(unittest.TestCase):
 
     def test_uncheck_deletes_active_rule_even_when_disabled_duplicate_sorts_first(self):
         rules = [
-            self._google_rule("aaa-disabled-google", enabled=False),
-            self._google_rule("block-major-google", enabled=True),
+            self._google_rule("block-major-google", enabled=False),
+            self._google_rule("block-major-google-1", enabled=True),
         ]
         controller = self._make_controller(rules)
         self.assertEqual(controller.blocked_service_keys(), {"google"})
@@ -620,7 +693,7 @@ class ServicePresetTests(unittest.TestCase):
         )
         self.assertTrue(result.ok, result.error)
         remaining = self.service.get_rules()
-        self.assertEqual([r.name for r in remaining], ["aaa-disabled-google"])
+        self.assertEqual([r.name for r in remaining], ["block-major-google"])
         self.assertTrue(
             rule_matches_service(remaining[0], SERVICE_BY_KEY["google"])
         )
@@ -673,6 +746,24 @@ class ServicePresetTests(unittest.TestCase):
                 self.service.get_rules(), SERVICE_BY_KEY["google"]
             )[0].name,
             "block-major-google",
+        )
+
+    def test_reblock_noop_preserves_existing_rule_and_marks_unchanged(self):
+        rules = [self._google_rule("block-major-google", enabled=True)]
+        controller = self._make_controller(rules)
+        result = self._wait_async(
+            lambda cb: controller.set_service_block_async("google", True, cb)
+        )
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(result.rule.name, "block-major-google")
+        self.assertIs(getattr(result, "changed", True), False)
+        self.assertIsNotNone(result.previous_rule)
+        self.assertEqual(result.previous_rule.name, "block-major-google")
+        self.assertEqual(self.service.add_calls, 0)
+        self.assertEqual(self.service.edit_calls, 0)
+        self.assertEqual(
+            [(r.name, r.enabled) for r in self.service.get_rules()],
+            [("block-major-google", True)],
         )
 
     def test_linux_port_presets_build_and_match(self):
@@ -741,6 +832,340 @@ class ServicePresetTests(unittest.TestCase):
             {"block-major-google": True, "block-major-google-1": True},
         )
         self.assertEqual(controller.blocked_service_keys(), {"google"})
+
+
+class AppPermissionHardeningTests(unittest.TestCase):
+    """App master/permission state follows the daemon's FindFirstMatch."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.bridge = CoreBridge()
+
+    def _make_controller(self, rules):
+        self.service = FakeService(rules, self.bridge)
+        settings = QSettings(
+            os.path.join(self.tempdir.name, "gatekeeper.ini"),
+            QSettings.IniFormat,
+        )
+        controller = GatekeeperController(
+            self.service,
+            self.bridge,
+            "unix:///tmp/gatekeeper-app-permission-test.sock",
+            settings=settings,
+            whois_enabled=False,
+            sample_interval=10.0,
+        )
+        self.addCleanup(controller.shutdown)
+        controller._refresh_rules()
+        return controller
+
+    def _wait_async(self, fn, timeout=3.0):
+        holder = {}
+
+        def callback(result):
+            holder["result"] = result
+
+        fn(callback)
+        deadline = time.monotonic() + timeout
+        while "result" not in holder and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.005)
+        self.assertIn("result", holder, "async operation did not finish")
+        for _ in range(5):
+            self.app.processEvents()
+            time.sleep(0.002)
+        return holder["result"]
+
+    def _app_rule(self, name, action, created, path="/usr/lib/firefox/firefox"):
+        rule = make_rule(
+            RULE_TYPE_SIMPLE,
+            OPERAND_PROCESS_PATH,
+            path,
+            name=name,
+            action=action,
+            created=created,
+        )
+        rule.description = ""
+        return rule
+
+    def test_app_permission_state_uses_find_first_match_order(self):
+        rules = [
+            self._app_rule("aaa-allow", ACTION_ALLOW, 200),
+            self._app_rule("zzz-deny", ACTION_DENY, 100),
+        ]
+        controller = self._make_controller(rules)
+        # The alphabetically later deny rule short-circuits FindFirstMatch,
+        # even though the older allow rule has a newer timestamp.
+        self.assertEqual(
+            controller.app_permission_state("/usr/lib/firefox/firefox"),
+            "blocked",
+        )
+
+    def test_master_allow_disables_conflicting_deny_and_returns_undo_snapshot(self):
+        rules = [
+            self._app_rule("allow-firefox", ACTION_ALLOW, 200),
+            self._app_rule("deny-firefox", ACTION_DENY, 100),
+        ]
+        controller = self._make_controller(rules)
+        self.assertEqual(
+            controller.app_permission_state("/usr/lib/firefox/firefox"),
+            "blocked",
+        )
+        result = self._wait_async(
+            lambda cb: controller.set_app_permission_async(
+                "/usr/lib/firefox/firefox", "allowed", cb
+            )
+        )
+        self.assertTrue(result.ok, result.error)
+        previous = getattr(result, "previous_rules", None)
+        self.assertIsNotNone(previous)
+        self.assertEqual(
+            sorted((r.name, r.action, r.enabled) for r in previous),
+            [
+                ("allow-firefox", ACTION_ALLOW, True),
+                ("deny-firefox", ACTION_DENY, True),
+            ],
+        )
+        current = {r.name: r for r in self.service.get_rules()}
+        self.assertTrue(current["allow-firefox"].enabled)
+        self.assertEqual(current["allow-firefox"].action, ACTION_ALLOW)
+        self.assertFalse(current["deny-firefox"].enabled)
+        self.assertEqual(
+            controller.app_permission_state("/usr/lib/firefox/firefox"),
+            "allowed",
+        )
+        # Undoing restores the conflicting deny rule too.
+        for old_rule in previous:
+            self.service.restore_rule(old_rule)
+        controller._refresh_rules()
+        self.assertEqual(
+            controller.app_permission_state("/usr/lib/firefox/firefox"),
+            "blocked",
+        )
+
+
+    def test_compound_app_rule_is_not_a_whole_app_master_permission(self):
+        path = "/usr/lib/firefox/firefox"
+        compound = make_list_rule(
+            [
+                make_rule(
+                    RULE_TYPE_SIMPLE, OPERAND_PROCESS_PATH, path
+                ),
+                make_rule(RULE_TYPE_SIMPLE, OPERAND_USER_ID, "1000"),
+            ],
+            name="firefox-user-1000",
+            action=ACTION_ALLOW,
+            created=10,
+        )
+        compound.description = "Firefox for one user"
+        controller = self._make_controller([compound])
+        # The compound rule still exists, but the master control only reflects
+        # whole-app permissions and must not claim or rewrite it.
+        self.assertEqual(controller._app_only_rules(path), [])
+        self.assertEqual(controller.app_permission_state(path), "waiting")
+        result = self._wait_async(
+            lambda cb: controller.set_app_permission_async(
+                path, "blocked", cb
+            )
+        )
+        self.assertTrue(result.ok, result.error)
+        previous = getattr(result, "previous_rules", None)
+        self.assertEqual(previous, [])
+        by_name = {r.name: r for r in self.service.get_rules()}
+        self.assertEqual(by_name["firefox-user-1000"].action, ACTION_ALLOW)
+        self.assertTrue(by_name["firefox-user-1000"].enabled)
+        self.assertEqual(len(by_name), 2)
+        new_rule = by_name[result.rule.name]
+        self.assertEqual(new_rule.action, ACTION_DENY)
+        self.assertTrue(new_rule.enabled)
+        self.assertEqual(controller.app_permission_state(path), "blocked")
+
+
+class LookupHelperAutoAllowTests(unittest.TestCase):
+    """Gatekeeper's own WHOIS/PTR helpers get ordinary visible allow rules."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.bridge = CoreBridge()
+
+    def _make_controller(self, rules=None, whois_enabled=True):
+        self.service = FakeService(rules or [], self.bridge)
+        settings = QSettings(
+            os.path.join(self.tempdir.name, "gatekeeper.ini"),
+            QSettings.IniFormat,
+        )
+        controller = GatekeeperController(
+            self.service,
+            self.bridge,
+            "unix:///tmp/gatekeeper-lookup-helper-test.sock",
+            settings=settings,
+            whois_enabled=whois_enabled,
+            sample_interval=10.0,
+        )
+        self.addCleanup(controller.shutdown)
+        controller.worker.resolver.enabled = bool(whois_enabled)
+        controller._refresh_rules()
+        return controller
+
+    def _pump_until(self, predicate, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            self.app.processEvents()
+            if predicate():
+                return
+            time.sleep(0.005)
+        self.app.processEvents()
+        self.assertTrue(predicate(), "condition not met before timeout")
+
+    @staticmethod
+    def _which(name):
+        return {"whois": "/usr/bin/whois", "getent": "/usr/bin/getent"}.get(name)
+
+    def test_disabled_resolver_creates_no_lookup_rules(self):
+        controller = self._make_controller(whois_enabled=False)
+        with mock.patch(
+            "gatekeeper.gui.controller.shutil.which", side_effect=self._which
+        ):
+            controller._ensure_lookup_helpers_async()
+            self._pump_until(lambda: not controller._lookup_helpers_inflight)
+        self.assertEqual(self.service.get_rules(), [])
+        self.assertEqual(self.service.add_calls, 0)
+
+    def test_adds_visible_always_allow_rules_once(self):
+        controller = self._make_controller()
+        with mock.patch(
+            "gatekeeper.gui.controller.shutil.which", side_effect=self._which
+        ):
+            controller._ensure_lookup_helpers_async()
+            self._pump_until(lambda: len(self.service.get_rules()) == 2)
+            self._pump_until(lambda: len(controller.rules) == 2)
+            rules = controller.rules
+            by_path = {}
+            for rule in rules:
+                self.assertEqual(rule.action, ACTION_ALLOW)
+                self.assertEqual(rule.duration, DURATION_ALWAYS)
+                self.assertTrue(rule.enabled)
+                ops = list(rules_mod.flatten_operators(rule.operator))
+                self.assertEqual(len(ops), 1)
+                self.assertEqual(ops[0].type, RULE_TYPE_SIMPLE)
+                self.assertEqual(ops[0].operand, OPERAND_PROCESS_PATH)
+                self.assertIn("Gatekeeper can look up", rule.description)
+                by_path[ops[0].data] = rule
+            self.assertEqual(
+                sorted(by_path), ["/usr/bin/getent", "/usr/bin/whois"]
+            )
+            self.assertEqual(rule_names := sorted(r.name for r in rules), sorted({r.name for r in rules}))
+            self.assertEqual(len(rule_names), 2)
+            self.assertEqual(self.service.add_calls, 2)
+
+            # Calling again (for example after a reconnect) is idempotent.
+            controller._ensure_lookup_helpers_async()
+            self._pump_until(lambda: not controller._lookup_helpers_inflight)
+            self.app.processEvents()
+            time.sleep(0.05)
+            self.app.processEvents()
+            self.assertEqual(len(self.service.get_rules()), 2)
+            self.assertEqual(self.service.add_calls, 2)
+
+    def test_existing_helper_permission_is_not_overridden(self):
+        existing = make_rule(
+            RULE_TYPE_SIMPLE,
+            OPERAND_PROCESS_PATH,
+            "/usr/bin/whois",
+            name="my-whois-deny",
+            action=ACTION_DENY,
+        )
+        existing.description = "User blocked whois"
+        controller = self._make_controller(rules=[existing])
+        with mock.patch(
+            "gatekeeper.gui.controller.shutil.which", side_effect=self._which
+        ):
+            controller._ensure_lookup_helpers_async()
+            self._pump_until(lambda: len(self.service.get_rules()) == 2)
+            self._pump_until(lambda: len(controller.rules) == 2)
+        by_path = {
+            op.data: rule
+            for rule in controller.rules
+            for op in rules_mod.flatten_operators(rule.operator)
+            if op.operand == OPERAND_PROCESS_PATH
+        }
+        self.assertEqual(by_path["/usr/bin/whois"].name, "my-whois-deny")
+        self.assertEqual(by_path["/usr/bin/whois"].action, ACTION_DENY)
+        self.assertEqual(by_path["/usr/bin/getent"].action, ACTION_ALLOW)
+        self.assertEqual(self.service.add_calls, 1)
+
+
+    def test_helper_creation_retries_once_after_failure(self):
+        controller = self._make_controller()
+        original_add = self.service.add_rule
+        attempts = []
+
+        def flaky_add(rule):
+            attempts.append(rule.name)
+            if len(attempts) <= 2:
+                return OperationResult(False, "daemon reconnecting")
+            return original_add(rule)
+
+        self.service.add_rule = flaky_add
+        with mock.patch(
+            "gatekeeper.gui.controller.shutil.which", side_effect=self._which
+        ):
+            controller._ensure_lookup_helpers_async()
+            self._pump_until(
+                lambda: len(self.service.get_rules()) == 2
+                and not controller._lookup_helpers_inflight,
+                timeout=5.0,
+            )
+            self._pump_until(lambda: len(controller.rules) == 2, timeout=5.0)
+        self.assertEqual(len(attempts), 4)
+        self.assertEqual(len(self.service.get_rules()), 2)
+        self.assertFalse(controller._lookup_helpers_failed)
+
+    def test_helper_creation_replays_event_that_arrives_while_inflight(self):
+        controller = self._make_controller()
+        original_add = self.service.add_rule
+        started = threading.Event()
+        release = threading.Event()
+        attempts = []
+
+        def blocking_add(rule):
+            attempts.append(rule.name)
+            if len(attempts) == 1:
+                started.set()
+                release.wait(3.0)
+            if len(attempts) <= 2:
+                return OperationResult(False, "daemon reconnecting")
+            return original_add(rule)
+
+        self.service.add_rule = blocking_add
+        with mock.patch(
+            "gatekeeper.gui.controller.shutil.which", side_effect=self._which
+        ):
+            controller._ensure_lookup_helpers_async()
+            self.assertTrue(started.wait(2.0))
+            # A reconnect/subscribe event arrives while the add is in flight.
+            controller._ensure_lookup_helpers_async()
+            self.assertTrue(controller._lookup_helpers_retry)
+            release.set()
+            self._pump_until(
+                lambda: len(self.service.get_rules()) == 2
+                and not controller._lookup_helpers_inflight,
+                timeout=5.0,
+            )
+            self._pump_until(lambda: len(controller.rules) == 2, timeout=5.0)
+        self.assertEqual(len(attempts), 4)
+        self.assertEqual(len(self.service.get_rules()), 2)
+        self.assertFalse(controller._lookup_helpers_retry)
 
 
 if __name__ == "__main__":

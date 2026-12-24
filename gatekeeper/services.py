@@ -8,6 +8,7 @@ box removes the permission again.
 
 from __future__ import annotations
 
+import re
 import time
 from dataclasses import dataclass
 
@@ -370,11 +371,21 @@ def build_service_block_rule(
 
 
 def rule_matches_service(rule, service) -> bool:
-    """True when *rule* is this preset's global destination block rule."""
+    """True when *rule* is this preset's global destination block rule.
+
+    Requires the generated preset name shape (``block-major-<key>`` or
+    ``block-linux-<key>``, optionally with a numeric duplicate suffix) in
+    addition to the exact operator signature, so unrelated user/imported rules
+    that happen to share the same operand data are never deleted or rewritten
+    by a Settings checkbox.
+    """
     try:
         if rule.action != ACTION_DENY or rule.duration != DURATION_ALWAYS:
             return False
         if app_identifier_for_rule(rule):
+            return False
+        base_name = service_rule_base_name(service)
+        if not re.fullmatch(re.escape(base_name) + r"(?:-[0-9]+)?", str(rule.name or "")):
             return False
         ops = flatten_operators(rule.operator)
         if len(ops) != 1:

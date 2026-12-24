@@ -6,7 +6,7 @@
 
 ![Gatekeeper Activity view](docs/screenshots/activity.png)
 
-> **151 automated tests passing** · Python 3 · PyQt5 · gRPC · OpenSnitch 1.6.9 protocol
+> **212 automated tests passing** · Python 3 · PyQt5 · gRPC · OpenSnitch 1.6.9 protocol
 > Built to run on KDE/X11 today, with a TUI companion (`netwatch`) and staged cutover/rollback tooling.
 
 ---
@@ -63,7 +63,7 @@ The result is a firewall that feels less like a packet inspector and more like a
 
 ## What it does
 
-- **Activity** — live sending/receiving connections with app identity, plain-English destinations (async WHOIS + PTR + port purpose), live per-connection **↑/↓ TX/RX speeds**, search/filter, and a pinned **Waiting for you** queue.
+- **Activity** — live sending/receiving connections with app identity, plain-English destinations (async WHOIS + PTR + port purpose), live per-connection **↑/↓ TX/RX speeds**, search/filter, and a pinned **Waiting for you** queue. Gatekeeper's own `whois`/`getent` lookup helpers are auto-enabled through ordinary visible **Always allow** permissions, so enrichment never interrupts you with prompts.
 - **Frozen pending decisions** — `AskRule` waits on a `threading.Event` with **no timeout**. Repeated retries from the same app/destination are grouped ("Firefox has tried 4 times — still waiting") while every frozen RPC is accounted for. If the app gives up, the request moves to **No longer waiting** without creating or deleting anything.
 - **Prompt cards** — **Allow once**, **Always allow**, **Block**, **Decide later** (parks the request collapsed, never hides it), expandable scope choices (whole app, exact site, site + subdomains, exact address/port/protocol), session-only blocking, elapsed wait time, safety copy, and remote-access warnings. No default autofocus action.
 - **Red `!` everywhere** — tray icon overlay, tooltip ("1 decision waiting"), window title, Activity banner/queue, `QApplication.alert()` taskbar urgency, and a critical KDE notification pointer. Keep running in the tray when closing the window; quitting with pending requests warns clearly.
@@ -90,7 +90,7 @@ The result is a firewall that feels less like a packet inspector and more like a
 ## Requirements
 
 - Linux (developed and tested on Debian 13 / MX Linux with KDE / X11)
-- Python 3 with PyQt5 (`python3-pyqt5`)
+- Python 3.11+ with PyQt5 (`python3-pyqt5`); the launchers use `python3 -P` so modules in the current directory cannot shadow Gatekeeper
 - `python3-grpcio`, `python3-protobuf`
 - OpenSnitch 1.6.9 daemon + protobuf definitions (`opensnitch`, `python3-opensnitch-ui` for `opensnitch.proto`)
 - `whois` for owner lookups

@@ -388,11 +388,14 @@ class MainWindow(QtWidgets.QMainWindow):
             tip = "Not connected to OpenSnitch's protection service. Click for details."
             sidebar_text = "Protection off — not connected"
             sidebar_obj = "DangerLabel"
-        self.protection_pill.setText(text)
-        self.protection_pill.setObjectName(obj)
-        self.protection_pill.setToolTip(tip)
-        self.protection_pill.style().unpolish(self.protection_pill)
-        self.protection_pill.style().polish(self.protection_pill)
+        if self.protection_pill.text() != text:
+            self.protection_pill.setText(text)
+        if self.protection_pill.objectName() != obj:
+            self.protection_pill.setObjectName(obj)
+            self.protection_pill.style().unpolish(self.protection_pill)
+            self.protection_pill.style().polish(self.protection_pill)
+        if self.protection_pill.toolTip() != tip:
+            self.protection_pill.setToolTip(tip)
         if state == "protected":
             self.bypass_btn.setChecked(False)
             self.bypass_btn.setText("Bypass Gatekeeper")
@@ -402,10 +405,12 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             self.bypass_btn.setChecked(False)
             self.bypass_btn.setText("Bypass Gatekeeper")
-        self.sidebar_status.setText(sidebar_text)
-        self.sidebar_status.setObjectName(sidebar_obj)
-        self.sidebar_status.style().unpolish(self.sidebar_status)
-        self.sidebar_status.style().polish(self.sidebar_status)
+        if self.sidebar_status.text() != sidebar_text:
+            self.sidebar_status.setText(sidebar_text)
+        if self.sidebar_status.objectName() != sidebar_obj:
+            self.sidebar_status.setObjectName(sidebar_obj)
+            self.sidebar_status.style().unpolish(self.sidebar_status)
+            self.sidebar_status.style().polish(self.sidebar_status)
         version_getter = getattr(self.controller, "daemon_version", None)
         try:
             version = str(version_getter() or "").strip() if callable(version_getter) else ""
@@ -423,10 +428,12 @@ class MainWindow(QtWidgets.QMainWindow):
             dot_color = "gray"
             daemon_text = "Not connected"
         if hasattr(self, "sidebar_dot"):
-            pix = icons.status_dot_pixmap(dot_color, 10)
-            if pix is not None and not pix.isNull():
-                self.sidebar_dot.setPixmap(pix)
-        if hasattr(self, "sidebar_daemon"):
+            if getattr(self, "_last_dot_color", None) != dot_color:
+                pix = icons.status_dot_pixmap(dot_color, 10)
+                if pix is not None and not pix.isNull():
+                    self.sidebar_dot.setPixmap(pix)
+                self._last_dot_color = dot_color
+        if hasattr(self, "sidebar_daemon") and self.sidebar_daemon.text() != daemon_text:
             self.sidebar_daemon.setText(daemon_text)
         self._sync_bypass_controls()
         self._refresh_tray_and_title()
@@ -528,9 +535,23 @@ class MainWindow(QtWidgets.QMainWindow):
             return
 
         # Only release requests that were already waiting when the user asked
-        # for bypass. Requests arriving during the async switch are left alone.
+        # for bypass, and only from the node whose interception we are
+        # disabling. Requests arriving during the async switch are left alone.
+        try:
+            primary_peer = self.controller.service.primary_peer()
+        except Exception:
+            primary_peer = None
         snapshot: dict = {}
+        other_peer_groups: set = set()
         for group in self.controller.pending_groups():
+            rep = getattr(group, "representative", None)
+            peer = getattr(rep, "peer", None) if rep is not None else None
+            if primary_peer is not None and peer is not None and peer != primary_peer:
+                # Requests from another protection node are not governed by
+                # this node's interception switch; leave them untouched and
+                # don't report them as newly arrived below.
+                other_peer_groups.add(group.group_key)
+                continue
             raw_tokens = getattr(group, "tokens", None) or []
             try:
                 tokens = tuple(sorted({int(t) for t in raw_tokens}))
@@ -571,16 +592,32 @@ class MainWindow(QtWidgets.QMainWindow):
                     if not tokens:
                         continue
                     try:
-                        result = self.controller.resolve_pending(
-                            tokens, "allow", DURATION_ONCE, scope="app"
-                        )
+                        try:
+                            result = self.controller.resolve_pending(
+                                tokens,
+                                "allow",
+                                DURATION_ONCE,
+                                scope="app",
+                                ignore_stale=True,
+                            )
+                        except TypeError:
+                            # Compatibility with lightweight controller
+                            # stand-ins that don't accept ignore_stale.
+                            result = self.controller.resolve_pending(
+                                tokens,
+                                "allow",
+                                DURATION_ONCE,
+                                scope="app",
+                            )
                     except Exception as exc:
                         result = None
                         err = str(exc)
                     else:
                         err = getattr(result, "error", None)
                     if result is not None and getattr(result, "ok", False):
-                        released += len(tokens)
+                        released += int(
+                            getattr(result, "resolved_tokens", len(tokens))
+                        )
                     else:
                         failed += len(tokens)
                         if err:
@@ -590,6 +627,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 # deliberately left waiting for an explicit decision.
                 new_waiting = 0
                 for group in self.controller.pending_groups():
+                    if group.group_key in other_peer_groups:
+                        continue
                     try:
                         current_tokens = {
                             int(t)
@@ -806,6 +845,11 @@ class MainWindow(QtWidgets.QMainWindow):
         groups = self._pending_groups_count
         state = self._protection_state()
         protected = state == "protected"
+        sig = (groups, state)
+        if getattr(self, "_tray_sig", None) == sig:
+            self._sync_bypass_controls()
+            return
+        self._tray_sig = sig
         icon = icons.tray_icon(groups, protected=protected)
         if state == "protected":
             status_text = "Protection is on"
@@ -1010,6 +1054,25 @@ class MainWindow(QtWidgets.QMainWindow):
                                 self._notification_generations.get(group_key)
                                 == generation
                             )
+                        # notify-send started but exited without printing a
+                        # notification id (no notification daemon/D-Bus, etc).
+                        # Fall back to the tray instead of silently dropping it.
+                        try:
+                            if proc.poll() is None:
+                                proc.wait(timeout=1)
+                        except Exception:
+                            try:
+                                proc.terminate()
+                            except Exception:
+                                pass
+                        if is_current:
+                            try:
+                                self.notification_spawn_failed.emit(
+                                    group_key, generation, (title, body)
+                                )
+                            except RuntimeError:
+                                pass
+                        return
                     action = ""
                     if proc.stdout is not None:
                         for line in proc.stdout:
@@ -1081,6 +1144,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_notification_closed(self, group_key, generation, had_action) -> None:
         if group_key != _SUMMARY_NOTIFICATION_KEY:
+            with self._notification_lock:
+                if self._notification_generations.get(group_key) == generation:
+                    self._notification_generations.pop(group_key, None)
+                    self._active_notifications.pop(group_key, None)
             return
         with self._notification_lock:
             if self._notification_generations.get(group_key) != generation:

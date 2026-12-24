@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import re
 import shlex
 from typing import Sequence
@@ -413,6 +414,12 @@ _ELECTRON_VALUE_OPTIONS = frozenset(
 
 
 def _package_json_name(path: str) -> str:
+    try:
+        st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > 1_000_000:
+            return ""
+    except OSError:
+        return ""
     try:
         with open(path, "r", encoding="utf-8-sig", errors="replace") as fh:
             data = json.load(fh)

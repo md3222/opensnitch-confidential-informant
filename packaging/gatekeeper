@@ -1,2 +1,2 @@
 #!/bin/sh
-exec /usr/bin/python3 -m gatekeeper "$@"
+exec /usr/bin/python3 -P -m gatekeeper "$@"

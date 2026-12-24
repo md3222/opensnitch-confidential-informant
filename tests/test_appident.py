@@ -421,6 +421,67 @@ class NetwatchAttributionTests(unittest.TestCase):
         )
         self.assertEqual(with_known_host.dst_host, "example.com")
 
+    def test_ipv6_live_connection_fields_use_tcp6_for_matching(self):
+        from types import SimpleNamespace
+        from gatekeeper.rules import (
+            SCOPE_ENDPOINT,
+            build_rule,
+            rule_matches_fields,
+        )
+
+        worker = nm.NetwatchWorker(lambda _s: None, whois_enabled=False)
+        dest = nm.DestinationInfo(
+            host="2001:db8::1",
+            category="public",
+            category_label="",
+            whois_state="disabled",
+            plain="IPv6 test destination",
+        )
+        conn = nc.Conn(
+            "tcp",
+            "ESTAB",
+            nc.Endpoint("2001:db8::2", "51000"),
+            nc.Endpoint("2001:db8::1", "443"),
+            "firefox(123)",
+        )
+        details = {
+            "pid": 123,
+            "comm": "firefox",
+            "exe": "/usr/lib/firefox/firefox",
+            "cmdline": ["/usr/lib/firefox/firefox"],
+            "command": "/usr/lib/firefox/firefox",
+            "user": "matt",
+            "uid": 1000,
+        }
+        with mock.patch.object(
+            worker.resolver, "lookup", return_value=dest
+        ), mock.patch.object(
+            nc, "proc_details_for_label", return_value=details
+        ):
+            snap = worker._build_snapshot(
+                {"outbound": [conn], "in_est": [], "other": [], "in_listen": []},
+                now=100.0,
+            )
+        view = snap.connections[0]
+        self.assertEqual(view.fields["protocol"], "tcp6")
+        self.assertEqual(view.fields["dst_ip"], "2001:db8::1")
+        connection = SimpleNamespace(
+            protocol="tcp",
+            dst_ip="2001:db8::1",
+            dst_host="",
+            dst_port=443,
+            process_path="/usr/lib/firefox/firefox",
+            process_args=[],
+            process_id=123,
+        )
+        rule = build_rule(
+            connection,
+            "allow",
+            "always",
+            scope=SCOPE_ENDPOINT,
+        )
+        self.assertIs(rule_matches_fields(rule, view.fields), True)
+
     def test_reciprocal_loopback_tcp_pair_is_deduplicated(self):
         worker = nm.NetwatchWorker(lambda _s: None, whois_enabled=False)
         client = nc.Conn(

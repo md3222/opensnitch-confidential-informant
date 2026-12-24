@@ -7,6 +7,7 @@ generated and never offered in the UI.
 
 from __future__ import annotations
 
+import functools
 import ipaddress
 import re
 import time
@@ -209,6 +210,25 @@ def app_identifier_for_rule(rule) -> str:
     return ""
 
 
+def is_app_wide_rule(rule) -> bool:
+    """True for rules that grant/block one app as a whole by path/command.
+
+    Compound rules (for example process.path + user.id) and destination-scoped
+    rules are deliberately excluded: the Apps master control must not edit,
+    disable, or claim to represent permissions restricted to one user or site.
+    """
+    try:
+        ops = list(flatten_operators(rule.operator))
+    except Exception:
+        return False
+    if len(ops) != 1:
+        return False
+    op = ops[0]
+    if op.operand not in (OPERAND_PROCESS_PATH, OPERAND_PROCESS_COMMAND):
+        return False
+    return op.type in (RULE_TYPE_SIMPLE, RULE_TYPE_REGEXP)
+
+
 DESTINATION_OPERANDS = {
     OPERAND_DEST_HOST,
     OPERAND_DEST_IP,
@@ -398,6 +418,7 @@ _psl_exception: frozenset[str] = frozenset()
 _libpsl_checked = False
 _libpsl = None
 _libpsl_ctx = None
+_libpsl_is_public = None
 
 
 def _load_system_psl() -> None:
@@ -423,7 +444,7 @@ def _load_system_psl() -> None:
                         wildcard.add(line[2:])
                     else:
                         exact.add(line)
-        except OSError:
+        except (OSError, UnicodeDecodeError, ValueError):
             continue
         if exact or wildcard or exception:
             break
@@ -462,30 +483,45 @@ def _registrable_from_psl_file(host: str) -> str | None:
     return ".".join(labels[-(best + 1) :])
 
 
-def _registrable_from_libpsl(host: str) -> str | None:
-    global _libpsl_checked, _libpsl, _libpsl_ctx
-    if not _libpsl_checked:
-        _libpsl_checked = True
-        try:
-            import ctypes
-            import ctypes.util
+def _init_libpsl() -> None:
+    global _libpsl_checked, _libpsl, _libpsl_ctx, _libpsl_is_public
+    if _libpsl_checked:
+        return
+    _libpsl_checked = True
+    try:
+        import ctypes
+        import ctypes.util
 
-            library = ctypes.util.find_library("psl")
-            if library:
-                lib = ctypes.CDLL(library)
-                lib.psl_builtin.restype = ctypes.c_void_p
-                lib.psl_registrable_domain.argtypes = [
+        library = ctypes.util.find_library("psl")
+        if library:
+            lib = ctypes.CDLL(library)
+            lib.psl_builtin.restype = ctypes.c_void_p
+            lib.psl_registrable_domain.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+            ]
+            lib.psl_registrable_domain.restype = ctypes.c_char_p
+            is_public = None
+            if hasattr(lib, "psl_is_public_suffix"):
+                lib.psl_is_public_suffix.argtypes = [
                     ctypes.c_void_p,
                     ctypes.c_char_p,
                 ]
-                lib.psl_registrable_domain.restype = ctypes.c_char_p
-                ctx = lib.psl_builtin()
-                if ctx:
-                    _libpsl = lib
-                    _libpsl_ctx = ctx
-        except Exception:
-            _libpsl = None
-            _libpsl_ctx = None
+                lib.psl_is_public_suffix.restype = ctypes.c_int
+                is_public = lib.psl_is_public_suffix
+            ctx = lib.psl_builtin()
+            if ctx:
+                _libpsl = lib
+                _libpsl_ctx = ctx
+                _libpsl_is_public = is_public
+    except Exception:
+        _libpsl = None
+        _libpsl_ctx = None
+        _libpsl_is_public = None
+
+
+def _registrable_from_libpsl(host: str) -> str | None:
+    _init_libpsl()
     if _libpsl is None or _libpsl_ctx is None:
         return None
     try:
@@ -500,6 +536,22 @@ def _registrable_from_libpsl(host: str) -> str | None:
     return None
 
 
+def _libpsl_public_suffix(host: str) -> bool | None:
+    """Ask libpsl whether *host* itself is a public suffix (None if absent)."""
+    _init_libpsl()
+    if _libpsl_is_public is None or _libpsl_ctx is None:
+        return None
+    try:
+        result = int(
+            _libpsl_is_public(_libpsl_ctx, host.encode("utf-8"))
+        )
+    except Exception:
+        return None
+    if result < 0:
+        return None
+    return bool(result)
+
+
 def _is_shared_hosting_suffix(host: str) -> bool:
     for suffix in _SHARED_HOSTING_SUFFIXES:
         if host == suffix or host.endswith("." + suffix):
@@ -508,6 +560,46 @@ def _is_shared_hosting_suffix(host: str) -> bool:
     # Blogger uses country-specific private suffixes such as blogspot.co.uk,
     # blogspot.de, blogspot.com.br, ...; every tenant gets its own subdomain.
     if len(labels) >= 3 and "blogspot" in labels[1:]:
+        return True
+    return False
+
+
+def _is_public_suffix(host: str) -> bool:
+    """True when *host* is itself a public suffix rather than a registrable domain."""
+    host = normalize_domain(host)
+    if not host:
+        return False
+    labels = [label for label in host.split(".") if label]
+    if len(labels) <= 1:
+        return True
+    if host in _KNOWN_PUBLIC_SECOND_LEVEL_SUFFIXES:
+        return True
+    if host in _SHARED_HOSTING_SUFFIXES:
+        return True
+    _load_system_psl()
+    # PSL exception rules (e.g. !city.kawasaki.jp) are registrable domains,
+    # never public suffixes.
+    if host in _psl_exception:
+        return False
+    if host in _psl_exact or host in _psl_wildcard:
+        return True
+    # A wildcard rule *.base makes exactly one extra label below base (for
+    # example foo.ck under *.ck) a public suffix too.
+    host_dots = len(labels) - 1
+    for base in _psl_wildcard:
+        if host.endswith("." + base) and host_dots == base.count(".") + 1:
+            return True
+    # When the system PSL file is unavailable, libpsl still carries the
+    # complete built-in list (including wildcard and exception rules).
+    libpsl_result = _libpsl_public_suffix(host)
+    if libpsl_result is not None:
+        return libpsl_result
+    tld = labels[-1]
+    if (
+        len(labels) == 2
+        and (len(tld) == 2 or tld.startswith("xn--"))
+        and labels[-2] in _COMMON_SECOND_LEVEL
+    ):
         return True
     return False
 
@@ -549,6 +641,11 @@ def base_domain(host: str) -> str:
         if _is_shared_hosting_suffix(psl_base):
             return host
         return psl_base
+    # libpsl returns no registrable domain when the host itself is a public
+    # suffix (for example foo.kawasaki.jp under *.kawasaki.jp).  Never fall
+    # back to wildcarding its parent in that case.
+    if _libpsl_public_suffix(host):
+        return host
     return _base_domain_fallback(host, labels)
 
 
@@ -674,7 +771,11 @@ def rule_description(rule) -> str:
 
 
 def normalize_protocol(value: object) -> str:
-    """Normalise IP-family protocol names the GUI and daemon exchange."""
+    """Normalise IP-family protocol names for display/pending matching.
+
+    Rule evaluation must NOT use this: OpenSnitch compares the daemon's exact
+    ``tcp`` / ``udp`` / ``tcp6`` / ``udp6`` protocol token.
+    """
     proto = str(value or "").strip().lower()
     if proto == "tcp6":
         return "tcp"
@@ -683,10 +784,288 @@ def normalize_protocol(value: object) -> str:
     return proto
 
 
-def _regex_search(pattern: object, value: str) -> bool:
+_REGEX_UNSUPPORTED_RE = re.compile(r"\\[1-9]|\(\?[=!<]")
+_REGEX_MAX_PATTERN = 1024
+_REGEX_MAX_VALUE = 4096
+
+
+def _regex_unsafe_repetition(pattern: str) -> bool:
+    """Detect repeated groups whose bodies are ambiguous/quantified.
+
+    Catches both classic shapes such as ``(a+)+`` and overlapping
+    alternations under repetition such as ``(a|aa)+`` or ``((a|aa))+``.
+    Character classes and escapes are skipped so literal punctuation does not
+    trigger false positives.
+    """
+    stack: list[dict] = []
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == "\\":
+            i += 2
+            continue
+        if ch == "[":
+            j = i + 1
+            if j < n and pattern[j] in "^]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                if pattern[j] == "\\":
+                    j += 1
+                j += 1
+            i = j + 1
+            continue
+        if ch == "(":
+            stack.append({"alt": False, "quant": False})
+            i += 1
+            # Skip group prefixes such as (?:, (?P<name>, etc.  Lookaheads
+            # are already rejected by _REGEX_UNSUPPORTED_RE.
+            if i < n and pattern[i] == "?":
+                i += 1
+                if i < n and pattern[i] == "P":
+                    i += 1
+                if i < n and pattern[i] == "<":
+                    i += 1
+                    while i < n and pattern[i] not in ">:":
+                        i += 1
+                    if i < n:
+                        i += 1
+                elif i < n and pattern[i] in ":=!":
+                    i += 1
+            continue
+        if ch == ")":
+            if not stack:
+                i += 1
+                continue
+            info = stack.pop()
+            j = i + 1
+            while j < n and pattern[j] in " \t":
+                j += 1
+            repeated = j < n and pattern[j] in "*+?{"
+            if repeated and (info["alt"] or info["quant"]):
+                return True
+            if stack:
+                if info["alt"] or repeated:
+                    stack[-1]["alt"] = stack[-1]["alt"] or info["alt"]
+                if info["quant"] or repeated:
+                    stack[-1]["quant"] = True
+            i += 1
+            continue
+        if ch == "|":
+            if stack:
+                stack[-1]["alt"] = True
+            i += 1
+            continue
+        if ch in "*+?{":
+            if stack:
+                stack[-1]["quant"] = True
+            i += 1
+            continue
+        i += 1
+    return False
+
+
+_REGEX_QUANT_RE = re.compile(r"\{(\d*)(,?)(\d*)\}")
+
+
+def _regex_escape_descriptor(esc: str):
+    if esc in "bBAZ":
+        return None  # zero-width assertion
+    if esc in "dws":
+        return ("cat", {"d": "digit", "w": "word", "s": "space"}[esc])
+    if esc in "DWS":
+        return ("any",)
+    if esc == "n":
+        return ("chars", frozenset({"\n"}))
+    if esc == "t":
+        return ("chars", frozenset({"\t"}))
+    if esc == "r":
+        return ("chars", frozenset({"\r"}))
+    return ("chars", frozenset({esc.casefold()}))
+
+
+def _regex_descriptors_overlap(left, right) -> bool:
+    if left is None or right is None:
+        return False
+    if left[0] == "any" or right[0] == "any":
+        return True
+    if left[0] == "chars" and right[0] == "chars":
+        return bool(left[1] & right[1])
+    if left[0] == "cat" and right[0] == "cat":
+        if left[1] == right[1]:
+            return True
+        return {left[1], right[1]} == {"digit", "word"}
+    cat = left[1] if left[0] == "cat" else right[1]
+    chars = right[1] if left[0] == "cat" else left[1]
+    for char in chars:
+        if cat == "digit" and char.isdigit():
+            return True
+        if cat == "word" and (char.isalnum() or char == "_"):
+            return True
+        if cat == "space" and char.isspace():
+            return True
+    return False
+
+
+def _regex_chain_repetition(pattern: str) -> bool:
+    r"""Reject adjacent unbounded quantifiers over overlapping atoms.
+
+    ``^a*a*a*a*b$`` (and similar ``\w+\w+`` / ``.*.*`` shapes) makes Python's
+    backtracking engine exponential even though no repeated group is present.
+    """
+    i = 0
+    n = len(pattern)
+    prev = None  # descriptor of the immediately preceding expanding atom
+    while i < n:
+        ch = pattern[i]
+        atom = None
+        if ch == "\\":
+            if i + 1 >= n:
+                break
+            atom = _regex_escape_descriptor(pattern[i + 1])
+            i += 2
+        elif ch == "[":
+            j = i + 1
+            if j < n and pattern[j] in "^]":
+                j += 1
+            while j < n and pattern[j] != "]":
+                if pattern[j] == "\\":
+                    j += 1
+                j += 1
+            i = min(n, j + 1)
+            atom = ("any",)
+        elif ch == "(":
+            depth = 1
+            j = i + 1
+            if j < n and pattern[j] == "?":
+                j += 1
+                if j < n and pattern[j] == ":":
+                    j += 1
+                elif j < n and pattern[j] == "P":
+                    while j < n and pattern[j] != ">":
+                        j += 1
+                    if j < n:
+                        j += 1
+                elif j < n and pattern[j] == "<":
+                    while j < n and pattern[j] not in ">:":
+                        j += 1
+                    if j < n:
+                        j += 1
+            while j < n and depth > 0:
+                c = pattern[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == "[":
+                    j += 1
+                    if j < n and pattern[j] in "^]":
+                        j += 1
+                    while j < n and pattern[j] != "]":
+                        if pattern[j] == "\\":
+                            j += 1
+                        j += 1
+                    j += 1
+                    continue
+                if c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                j += 1
+            i = j
+            atom = ("any",)
+        elif ch in "^$":
+            i += 1
+            continue
+        elif ch == "|":
+            prev = None
+            i += 1
+            continue
+        elif ch in "*+?{":
+            i += 1
+            continue
+        else:
+            if ch == ".":
+                atom = ("any",)
+            else:
+                atom = ("chars", frozenset({ch.casefold()}))
+            i += 1
+
+        if atom is None:
+            continue
+        expanding = False
+        if i < n and pattern[i] in "*+?":
+            q = pattern[i]
+            i += 1
+            if i < n and pattern[i] == "?":
+                i += 1
+            expanding = q in "*+"
+        elif i < n and pattern[i] == "{":
+            match = _REGEX_QUANT_RE.match(pattern, i)
+            if match:
+                low, comma, high = match.groups()
+                if comma:
+                    if high == "":
+                        expanding = True
+                    else:
+                        try:
+                            expanding = int(high) > 1
+                        except ValueError:
+                            pass
+                else:
+                    try:
+                        expanding = int(low or "0") > 1
+                    except ValueError:
+                        pass
+                i = match.end()
+                if i < n and pattern[i] == "?":
+                    i += 1
+        if expanding:
+            if prev is not None and _regex_descriptors_overlap(prev, atom):
+                return True
+            prev = atom
+        else:
+            prev = None
+    return False
+
+
+def _regex_pattern_safe(pattern: str) -> bool:
+    """Reject patterns that can crash Python's backtracking regex engine."""
+    if not pattern or len(pattern) > _REGEX_MAX_PATTERN or "\x00" in pattern:
+        return False
+    if _REGEX_UNSUPPORTED_RE.search(pattern):
+        return False
+    # Repeated quantified/ambiguous groups and chained overlapping unbounded
+    # quantifiers are the classic catastrophic backtracking shapes.
+    if _regex_unsafe_repetition(pattern) or _regex_chain_repetition(pattern):
+        return False
+    return True
+
+
+@functools.lru_cache(maxsize=512)
+def _compiled_regex(pattern: str, sensitive: bool):
+    if not _regex_pattern_safe(pattern):
+        return None
+    flags = 0 if sensitive else re.IGNORECASE
     try:
-        return re.search(str(pattern), value, re.IGNORECASE) is not None
-    except (re.error, TypeError):
+        return re.compile(pattern, flags)
+    except (re.error, RecursionError, OverflowError, ValueError, MemoryError, TypeError):
+        return None
+
+
+def _regex_search(pattern: object, value: str, sensitive: bool = False) -> bool:
+    try:
+        pat = str(pattern)
+        text = str(value)
+    except Exception:
+        return False
+    if len(text) > _REGEX_MAX_VALUE:
+        return False
+    compiled = _compiled_regex(pat, bool(sensitive))
+    if compiled is None:
+        return False
+    try:
+        return compiled.search(text) is not None
+    except (re.error, RecursionError, OverflowError, ValueError, MemoryError, TypeError):
         # Malformed or non-Python (RE2-only) patterns are treated as
         # non-matching instead of crashing status rendering.
         return False
@@ -694,6 +1073,12 @@ def _regex_search(pattern: object, value: str) -> bool:
 
 def _casefold_equal(left: object, right: object) -> bool:
     return str(left).casefold() == str(right).casefold()
+
+
+def _text_equal(left: object, right: object, sensitive: bool = False) -> bool:
+    if sensitive:
+        return str(left) == str(right)
+    return _casefold_equal(left, right)
 
 
 def _normalize_ip_text(value: object) -> str:
@@ -739,14 +1124,17 @@ def rule_matches_fields(rule, fields: Mapping[str, object]) -> bool | None:
         text = text_field(key)
         return _normalize_ip_text(text) if text is not None else None
 
+    def sensitive_of(op) -> bool:
+        return bool(getattr(op, "sensitive", False))
+
     def match_text(value: str | None, op) -> bool | None:
         if value is None:
             return None
         if op.type == RULE_TYPE_REGEXP:
-            return _regex_search(op.data, value)
+            return _regex_search(op.data, value, sensitive_of(op))
         if op.type == RULE_TYPE_NETWORK:
             return None
-        return _casefold_equal(value, op.data)
+        return _text_equal(value, op.data, sensitive_of(op))
 
     def match_ip(value: str | None, op) -> bool | None:
         if value is None:
@@ -756,37 +1144,41 @@ def rule_matches_fields(rule, fields: Mapping[str, object]) -> bool | None:
         ):
             return _network_matches(op.data, value)
         if op.type == RULE_TYPE_REGEXP:
-            return _regex_search(op.data, value)
-        return _casefold_equal(value, _normalize_ip_text(op.data))
+            return _regex_search(op.data, value, sensitive_of(op))
+        return _text_equal(value, _normalize_ip_text(op.data), sensitive_of(op))
 
     def match_port(value: object, op) -> bool | None:
         if value is None or value == "" or value == 0:
             return None
         text = str(value)
         if op.type == RULE_TYPE_REGEXP:
-            return _regex_search(op.data, text)
+            return _regex_search(op.data, text, sensitive_of(op))
         if op.type == RULE_TYPE_NETWORK:
             return None
-        return _casefold_equal(text, op.data)
+        return _text_equal(text, op.data, sensitive_of(op))
 
     def match_network(value: str | None, op) -> bool | None:
         if value is None:
             return None
         if op.type == RULE_TYPE_REGEXP:
-            return _regex_search(op.data, value)
+            return _regex_search(op.data, value, sensitive_of(op))
         return _network_matches(op.data, value)
 
     def match_op(op) -> bool | None:
+        operand = str(getattr(op, "operand", "") or "")
         if op.type == RULE_TYPE_LIST or len(op.list) > 0:
             results = [match_op(child) for child in op.list]
+            # OpenSnitch's listMatch starts with true, so an empty list
+            # matches (it does not act as an ignore/unknown rule).
             if not results:
-                return None
+                return True
             if any(r is False for r in results):
                 return False
             if all(r is True for r in results):
                 return True
             return None
-        operand = op.operand
+        if operand == "true":
+            return True
         if operand == OPERAND_PROCESS_PATH:
             return match_text(text_field("process_path"), op)
         if operand == OPERAND_PROCESS_COMMAND:
@@ -802,22 +1194,23 @@ def rule_matches_fields(rule, fields: Mapping[str, object]) -> bool | None:
             if not value:
                 return None
             if op.type == RULE_TYPE_REGEXP:
-                return _regex_search(op.data, value)
+                return _regex_search(op.data, value, sensitive_of(op))
             if op.type == RULE_TYPE_NETWORK:
                 return _network_matches(op.data, value)
-            return _casefold_equal(value, normalize_domain(str(op.data)))
+            return _text_equal(value, normalize_domain(str(op.data)), sensitive_of(op))
         if operand == OPERAND_DEST_PORT:
             return match_port(fields.get("dst_port"), op)
         if operand == OPERAND_PROTOCOL:
             value = text_field("protocol")
             if value is None:
                 return None
-            value = normalize_protocol(value)
+            raw_value = value.strip().lower()
             if op.type == RULE_TYPE_REGEXP:
-                return _regex_search(op.data, value)
+                return _regex_search(op.data, raw_value, sensitive_of(op))
             if op.type == RULE_TYPE_NETWORK:
                 return None
-            return _casefold_equal(value, normalize_protocol(op.data))
+            # The daemon compares the exact protocol token: tcp6 != tcp.
+            return _text_equal(raw_value, str(op.data).strip().lower(), sensitive_of(op))
         if operand == OPERAND_DEST_NETWORK:
             return match_network(normalized_ip_field("dst_ip"), op)
         if operand == OPERAND_SOURCE_IP:
@@ -828,7 +1221,10 @@ def rule_matches_fields(rule, fields: Mapping[str, object]) -> bool | None:
             return match_network(normalized_ip_field("src_ip"), op)
         return None
 
-    return match_op(rule.operator)
+    try:
+        return match_op(rule.operator)
+    except (RecursionError, Exception):
+        return None
 
 
 def connection_fields(connection, dst_host: str = "", process_path: str = "") -> dict:
@@ -842,11 +1238,14 @@ def connection_fields(connection, dst_host: str = "", process_path: str = "") ->
         port = getattr(getattr(connection, "remote", None), "port", "")
         local_host = getattr(getattr(connection, "local", None), "host", "")
         local_port = getattr(getattr(connection, "local", None), "port", "")
+        dst_ip = _strip_brackets(str(host))
+        src_ip = _strip_brackets(str(local_host))
+        proto = endpoint_protocol(connection.proto, dst_ip, src_ip)
         return {
-            "protocol": str(connection.proto),
-            "src_ip": _strip_brackets(str(local_host)),
+            "protocol": proto,
+            "src_ip": src_ip,
             "src_port": _to_int(local_port),
-            "dst_ip": _strip_brackets(str(host)),
+            "dst_ip": dst_ip,
             "dst_host": dst_host,
             "dst_port": _to_int(port),
             "user_id": None,
@@ -855,17 +1254,23 @@ def connection_fields(connection, dst_host: str = "", process_path: str = "") ->
             "process_command": "",
         }
     if hasattr(connection, "dst_ip") and hasattr(connection, "process_path"):
+        src_ip = _strip_brackets(str(getattr(connection, "src_ip", "") or ""))
+        dst_ip = _strip_brackets(str(connection.dst_ip or ""))
         return {
-            "protocol": str(connection.protocol),
-            "src_ip": str(connection.src_ip),
-            "src_port": connection.src_port,
-            "dst_ip": str(connection.dst_ip),
-            "dst_host": str(connection.dst_host),
-            "dst_port": connection.dst_port,
-            "user_id": connection.user_id,
-            "process_id": connection.process_id,
+            "protocol": endpoint_protocol(
+                getattr(connection, "protocol", ""), dst_ip, src_ip
+            ),
+            "src_ip": src_ip,
+            "src_port": getattr(connection, "src_port", 0),
+            "dst_ip": dst_ip,
+            "dst_host": str(getattr(connection, "dst_host", "") or ""),
+            "dst_port": getattr(connection, "dst_port", 0),
+            "user_id": getattr(connection, "user_id", 0),
+            "process_id": getattr(connection, "process_id", 0),
             "process_path": str(connection.process_path),
-            "process_command": " ".join(connection.process_args),
+            "process_command": " ".join(
+                getattr(connection, "process_args", []) or []
+            ),
         }
     return dict(connection)
 
@@ -878,9 +1283,12 @@ def _to_int(value) -> int:
 
 
 def _strip_brackets(host: str) -> str:
-    host = str(host or "")
-    if host.startswith("[") and host.endswith("]"):
-        return host[1:-1]
+    host = str(host or "").strip()
+    # Handle both [fe80::1%eth0] and ss's [fe80::1]%eth0 spelling.
+    if host.startswith("[") and "]" in host:
+        host = host[1 : host.index("]")]
+    if "%" in host:
+        host = host.split("%", 1)[0]
     return host
 
 
@@ -940,6 +1348,31 @@ def _app_operator(connection):
     return _make_simple(OPERAND_PROCESS_PATH, path), path
 
 
+def endpoint_protocol(
+    raw_protocol: object, dst_ip: str = "", src_ip: str = ""
+) -> str:
+    """Return the daemon-compatible L4 token (tcp/udp/tcp6/udp6).
+
+    OpenSnitch uses the v6-suffixed tokens for IPv6 endpoints. When no
+    destination address is available (for example a listener), fall back to
+    checking the source address so live field matching stays consistent.
+    """
+    proto = str(raw_protocol or "").strip().lower()
+    dst = _strip_brackets(str(dst_ip or ""))
+    src = _strip_brackets(str(src_ip or ""))
+    if proto in ("tcp", "udp") and (
+        ":" in dst or (not dst and ":" in src)
+    ):
+        proto += "6"
+    if proto and re.fullmatch(r"[a-z0-9]{1,16}", proto):
+        return proto
+    return ""
+
+
+# Backwards-compatible private alias for older internal callers.
+_endpoint_protocol = endpoint_protocol
+
+
 def build_rule(
     connection,
     action: str,
@@ -964,8 +1397,9 @@ def build_rule(
     app_op, app_ident = _app_operator(connection)
     dst_host = normalize_domain(getattr(connection, "dst_host", "") or "")
     dst_ip = _strip_brackets(getattr(connection, "dst_ip", "") or "")
-    dst_port = int(getattr(connection, "dst_port", 0) or 0)
-    protocol = str(getattr(connection, "protocol", "") or "").lower()
+    protocol = endpoint_protocol(
+        getattr(connection, "protocol", "") or "", dst_ip
+    )
 
     if scope == SCOPE_APP:
         operator = app_op
@@ -981,20 +1415,45 @@ def build_rule(
         if not dst_host:
             raise ValueError("Domain scope requires a host name for this connection")
         domain = base_domain(dst_host)
-        operator = _make_list([app_op, _make_regexp(OPERAND_DEST_HOST, regexp_domain_pattern(domain))])
-        primary = domain
+        if _is_shared_hosting_suffix(domain) or _is_public_suffix(domain):
+            # Never wildcard a shared-hosting suffix (github.io,
+            # s3.amazonaws.com) or a public suffix (co.uk, com): that would
+            # grant every unrelated tenant/site under it instead of one site.
+            operator = _make_list([app_op, _make_simple(OPERAND_DEST_HOST, dst_host)])
+            primary = dst_host
+        else:
+            operator = _make_list(
+                [app_op, _make_regexp(OPERAND_DEST_HOST, regexp_domain_pattern(domain))]
+            )
+            primary = domain
         kind = "list"
     else:  # SCOPE_ENDPOINT
         if not dst_ip:
             raise ValueError("Endpoint scope requires a destination IP for this connection")
+        raw_port = getattr(connection, "dst_port", 0)
+        if raw_port in (None, "", 0, "0"):
+            dst_port = 0
+        else:
+            if isinstance(raw_port, bool):
+                raise ValueError("Invalid destination port for endpoint scope")
+            try:
+                dst_port = int(raw_port)
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(
+                    "Invalid destination port for endpoint scope"
+                ) from exc
+            if isinstance(raw_port, float) and not raw_port.is_integer():
+                raise ValueError("Invalid destination port for endpoint scope")
+            if not (0 <= dst_port <= 65535):
+                raise ValueError("Invalid destination port for endpoint scope")
         children = [app_op, _make_simple(OPERAND_DEST_IP, dst_ip)]
         if dst_port > 0:
             children.append(_make_simple(OPERAND_DEST_PORT, str(dst_port)))
-        if protocol in ("tcp", "udp"):
+        if protocol:
             children.append(_make_simple(OPERAND_PROTOCOL, protocol))
         operator = _make_list(children)
         primary = f"{dst_ip}-{dst_port}" if dst_port else dst_ip
-        if protocol in ("tcp", "udp"):
+        if protocol:
             primary += f"-{protocol}"
         kind = "list"
 

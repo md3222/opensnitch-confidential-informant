@@ -182,6 +182,29 @@ class NotificationAndBypassTests(unittest.TestCase):
         self.assertEqual(body, "Test body")
         self.assertNotIn(("group",), self.window._notification_generations)
 
+    def test_worker_without_notification_id_falls_back_to_tray_message(self):
+        show = mock.Mock()
+        self.window.tray.showMessage = show
+        finish = threading.Event()
+        finish.set()
+        proc = _FakeProcess("", finish_event=finish)
+        with mock.patch(
+            "gatekeeper.gui.main_window.subprocess.Popen", return_value=proc
+        ):
+            self.window._spawn_notification(
+                ["notify-send", "--", "Test title", "Test body"], ("group",)
+            )
+            _wait_until(
+                self.app,
+                lambda: show.called,
+                message="tray fallback was not called when notify-send printed no id",
+            )
+        title, body = show.call_args[0][:2]
+        self.assertEqual(title, "Test title")
+        self.assertEqual(body, "Test body")
+        self.assertNotIn(("group",), self.window._notification_generations)
+        self.assertNotIn(("group",), self.window._active_notifications)
+
     def test_late_id_for_resolved_group_is_closed_immediately(self):
         id_event = threading.Event()
         finish_event = threading.Event()
@@ -367,6 +390,71 @@ class NotificationAndBypassTests(unittest.TestCase):
             )
         finally:
             self.window.controller = self.original_controller
+
+    def test_bypass_scopes_primary_peer_and_counts_only_resolved_tokens(self):
+        class PrimaryOnlyController(_FakeBypassController):
+            def __init__(self):
+                super().__init__()
+                self.groups = [
+                    SimpleNamespace(
+                        group_key=("primary",),
+                        tokens=[1, 2],
+                        count=2,
+                        representative=SimpleNamespace(peer="unix:primary"),
+                    ),
+                    SimpleNamespace(
+                        group_key=("other",),
+                        tokens=[5],
+                        count=1,
+                        representative=SimpleNamespace(peer="unix:other"),
+                    ),
+                ]
+                self.service = SimpleNamespace(
+                    primary_peer=lambda: "unix:primary"
+                )
+                self.resolve_calls = []
+
+            def resolve_pending(
+                self, tokens, action, duration, scope="app", ignore_stale=False
+            ):
+                self.resolve_calls.append((tuple(tokens), ignore_stale))
+                self.events.append(
+                    ("resolve", tuple(tokens), action, duration, scope)
+                )
+                live = [t for t in tokens if t == 1]
+                for group in self.groups:
+                    if group.group_key == ("primary",):
+                        group.tokens = [t for t in group.tokens if t in live]
+                        group.count = len(group.tokens)
+                self.groups = [g for g in self.groups if g.tokens]
+                result = OperationResult(True)
+                result.resolved_tokens = len(live)
+                return result
+
+        fake = PrimaryOnlyController()
+        toasts = []
+        self.window.controller = fake
+        try:
+            self.window._status = {"connected": True, "firewall_running": True}
+            self.window._on_status_changed(self.window._status)
+            self.window.show_toast = (
+                lambda text, undo_callback=None, duration_ms=10000: toasts.append(text)
+            )
+            self.window._set_bypass(True)
+            fake.callback(OperationResult(True))
+        finally:
+            self.window.controller = self.original_controller
+
+        self.assertEqual(fake.resolve_calls, [((1, 2), True)])
+        self.assertEqual(
+            [e for e in fake.events if e[0] == "resolve"],
+            [("resolve", (1, 2), "allow", "once", "app")],
+        )
+        remaining = {g.group_key: g.tokens for g in fake.groups}
+        self.assertEqual(remaining, {("primary",): [1], ("other",): [5]})
+        joined = " ".join(toasts)
+        self.assertIn("1 waiting connection allowed once", joined)
+        self.assertNotIn("new waiting connection", joined)
 
     def test_bypass_failure_does_not_release_pending(self):
         fake = _FakeBypassController()
