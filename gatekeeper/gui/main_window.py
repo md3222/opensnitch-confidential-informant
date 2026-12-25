@@ -13,10 +13,11 @@ from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QApplication
 
-from . import icons
+from .. import netcommon
+from ..proto_bridge import DURATION_ONCE
+from . import favicons, icons, theme
 from .appinfo import app_info
 from .controller import GatekeeperController, group_pending
-from ..proto_bridge import DURATION_ONCE
 from .pages import ActivityPage, AppsPage, PermissionsPage, SettingsPage
 from .widgets import (
     AdvancedDialog,
@@ -56,27 +57,37 @@ class MainWindow(QtWidgets.QMainWindow):
         self._summary_group_keys: set = set()
         self._mask_state = bool(controller.mask)
         self._bypass_in_flight = False
+        self._telemetry_active = 0
+        self._telemetry_rates = ("—", "—")
         self.setWindowTitle("Gatekeeper")
         self.setWindowIcon(icons.tray_icon(0, controller.protected))
         self.resize(1200, 720)
         self.setMinimumSize(1000, 600)
+        try:
+            favicons.preload()
+        except Exception:
+            pass
         self._build_ui()
         self._build_tray()
         self.controller.status_changed.connect(self._on_status_changed)
         self.controller.pending_changed.connect(self._on_pending_changed)
         self.controller.mask_changed.connect(self._on_mask_changed)
         self.controller.alert_received.connect(self._on_alert)
+        if hasattr(self.controller, "snapshot_changed"):
+            self.controller.snapshot_changed.connect(self._on_snapshot_telemetry)
         self.notification_activated.connect(self._on_notification_activated)
         self.notification_spawn_failed.connect(self._on_notification_spawn_failed)
         self.notification_closed.connect(self._on_notification_closed)
         self._on_status_changed(controller.status)
         self._on_pending_changed(controller.pending, controller.missed)
         self._on_mask_changed(controller.mask)
+        self._update_telemetry_labels(getattr(controller, "snapshot", None))
 
     # -- construction ------------------------------------------------------
 
     def _build_ui(self) -> None:
         central = QtWidgets.QWidget()
+        central.setObjectName("AppRoot")
         self.setCentralWidget(central)
         root = QtWidgets.QVBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
@@ -86,14 +97,22 @@ class MainWindow(QtWidgets.QMainWindow):
         header = QtWidgets.QFrame()
         header.setObjectName("Header")
         hl = QtWidgets.QHBoxLayout(header)
-        hl.setContentsMargins(16, 9, 16, 9)
-        hl.setSpacing(10)
+        hl.setContentsMargins(12, 6, 12, 6)
+        hl.setSpacing(8)
         brand_icon = QtWidgets.QLabel()
-        brand_icon.setPixmap(icons.tray_icon(0, True).pixmap(30, 30))
+        brand_icon.setPixmap(icons.tray_icon(0, True).pixmap(26, 26))
         hl.addWidget(brand_icon)
+        brand_col = QtWidgets.QVBoxLayout()
+        brand_col.setContentsMargins(0, 0, 0, 0)
+        brand_col.setSpacing(0)
         brand = QtWidgets.QLabel("Gatekeeper")
         brand.setObjectName("Brand")
-        hl.addWidget(brand)
+        brand_col.addWidget(brand)
+        brand_sub = QtWidgets.QLabel("APP FIREWALL // LIVE")
+        brand_sub.setObjectName("BrandSub")
+        brand_col.addWidget(brand_sub)
+        self.brand_sub = brand_sub
+        hl.addLayout(brand_col)
 
         self.protection_pill = QtWidgets.QPushButton("Protection off")
         self.protection_pill.setObjectName("StatusPillOff")
@@ -116,13 +135,23 @@ class MainWindow(QtWidgets.QMainWindow):
         hl.addWidget(self.bypass_btn)
         hl.addStretch(1)
 
+        self.telemetry_label = QtWidgets.QLabel("↑ —  ↓ —")
+        self.telemetry_label.setObjectName("TelemetryLabel")
+        self.telemetry_label.setAlignment(Qt.AlignCenter)
+        self.telemetry_label.setMinimumWidth(122)
+        self.telemetry_label.setToolTip(
+            "Live upload/download throughput measured by Gatekeeper's local "
+            "connection monitor (shown as — when not available)."
+        )
+        hl.addWidget(self.telemetry_label)
+
         self.search = QtWidgets.QLineEdit()
         self.search.setObjectName("SearchBox")
         self.search.setPlaceholderText("Search apps, sites")
         self.search.setClearButtonEnabled(True)
-        self.search.setFixedWidth(270)
-        self.search.addAction(
-            icons.search_icon(QtGui.QColor("#8a9099"), 16),
+        self.search.setFixedWidth(220)
+        self._search_icon_action = self.search.addAction(
+            icons.search_icon(self._chrome_color("muted"), 16),
             QtWidgets.QLineEdit.LeadingPosition,
         )
         self.search.textChanged.connect(self._on_search_changed)
@@ -159,6 +188,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.menu_btn.setMenu(menu)
         hl.addWidget(self.menu_btn)
         root.addWidget(header)
+        header_rule = QtWidgets.QFrame()
+        header_rule.setObjectName("HeaderRule")
+        header_rule.setFixedHeight(2)
+        root.addWidget(header_rule)
 
         # Content (sidebar + pages) --------------------------------------
         content = QtWidgets.QWidget()
@@ -167,10 +200,10 @@ class MainWindow(QtWidgets.QMainWindow):
         cl.setSpacing(0)
         sidebar = QtWidgets.QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(208)
+        sidebar.setFixedWidth(190)
         sl = QtWidgets.QVBoxLayout(sidebar)
-        sl.setContentsMargins(10, 14, 10, 10)
-        sl.setSpacing(5)
+        sl.setContentsMargins(8, 10, 8, 8)
+        sl.setSpacing(3)
         self.nav_group = QtWidgets.QButtonGroup(self)
         self.nav_group.setExclusive(True)
         self.nav_buttons = []
@@ -180,16 +213,16 @@ class MainWindow(QtWidgets.QMainWindow):
             ("Permissions", "permissions"),
             ("Settings", "settings"),
         )
-        nav_color = QtGui.QColor(self.palette().color(self.foregroundRole()))
-        nav_color.setAlpha(185)
+        self._nav_specs = nav_specs
+        nav_color = self._chrome_color("icon")
         for idx, (label, icon_name) in enumerate(nav_specs):
             btn = QtWidgets.QPushButton(label)
             btn.setObjectName("NavButton")
             btn.setCheckable(True)
             btn.setAutoDefault(False)
             btn.setCursor(Qt.PointingHandCursor)
-            btn.setIcon(icons.nav_icon(icon_name, nav_color, 18))
-            btn.setIconSize(QtCore.QSize(18, 18))
+            btn.setIcon(icons.nav_icon(icon_name, nav_color, 16))
+            btn.setIconSize(QtCore.QSize(16, 16))
             btn.clicked.connect(lambda _checked=False, i=idx: self._select_page(i))
             self.nav_group.addButton(btn, idx)
             self.nav_buttons.append(btn)
@@ -198,8 +231,8 @@ class MainWindow(QtWidgets.QMainWindow):
         status_card = QtWidgets.QFrame()
         status_card.setObjectName("SidebarStatus")
         status_layout = QtWidgets.QHBoxLayout(status_card)
-        status_layout.setContentsMargins(10, 8, 8, 8)
-        status_layout.setSpacing(8)
+        status_layout.setContentsMargins(8, 6, 6, 6)
+        status_layout.setSpacing(6)
         self.sidebar_dot = QtWidgets.QLabel()
         self.sidebar_dot.setFixedSize(12, 12)
         status_layout.addWidget(self.sidebar_dot, 0, Qt.AlignTop)
@@ -213,6 +246,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.sidebar_daemon.setObjectName("SidebarDaemon")
         self.sidebar_daemon.setWordWrap(True)
         status_text.addWidget(self.sidebar_daemon)
+        self.sidebar_telemetry = QtWidgets.QLabel("0 links · 0 waiting")
+        self.sidebar_telemetry.setObjectName("SidebarTelemetry")
+        self.sidebar_telemetry.setWordWrap(True)
+        status_text.addWidget(self.sidebar_telemetry)
         status_layout.addLayout(status_text, 1)
         sl.addWidget(status_card)
         cl.addWidget(sidebar)
@@ -245,8 +282,140 @@ class MainWindow(QtWidgets.QMainWindow):
         self.settings_page.toggle_protection_requested.connect(
             lambda protected_now: self._set_bypass(bool(protected_now))
         )
+        self.settings_page.theme_changed.connect(self._on_theme_changed)
 
         self._select_page(0, focus=False)
+
+    def _chrome_color(self, role: str = "icon") -> QtGui.QColor:
+        try:
+            info = theme.chrome()
+            fallback = {
+                "icon": "#c8d2e0",
+                "muted": "#8a96a8",
+                "accent": "#22d3ee",
+            }.get(role, "#c8d2e0")
+            color = QtGui.QColor(str(info.get(role) or fallback))
+            if color.isValid():
+                return color
+        except Exception:
+            pass
+        return QtGui.QColor("#8a96a8")
+
+    def _refresh_chrome_icons(self) -> None:
+        """Re-colour custom-painted icons after a theme change."""
+        try:
+            nav_color = self._chrome_color("icon")
+            for btn, (_label, icon_name) in zip(self.nav_buttons, self._nav_specs):
+                btn.setIcon(icons.nav_icon(icon_name, nav_color, 16))
+        except Exception:
+            pass
+        try:
+            action = getattr(self, "_search_icon_action", None)
+            if action is not None:
+                action.setIcon(icons.search_icon(self._chrome_color("muted"), 16))
+        except Exception:
+            pass
+
+    def _on_theme_changed(self, theme_id: str) -> None:
+        theme_id = theme.normalize_theme(theme_id)
+        try:
+            theme.apply_theme(self.app, theme_id)
+        except Exception:
+            LOG.exception("theme apply failed")
+        self._refresh_chrome_icons()
+        try:
+            self.settings_page.set_theme(theme_id)
+        except Exception:
+            pass
+        # Painted badges ring against the theme surface; refresh the live views.
+        try:
+            self.activity_page._rebuild_pending()
+            self.activity_page._rebuild_connections(force_inspector=True)
+        except Exception:
+            pass
+        try:
+            self._on_status_changed(self._status)
+        except Exception:
+            pass
+        self.update()
+
+    # -- live telemetry ----------------------------------------------------
+
+    def _on_snapshot_telemetry(self, snap) -> None:
+        self._update_telemetry_labels(snap)
+
+    @staticmethod
+    def _compact_rate(text: str) -> str:
+        """Shorten '10.00 kb/s' to '10.0kb/s' for the header telemetry chip."""
+        raw = str(text or "").strip()
+        bits = raw.split()
+        if len(bits) != 2:
+            return raw
+        number, unit = bits
+        try:
+            value = float(number)
+        except Exception:
+            return raw
+        short_unit = unit.replace("/s", "") + "/s"
+        if short_unit == "b/s":
+            return f"{value:.0f}{short_unit}"
+        if abs(value) >= 10:
+            return f"{value:.1f}{short_unit}"
+        return f"{value:.2f}{short_unit}"
+
+    def _update_telemetry_labels(self, snap=None) -> None:
+        if snap is not None:
+            try:
+                connections = list(getattr(snap, "connections", []) or [])
+                self._telemetry_active = sum(
+                    1 for v in connections if not getattr(v, "is_listening", False)
+                )
+            except Exception:
+                self._telemetry_active = 0
+            try:
+                up = netcommon.fmt_rate(float(getattr(snap, "tx_bps", 0.0) or 0.0))
+                down = netcommon.fmt_rate(float(getattr(snap, "rx_bps", 0.0) or 0.0))
+                self._telemetry_rates = (str(up), str(down))
+            except Exception:
+                self._telemetry_rates = ("—", "—")
+        up, down = self._telemetry_rates
+        rate_text = f"↑ {self._compact_rate(up)}  ↓ {self._compact_rate(down)}"
+        try:
+            if hasattr(self, "telemetry_label") and self.telemetry_label.text() != rate_text:
+                self.telemetry_label.setText(rate_text)
+            if hasattr(self, "telemetry_label"):
+                self.telemetry_label.setToolTip(
+                    f"Live upload {up} · download {down} (measured locally by "
+                    "Gatekeeper's connection monitor)."
+                )
+        except Exception:
+            pass
+        pending = 0
+        try:
+            groups_fn = getattr(self.controller, "pending_groups", None)
+            if callable(groups_fn):
+                pending = len(groups_fn())
+            else:
+                pending = len(list(getattr(self.controller, "pending", []) or []))
+        except Exception:
+            pending = 0
+        links = max(0, int(self._telemetry_active or 0))
+        text = (
+            f"{links} {'link' if links == 1 else 'links'} · "
+            f"{pending} waiting"
+        )
+        try:
+            if (
+                hasattr(self, "sidebar_telemetry")
+                and self.sidebar_telemetry.text() != text
+            ):
+                self.sidebar_telemetry.setText(text)
+        except Exception:
+            pass
+        try:
+            self._pending_groups_count_hint = pending
+        except Exception:
+            pass
 
     def _build_tray(self) -> None:
         self.tray = QtWidgets.QSystemTrayIcon(self)
@@ -273,6 +442,29 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tray.show()
 
     # -- navigation / search ----------------------------------------------
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self._apply_responsive_header()
+
+    def _apply_responsive_header(self) -> None:
+        """Keep the single-row header usable at 1024px-wide windows."""
+        try:
+            width = int(self.width())
+        except Exception:
+            return
+        if hasattr(self, "brand_sub"):
+            want_sub = width >= 1060
+            if self.brand_sub.isVisible() != want_sub:
+                self.brand_sub.setVisible(want_sub)
+        if hasattr(self, "telemetry_label"):
+            want_telemetry = width >= 1160
+            if self.telemetry_label.isVisible() != want_telemetry:
+                self.telemetry_label.setVisible(want_telemetry)
+        if hasattr(self, "search"):
+            want_search = 220 if width >= 1080 else 182
+            if self.search.width() != want_search or self.search.maximumWidth() != want_search:
+                self.search.setFixedWidth(want_search)
 
     def _select_page(self, index: int, focus: bool = True) -> None:
         index = max(0, min(len(self.pages) - 1, index))
@@ -840,6 +1032,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if not self.isActiveWindow():
                 QApplication.alert(self, 0)
             self._notify_pending_groups(new_groups, len(groups), len(pending))
+        self._update_telemetry_labels()
 
     def _refresh_tray_and_title(self) -> None:
         groups = self._pending_groups_count

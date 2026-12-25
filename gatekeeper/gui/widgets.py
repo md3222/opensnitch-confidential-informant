@@ -49,7 +49,7 @@ from ..rules import (
     rule_sentence,
     _human_port_operator,
 )
-from . import icons
+from . import favicons, icons, theme
 from .appinfo import app_icon, app_info
 from .netwatch_model import (
     ConnectionView,
@@ -527,8 +527,8 @@ class ToastBar(QtWidgets.QFrame):
         self.setObjectName("Toast")
         self.setVisible(False)
         layout = QtWidgets.QHBoxLayout(self)
-        layout.setContentsMargins(16, 10, 12, 10)
-        layout.setSpacing(12)
+        layout.setContentsMargins(12, 6, 10, 6)
+        layout.setSpacing(8)
         self.label = QtWidgets.QLabel("")
         self.label.setWordWrap(True)
         layout.addWidget(self.label, 1)
@@ -587,8 +587,8 @@ class PendingBanner(QtWidgets.QFrame):
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip("Click to open the Allow / Block decision")
         layout = QtWidgets.QHBoxLayout(self)
-        layout.setContentsMargins(16, 12, 16, 12)
-        layout.setSpacing(12)
+        layout.setContentsMargins(12, 8, 12, 8)
+        layout.setSpacing(8)
         icon_label = QtWidgets.QLabel()
         icon_label.setPixmap(icons.exclamation_pixmap(34))
         layout.addWidget(icon_label)
@@ -716,19 +716,28 @@ class PendingCard(QtWidgets.QFrame):
         service = self._service_text()
         remote_tool = is_remote_access_identifier(path)
         outer = QtWidgets.QVBoxLayout(self)
-        outer.setContentsMargins(16, 14, 16, 14)
-        outer.setSpacing(10)
+        outer.setContentsMargins(12, 10, 12, 10)
+        outer.setSpacing(6)
 
         header = QtWidgets.QHBoxLayout()
-        header.setSpacing(12)
+        header.setSpacing(10)
         alert_icon = QtWidgets.QLabel()
-        alert_icon.setPixmap(icons.exclamation_pixmap(30))
+        alert_icon.setPixmap(icons.exclamation_pixmap(26))
         header.addWidget(alert_icon, 0, Qt.AlignTop)
         app_icon_label = QtWidgets.QLabel()
-        app_icon_label.setPixmap(app_icon(path, args, 40).pixmap(40, 40))
+        app_icon_label.setPixmap(
+            favicons.app_badge_pixmap(
+                app_icon(path, args, 34),
+                size=34,
+                mask=self.mask,
+                badge=favicons.destination_pixmap_for_connection(
+                    conn, self.controller, 19, self.mask
+                ),
+            )
+        )
         header.addWidget(app_icon_label, 0, Qt.AlignTop)
         text_col = QtWidgets.QVBoxLayout()
-        text_col.setSpacing(3)
+        text_col.setSpacing(2)
         if self.collapsed:
             title_text = f"{app_name} — parked, still waiting"
         elif count > 1:
@@ -837,7 +846,7 @@ class PendingCard(QtWidgets.QFrame):
             btn.setAutoDefault(False)
             btn.setDefault(False)
             btn.setFocusPolicy(Qt.TabFocus)
-            btn.setMinimumHeight(36)
+            btn.setMinimumHeight(32)
             btn.setMinimumWidth(0)
         button_row.addWidget(allow_once)
         button_row.addWidget(always_allow)
@@ -957,16 +966,25 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         app_name = info.name if path else "Background process"
 
         outer = QtWidgets.QVBoxLayout(self)
-        outer.setContentsMargins(24, 20, 24, 20)
-        outer.setSpacing(14)
+        outer.setContentsMargins(16, 14, 16, 14)
+        outer.setSpacing(8)
 
         header = QtWidgets.QHBoxLayout()
-        header.setSpacing(12)
+        header.setSpacing(10)
         alert_icon = QtWidgets.QLabel()
-        alert_icon.setPixmap(icons.exclamation_pixmap(34))
+        alert_icon.setPixmap(icons.exclamation_pixmap(28))
         header.addWidget(alert_icon, 0, Qt.AlignTop)
         app_icon_label = QtWidgets.QLabel()
-        app_icon_label.setPixmap(app_icon(path, args, 48).pixmap(48, 48))
+        app_icon_label.setPixmap(
+            favicons.app_badge_pixmap(
+                app_icon(path, args, 40),
+                size=40,
+                mask=self.mask,
+                badge=favicons.destination_pixmap_for_connection(
+                    conn, controller, 22, self.mask
+                ),
+            )
+        )
         header.addWidget(app_icon_label, 0, Qt.AlignTop)
         text_col = QtWidgets.QVBoxLayout()
         text_col.setSpacing(2)
@@ -986,8 +1004,8 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         summary = QtWidgets.QFrame()
         summary.setObjectName("DecisionSummary")
         summary_layout = QtWidgets.QVBoxLayout(summary)
-        summary_layout.setContentsMargins(14, 11, 14, 11)
-        summary_layout.setSpacing(4)
+        summary_layout.setContentsMargins(10, 8, 10, 8)
+        summary_layout.setSpacing(3)
         if self.mask:
             dest_text = "Hidden destination"
         else:
@@ -1003,7 +1021,18 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         dest.setObjectName("DecisionDestination")
         dest.setWordWrap(True)
         dest.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        summary_layout.addWidget(dest)
+        dest_row = QtWidgets.QHBoxLayout()
+        dest_row.setSpacing(8)
+        dest_icon = QtWidgets.QLabel()
+        dest_icon.setPixmap(
+            favicons.destination_pixmap_for_connection(
+                conn, controller, 24, self.mask
+            )
+        )
+        dest_icon.setFixedSize(24, 24)
+        dest_row.addWidget(dest_icon, 0, Qt.AlignTop)
+        dest_row.addWidget(dest, 1)
+        summary_layout.addLayout(dest_row)
         proto = str(getattr(conn, "protocol", "") or "").lower()
         port = str(getattr(conn, "dst_port", 0) or "")
         _kind, label, purpose = netcommon.port_service(proto, port)
@@ -1179,8 +1208,8 @@ class ProtectionBanner(QtWidgets.QFrame):
         super().__init__(parent)
         self.setObjectName("WarningBox")
         layout = QtWidgets.QHBoxLayout(self)
-        layout.setContentsMargins(14, 10, 14, 10)
-        layout.setSpacing(10)
+        layout.setContentsMargins(12, 7, 12, 7)
+        layout.setSpacing(8)
         title = QtWidgets.QLabel("Protection is off")
         title.setObjectName("DangerLabel")
         layout.addWidget(title)
@@ -1245,8 +1274,8 @@ class AppTreeHeader(QtWidgets.QFrame):
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip("Click to show or hide this app's connections")
         layout = QtWidgets.QHBoxLayout(self)
-        layout.setContentsMargins(12, 8, 12, 8)
-        layout.setSpacing(9)
+        layout.setContentsMargins(10, 5, 10, 5)
+        layout.setSpacing(7)
         first = self.views[0]
         chevron = QtWidgets.QLabel("▾" if expanded else "▸")
         chevron.setObjectName("TreeChevron")
@@ -1255,15 +1284,20 @@ class AppTreeHeader(QtWidgets.QFrame):
         layout.addWidget(chevron, 0, Qt.AlignVCenter)
         icon_label = QtWidgets.QLabel()
         icon_label.setPixmap(
-            app_icon(
-                first.app_path or first.app_name,
-                first.process_command.split() if first.process_command else [],
-                32,
-            ).pixmap(32, 32)
+            favicons.app_badge_pixmap(
+                app_icon(
+                    first.app_path or first.app_name,
+                    first.process_command.split() if first.process_command else [],
+                    28,
+                ),
+                first,
+                28,
+                mask,
+            )
         )
         layout.addWidget(icon_label, 0, Qt.AlignVCenter)
         text_col = QtWidgets.QVBoxLayout()
-        text_col.setSpacing(2)
+        text_col.setSpacing(1)
         top = QtWidgets.QHBoxLayout()
         top.setSpacing(6)
         app_label = QtWidgets.QLabel(title or first.app_name)
@@ -1313,7 +1347,7 @@ class AppTreeHeader(QtWidgets.QFrame):
         else:
             up_text, down_text = "↑ —", "↓ —"
         speed_col = QtWidgets.QVBoxLayout()
-        speed_col.setSpacing(2)
+        speed_col.setSpacing(1)
         up_label = QtWidgets.QLabel(up_text)
         up_label.setObjectName("RowSpeed")
         up_label.setAlignment(Qt.AlignRight)
@@ -1420,8 +1454,8 @@ class TreeSectionHeader(QtWidgets.QFrame):
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip("Click to show or hide this section")
         layout = QtWidgets.QHBoxLayout(self)
-        layout.setContentsMargins(12, 8, 12, 8)
-        layout.setSpacing(9)
+        layout.setContentsMargins(10, 5, 10, 5)
+        layout.setSpacing(7)
         chevron = QtWidgets.QLabel("▾" if self.expanded else "▸")
         chevron.setObjectName("TreeChevron")
         chevron.setFixedWidth(14)
@@ -1463,16 +1497,35 @@ class ConnectionRow(QtWidgets.QFrame):
             self.setProperty("selected", True)
             self.setStyleSheet("QFrame#ConnectionRow[selected=\"true\"] { border: 2px solid palette(highlight); }")
         layout = QtWidgets.QHBoxLayout(self)
-        layout.setContentsMargins(12, 8 if show_app else 7, 12, 8 if show_app else 7)
-        layout.setSpacing(10)
+        layout.setContentsMargins(9, 5, 9, 5)
+        layout.setSpacing(8)
+        self._show_app = bool(show_app)
         if show_app:
             icon_label = QtWidgets.QLabel()
             icon_label.setPixmap(
-                app_icon(view.app_path or view.app_name, view.process_command.split() if view.process_command else [], 34).pixmap(34, 34)
+                favicons.app_badge_pixmap(
+                    app_icon(
+                        view.app_path or view.app_name,
+                        view.process_command.split() if view.process_command else [],
+                        30,
+                    ),
+                    view,
+                    30,
+                    mask,
+                )
             )
             layout.addWidget(icon_label, 0, Qt.AlignVCenter)
+            self._icon_label = icon_label
+        else:
+            icon_label = QtWidgets.QLabel()
+            icon_label.setPixmap(
+                favicons.destination_pixmap_for_view(view, 21, mask)
+            )
+            icon_label.setFixedSize(21, 21)
+            layout.addWidget(icon_label, 0, Qt.AlignVCenter)
+            self._icon_label = icon_label
         text_col = QtWidgets.QVBoxLayout()
-        text_col.setSpacing(2)
+        text_col.setSpacing(1)
         top = QtWidgets.QHBoxLayout()
         if show_app:
             app_label = QtWidgets.QLabel(view.app_name)
@@ -1484,6 +1537,7 @@ class ConnectionRow(QtWidgets.QFrame):
         self._status_badge = status_badge
         self._status_label = status_label
         self._status_kind = status_kind
+        self._apply_kind(status_kind)
         top.addWidget(status_badge)
         top.addStretch(1)
         text_col.addLayout(top)
@@ -1507,7 +1561,7 @@ class ConnectionRow(QtWidgets.QFrame):
         layout.addLayout(text_col, 1)
         up_text, down_text, speed_tip = connection_speed_texts(view)
         speed_col = QtWidgets.QVBoxLayout()
-        speed_col.setSpacing(2)
+        speed_col.setSpacing(1)
         up_label = QtWidgets.QLabel(up_text)
         up_label.setObjectName("RowSpeed")
         up_label.setAlignment(Qt.AlignRight)
@@ -1522,6 +1576,21 @@ class ConnectionRow(QtWidgets.QFrame):
         speed_col.addWidget(down_label)
         layout.addLayout(speed_col)
 
+    def _apply_kind(self, kind: str) -> None:
+        kind = str(kind or "neutral").lower()
+        if kind not in ("allowed", "blocked", "waiting", "neutral"):
+            kind = "neutral"
+        try:
+            if self.property("kind") == kind:
+                return
+            self.setProperty("kind", kind)
+            style = self.style()
+            if style is not None:
+                style.unpolish(self)
+                style.polish(self)
+        except Exception:
+            pass
+
     def update_status(self, status_label: str, status_kind: str) -> None:
         if (
             self._status_label == status_label
@@ -1531,6 +1600,7 @@ class ConnectionRow(QtWidgets.QFrame):
         self._status_label = status_label
         self._status_kind = status_kind
         _update_badge(self._status_badge, status_label, status_kind)
+        self._apply_kind(status_kind)
 
     def update_live(self, view: ConnectionView, now: float | None = None) -> None:
         self.view = view
@@ -1577,8 +1647,8 @@ class InspectorDrawer(QtWidgets.QFrame):
         self.setMinimumWidth(400)
         self.setMaximumWidth(450)
         root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(18, 16, 18, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(14, 10, 14, 10)
+        root.setSpacing(6)
         header = QtWidgets.QHBoxLayout()
         title = QtWidgets.QLabel("Connection details")
         title.setObjectName("SectionTitle")
@@ -1602,7 +1672,7 @@ class InspectorDrawer(QtWidgets.QFrame):
         )
         self._content = QtWidgets.QVBoxLayout(self._content_holder)
         self._content.setContentsMargins(0, 0, 0, 0)
-        self._content.setSpacing(10)
+        self._content.setSpacing(6)
         scroll.setWidget(self._content_holder)
         root.addWidget(scroll, 1)
 
@@ -1629,7 +1699,14 @@ class InspectorDrawer(QtWidgets.QFrame):
         info = app_info(path, args)
         top = QtWidgets.QHBoxLayout()
         icon = QtWidgets.QLabel()
-        icon.setPixmap(app_icon(path, args, 44).pixmap(44, 44))
+        icon.setPixmap(
+            favicons.app_badge_pixmap(
+                app_icon(path, args, 38),
+                view,
+                38,
+                mask,
+            )
+        )
         top.addWidget(icon)
         name_col = QtWidgets.QVBoxLayout()
         name = QtWidgets.QLabel(info.name if view.app_path else view.app_name)
@@ -1644,10 +1721,19 @@ class InspectorDrawer(QtWidgets.QFrame):
         top.addLayout(name_col, 1)
         self._content.addLayout(top)
         status_label, status_kind = self.controller.permission_status(view)
-        for label in (display_destination(view, mask), display_service(view, mask)):
-            lbl = QtWidgets.QLabel(label)
-            lbl.setWordWrap(True)
-            self._content.addWidget(lbl)
+        dest_row = QtWidgets.QHBoxLayout()
+        dest_row.setSpacing(8)
+        dest_icon = QtWidgets.QLabel()
+        dest_icon.setPixmap(favicons.destination_pixmap_for_view(view, 20, mask))
+        dest_icon.setFixedSize(20, 20)
+        dest_row.addWidget(dest_icon, 0, Qt.AlignTop)
+        dest_label = QtWidgets.QLabel(display_destination(view, mask))
+        dest_label.setWordWrap(True)
+        dest_row.addWidget(dest_label, 1)
+        self._content.addLayout(dest_row)
+        service_label = QtWidgets.QLabel(display_service(view, mask))
+        service_label.setWordWrap(True)
+        self._content.addWidget(service_label)
         badge_row = QtWidgets.QHBoxLayout()
         badge_row.addWidget(make_badge(status_label, status_kind))
         badge_row.addStretch(1)
@@ -1934,8 +2020,8 @@ class PermissionRow(QtWidgets.QFrame):
 
         if compact:
             outer = QtWidgets.QVBoxLayout(self)
-            outer.setContentsMargins(8, 8, 8, 8)
-            outer.setSpacing(6)
+            outer.setContentsMargins(7, 6, 7, 6)
+            outer.setSpacing(4)
             top = QtWidgets.QHBoxLayout()
             top.setSpacing(8)
             top.addWidget(icon_label, 0, Qt.AlignTop)
@@ -1955,8 +2041,8 @@ class PermissionRow(QtWidgets.QFrame):
             return
 
         layout = QtWidgets.QHBoxLayout(self)
-        layout.setContentsMargins(10, 8, 10, 8)
-        layout.setSpacing(10)
+        layout.setContentsMargins(9, 6, 9, 6)
+        layout.setSpacing(8)
         layout.addWidget(icon_label, 0, Qt.AlignTop)
         text_col = QtWidgets.QVBoxLayout()
         text_col.setSpacing(2)
@@ -1997,8 +2083,8 @@ class AppCard(QtWidgets.QFrame):
         self.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.setCursor(Qt.PointingHandCursor)
         layout = QtWidgets.QHBoxLayout(self)
-        layout.setContentsMargins(8, 7, 10, 7)
-        layout.setSpacing(10)
+        layout.setContentsMargins(8, 4, 10, 4)
+        layout.setSpacing(8)
         has_children = bool(
             app_data.get("live")
             or app_data.get("rules")
@@ -2023,7 +2109,7 @@ class AppCard(QtWidgets.QFrame):
         layout.addWidget(self.expand_button, 0, Qt.AlignVCenter)
         icon_label = QtWidgets.QLabel()
         icon_label.setPixmap(
-            app_icon(app_data["icon_ident"], app_data.get("args", []), 34).pixmap(34, 34)
+            app_icon(app_data["icon_ident"], app_data.get("args", []), 28).pixmap(28, 28)
         )
         layout.addWidget(icon_label, 0, Qt.AlignVCenter)
 
@@ -2071,8 +2157,8 @@ class AppCard(QtWidgets.QFrame):
                 btn.setToolTip(tip)
                 btn.setAutoDefault(False)
                 btn.setCursor(Qt.PointingHandCursor)
-                btn.setFixedHeight(26)
-                btn.setMinimumWidth(82)
+                btn.setFixedHeight(23)
+                btn.setMinimumWidth(90)
                 btn.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
                 btn.clicked.connect(
                     lambda _checked=False, v=value: self._on_choice_clicked(v)
@@ -2171,8 +2257,8 @@ class AppDetailDrawer(QtWidgets.QFrame):
         self.setMinimumWidth(390)
         self.setMaximumWidth(450)
         root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(16, 14, 16, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(14, 10, 14, 10)
+        root.setSpacing(6)
         header = QtWidgets.QHBoxLayout()
         title = QtWidgets.QLabel("App details")
         title.setObjectName("SectionTitle")
@@ -2193,7 +2279,7 @@ class AppDetailDrawer(QtWidgets.QFrame):
         holder = QtWidgets.QWidget()
         self._content = QtWidgets.QVBoxLayout(holder)
         self._content.setContentsMargins(0, 0, 0, 0)
-        self._content.setSpacing(8)
+        self._content.setSpacing(5)
         scroll.setWidget(holder)
         root.addWidget(scroll, 1)
 
@@ -2229,9 +2315,14 @@ class AppDetailDrawer(QtWidgets.QFrame):
         clear_layout(self._content)
         top = QtWidgets.QHBoxLayout()
         icon = QtWidgets.QLabel()
-        icon.setPixmap(
-            app_icon(app_data["icon_ident"], app_data.get("args", []), 44).pixmap(44, 44)
-        )
+        base_icon = app_icon(app_data["icon_ident"], app_data.get("args", []), 36)
+        live_views = list(app_data.get("live") or [])
+        if live_views:
+            icon.setPixmap(
+                favicons.app_badge_pixmap(base_icon, live_views[0], 36, bool(mask))
+            )
+        else:
+            icon.setPixmap(base_icon.pixmap(36, 36))
         top.addWidget(icon)
         col = QtWidgets.QVBoxLayout()
         name = QtWidgets.QLabel(app_data["name"])
@@ -2264,11 +2355,22 @@ class AppDetailDrawer(QtWidgets.QFrame):
         if app_data["live"]:
             for view in app_data["live"][:8]:
                 up_text, down_text, _tip = connection_speed_texts(view)
+                line_row = QtWidgets.QWidget()
+                line_layout = QtWidgets.QHBoxLayout(line_row)
+                line_layout.setContentsMargins(0, 1, 0, 1)
+                line_layout.setSpacing(7)
+                fav_label = QtWidgets.QLabel()
+                fav_label.setPixmap(
+                    favicons.destination_pixmap_for_view(view, 20, mask)
+                )
+                fav_label.setFixedSize(20, 20)
+                line_layout.addWidget(fav_label, 0, Qt.AlignTop)
                 line = QtWidgets.QLabel()
                 line.setWordWrap(True)
                 self._live_labels[view.key] = line
                 self._set_live_label(line, view, mask)
-                self._content.addWidget(line)
+                line_layout.addWidget(line, 1)
+                self._content.addWidget(line_row)
         else:
             empty = QtWidgets.QLabel("No active requests.")
             empty.setObjectName("MutedLabel")
@@ -2331,6 +2433,69 @@ class AppDetailDrawer(QtWidgets.QFrame):
 
 
 # ---------------------------------------------------------------------------
+# Theme picker tile
+# ---------------------------------------------------------------------------
+
+
+class ThemeTile(QtWidgets.QPushButton):
+    """Checkable preview tile used by the Settings appearance picker."""
+
+    def __init__(self, theme_info: dict, selected: bool = False, parent=None):
+        super().__init__(parent)
+        self.theme_id = str(theme_info.get("id", "auto"))
+        self.theme_info = dict(theme_info)
+        self.setObjectName("ThemeTile")
+        self.setCheckable(True)
+        self.setChecked(bool(selected))
+        self.setCursor(Qt.PointingHandCursor)
+        self.setAutoDefault(False)
+        self.setMinimumHeight(60)
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed
+        )
+        name = str(theme_info.get("name", self.theme_id))
+        desc = str(theme_info.get("description", ""))
+        self.setAccessibleName(f"{name} theme")
+        self.setToolTip(desc or name)
+
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(7, 5, 8, 5)
+        layout.setSpacing(8)
+
+        preview = QtWidgets.QLabel()
+        try:
+            pm = theme.preview_pixmap(self.theme_id, 78, 46)
+            if pm is not None and not pm.isNull():
+                preview.setPixmap(pm)
+        except Exception:
+            pass
+        preview.setFixedSize(78, 46)
+        preview.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        layout.addWidget(preview, 0, Qt.AlignVCenter)
+
+        text_col = QtWidgets.QVBoxLayout()
+        text_col.setSpacing(1)
+        meta = "DARK THEME" if theme_info.get("dark") else (
+            "DESKTOP PALETTE" if self.theme_id == "auto" else "LIGHT THEME"
+        )
+        meta_label = QtWidgets.QLabel(meta)
+        meta_label.setObjectName("ThemeMeta")
+        meta_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        text_col.addWidget(meta_label)
+        name_label = QtWidgets.QLabel(name)
+        name_label.setObjectName("ThemeName")
+        name_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        text_col.addWidget(name_label)
+        desc_label = QtWidgets.QLabel(desc)
+        desc_label.setObjectName("ThemeDesc")
+        desc_label.setWordWrap(True)
+        desc_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        text_col.addWidget(desc_label)
+        text_col.addStretch(1)
+        layout.addLayout(text_col, 1)
+
+
+# ---------------------------------------------------------------------------
 # Welcome dialog
 # ---------------------------------------------------------------------------
 
@@ -2342,8 +2507,8 @@ class WelcomeDialog(QtWidgets.QDialog):
         self.setModal(True)
         self.setMinimumWidth(520)
         layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(24, 22, 24, 20)
-        layout.setSpacing(12)
+        layout.setContentsMargins(18, 16, 18, 14)
+        layout.setSpacing(8)
         icon_row = QtWidgets.QHBoxLayout()
         shield = QtWidgets.QLabel()
         shield.setPixmap(icons.shield_pixmap("protected", 56))
@@ -2399,7 +2564,7 @@ class AdvancedDialog(QtWidgets.QDialog):
         self.setWindowTitle("Gatekeeper — Advanced mode")
         self.resize(940, 620)
         layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(16, 14, 16, 14)
+        layout.setContentsMargins(12, 10, 12, 10)
         intro = QtWidgets.QLabel(
             "Raw details for troubleshooting. Simple decisions still happen on "
             "Activity, Apps and Permissions. Incoming connections are read-only."

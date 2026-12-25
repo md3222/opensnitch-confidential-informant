@@ -31,6 +31,7 @@ from PyQt5.QtGui import (
     QPainterPath,
     QPen,
     QPixmap,
+    QTransform,
 )
 
 __all__ = [
@@ -236,9 +237,9 @@ def shield_pixmap(state: str = "protected", size: int = 48) -> Optional[QPixmap]
 
         gradient = QLinearGradient(0.0, 0.0, float(size), float(size))
         if mode == "protected":
-            gradient.setColorAt(0.0, QColor("#1e88e5"))
-            gradient.setColorAt(0.55, QColor("#1b9aaa"))
-            gradient.setColorAt(1.0, QColor("#2e7d32"))
+            gradient.setColorAt(0.0, QColor("#17365c"))
+            gradient.setColorAt(0.52, QColor("#0f4c6e"))
+            gradient.setColorAt(1.0, QColor("#0d6354"))
         elif mode == "waiting":
             gradient.setColorAt(0.0, QColor("#f9a825"))
             gradient.setColorAt(1.0, QColor("#c62828"))
@@ -248,25 +249,55 @@ def shield_pixmap(state: str = "protected", size: int = 48) -> Optional[QPixmap]
 
         path = _shield_path(size)
         outline_width = max(1.0, size * 0.025)
-        painter.setPen(QPen(QColor(0, 0, 0, 55), outline_width))
+        if mode == "protected":
+            outline = QColor("#49e6ff")
+            outline.setAlpha(225)
+        elif mode == "waiting":
+            outline = QColor("#ffd27a")
+            outline.setAlpha(225)
+        else:
+            outline = QColor(255, 255, 255, 70)
+        painter.setPen(QPen(outline, outline_width))
         painter.setBrush(QBrush(gradient))
         painter.drawPath(path)
 
+        # Subtle inner bevel ring for a glassy, instrument-panel look.
+        if size >= 16:
+            inner = _shield_path(size)
+            transform = QTransform()
+            transform.translate(size * 0.50, size * 0.50)
+            transform.scale(0.80, 0.80)
+            transform.translate(-size * 0.50, -size * 0.50)
+            inner = transform.map(inner)
+            inner_pen = QPen(QColor(255, 255, 255, 36), max(0.7, size * 0.014))
+            painter.setPen(inner_pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPath(inner)
+
         if mode == "protected":
-            # White check mark for clear "protection on" reading.
+            # Crisp white check mark with a soft shadow for clear "protection on".
+            check = QPainterPath()
+            check.moveTo(size * 0.29, size * 0.52)
+            check.lineTo(size * 0.44, size * 0.67)
+            check.lineTo(size * 0.72, size * 0.37)
+            shadow_pen = QPen(
+                QColor(0, 0, 0, 95),
+                max(1.6, size * 0.105),
+                Qt.SolidLine,
+                Qt.RoundCap,
+                Qt.RoundJoin,
+            )
+            painter.setPen(shadow_pen)
+            painter.setBrush(Qt.NoBrush)
+            painter.drawPath(check)
             check_pen = QPen(
-                QColor("#ffffff"),
+                QColor("#f4fdff"),
                 max(1.6, size * 0.095),
                 Qt.SolidLine,
                 Qt.RoundCap,
                 Qt.RoundJoin,
             )
             painter.setPen(check_pen)
-            painter.setBrush(Qt.NoBrush)
-            check = QPainterPath()
-            check.moveTo(size * 0.30, size * 0.52)
-            check.lineTo(size * 0.44, size * 0.66)
-            check.lineTo(size * 0.71, size * 0.37)
             painter.drawPath(check)
         elif mode == "off":
             # A simple white dash makes the gray "off" state recognizable.

@@ -99,9 +99,12 @@ def main(argv: list[str] | None = None) -> int:
     if hasattr(app, "setDesktopFileName"):
         app.setDesktopFileName("gatekeeper.desktop")
     app.setQuitOnLastWindowClosed(False)
-    apply_theme(app)
-
     settings = QSettings("Gatekeeper", "Gatekeeper")
+    try:
+        theme_setting = settings.value("ui/theme", "auto")
+    except Exception:
+        theme_setting = "auto"
+    apply_theme(app, theme_setting)
     bridge = CoreBridge()
 
     def show_startup_error(title: str, message: str) -> None:

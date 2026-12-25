@@ -2299,5 +2299,87 @@ class HardeningUiTests(_GuiTestBase):
             self.assertIn("getent", joined)
 
 
+class ThemeAndTelemetryIntegrationTests(_GuiTestBase):
+    def test_theme_picker_applies_live_and_persists(self):
+        from gatekeeper.gui import theme as theme_mod
+
+        self.addCleanup(lambda: theme_mod.apply_theme(self.app, "auto"))
+        self.window._select_page(3)
+        _pump(self.app, 120)
+        settings_page = self.window.settings_page
+        self.assertIn("auto", settings_page._theme_tiles)
+        for tid in ("obsidian", "midnight", "ultraviolet", "phosphor", "amber", "arctic"):
+            self.assertIn(tid, settings_page._theme_tiles)
+        self.assertTrue(settings_page._theme_tiles["auto"].isChecked())
+
+        settings_page._theme_tiles["obsidian"].click()
+        _pump(self.app, 140)
+        self.assertEqual(self.settings.value("ui/theme"), "obsidian")
+        self.assertEqual(theme_mod.active_theme(), "obsidian")
+        self.assertTrue(settings_page._theme_tiles["obsidian"].isChecked())
+        self.assertFalse(settings_page._theme_tiles["auto"].isChecked())
+        self.assertIn("#0a0f18", self.app.styleSheet())
+        self.assertIn("Obsidian Neon", self.window.toast.label.text())
+
+        settings_page._theme_tiles["arctic"].click()
+        _pump(self.app, 140)
+        self.assertEqual(self.settings.value("ui/theme"), "arctic")
+        self.assertEqual(theme_mod.active_theme(), "arctic")
+        self.assertIn("#eef4fb", self.app.styleSheet())
+        self.assertIn("Arctic Glass", self.window.toast.label.text())
+
+        # Switching back to automatic restores palette-following mode.
+        settings_page._theme_tiles["auto"].click()
+        _pump(self.app, 120)
+        self.assertEqual(self.settings.value("ui/theme"), "auto")
+        self.assertEqual(theme_mod.active_theme(), "auto")
+
+    def test_header_and_sidebar_telemetry_update(self):
+        live_a = _make_view(
+            key_suffix="tele-a",
+            app_path="/opt/firefox/firefox-bin",
+            app_name="Firefox",
+            remote_host="142.250.72.14",
+            remote_port=443,
+            tx_bps=18340.0,
+            rx_bps=312000.0,
+        )
+        live_b = _make_view(
+            key_suffix="tele-b",
+            app_path="/usr/bin/curl",
+            app_name="curl",
+            remote_host="140.82.112.3",
+            remote_port=443,
+            tx_bps=0.0,
+            rx_bps=0.0,
+        )
+        listen = _make_view(
+            key_suffix="tele-listen",
+            app_path="/opt/firefox/firefox-bin",
+            app_name="Firefox",
+            remote_host="0.0.0.0",
+            remote_port=0,
+            listening=True,
+            direction="Info only",
+        )
+        snap = SimpleNamespace(
+            connections=[live_a, live_b, listen],
+            tx_bps=18340.0,
+            rx_bps=312000.0,
+            last_activity=time.time(),
+        )
+        self.window._on_snapshot_telemetry(snap)
+        _pump(self.app, 80)
+        telemetry = self.window.telemetry_label.text()
+        self.assertIn("↑", telemetry)
+        self.assertIn("↓", telemetry)
+        self.assertNotEqual(telemetry, "↑ —  ↓ —")
+        sidebar = self.window.sidebar_telemetry.text()
+        self.assertIn("2 links", sidebar)
+        self.assertIn("waiting", sidebar)
+        # Listening sockets are not counted as live links.
+        self.assertNotIn("3 links", sidebar)
+
+
 if __name__ == "__main__":
     unittest.main()

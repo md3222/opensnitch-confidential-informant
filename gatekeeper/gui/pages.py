@@ -37,7 +37,7 @@ from ..rules import (
     rule_has_dest_constraint,
     rule_sentence,
 )
-from . import icons
+from . import icons, theme
 from .appinfo import app_info
 from .controller import PendingGroup
 from .netwatch_model import (
@@ -61,6 +61,7 @@ from .widgets import (
     PendingDecisionDialog,
     PermissionRow,
     PresetTile,
+    ThemeTile,
     TreeSectionHeader,
     ProtectionBanner,
     clear_layout,
@@ -136,8 +137,8 @@ def _empty_state_card(text: str, hint: str, icon_kind: str = "shield"):
     card.setMinimumWidth(520)
     card.setMaximumWidth(580)
     layout = QtWidgets.QVBoxLayout(card)
-    layout.setContentsMargins(26, 26, 26, 24)
-    layout.setSpacing(8)
+    layout.setContentsMargins(18, 18, 18, 16)
+    layout.setSpacing(6)
     layout.setAlignment(Qt.AlignCenter)
     icon_label = QtWidgets.QLabel()
     icon_label.setAlignment(Qt.AlignCenter)
@@ -218,8 +219,8 @@ class ActivityPage(QtWidgets.QWidget):
 
     def _build_ui(self) -> None:
         root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(18, 14, 18, 14)
-        root.setSpacing(8)
+        root.setContentsMargins(14, 10, 14, 10)
+        root.setSpacing(6)
         heading = QtWidgets.QHBoxLayout()
         title = QtWidgets.QLabel("Activity")
         title.setObjectName("PageTitle")
@@ -236,9 +237,9 @@ class ActivityPage(QtWidgets.QWidget):
         root.addWidget(self.protection_banner)
 
         content = QtWidgets.QHBoxLayout()
-        content.setSpacing(12)
+        content.setSpacing(10)
         left = QtWidgets.QVBoxLayout()
-        left.setSpacing(8)
+        left.setSpacing(6)
 
         self.pending_banner = PendingBanner()
         self.pending_banner.setVisible(False)
@@ -253,7 +254,7 @@ class ActivityPage(QtWidgets.QWidget):
         self.pending_holder = QtWidgets.QWidget()
         self.pending_layout = QtWidgets.QVBoxLayout(self.pending_holder)
         self.pending_layout.setContentsMargins(0, 0, 0, 0)
-        self.pending_layout.setSpacing(8)
+        self.pending_layout.setSpacing(6)
         self.pending_scroll.setWidget(self.pending_holder)
         self.pending_scroll.setVisible(False)
         left.addWidget(self.pending_scroll)
@@ -261,7 +262,7 @@ class ActivityPage(QtWidgets.QWidget):
         self.missed_box = QtWidgets.QFrame()
         self.missed_box.setObjectName("MissedBox")
         missed_layout = QtWidgets.QHBoxLayout(self.missed_box)
-        missed_layout.setContentsMargins(12, 7, 12, 7)
+        missed_layout.setContentsMargins(10, 5, 10, 5)
         self.missed_label = QtWidgets.QLabel("")
         self.missed_label.setObjectName("MutedLabel")
         self.missed_label.setWordWrap(True)
@@ -306,7 +307,7 @@ class ActivityPage(QtWidgets.QWidget):
         self.conn_holder = QtWidgets.QWidget()
         self.conn_layout = QtWidgets.QVBoxLayout(self.conn_holder)
         self.conn_layout.setContentsMargins(0, 0, 0, 0)
-        self.conn_layout.setSpacing(4)
+        self.conn_layout.setSpacing(3)
         self.conn_layout.addStretch(1)
         self.conn_scroll.setWidget(self.conn_holder)
         left.addWidget(self.conn_scroll, 1)
@@ -951,8 +952,8 @@ class ActivityPage(QtWidgets.QWidget):
                 self.conn_layout.addWidget(header)
                 child_holder = QtWidgets.QWidget()
                 child_layout = QtWidgets.QVBoxLayout(child_holder)
-                child_layout.setContentsMargins(30, 0, 0, 0)
-                child_layout.setSpacing(4)
+                child_layout.setContentsMargins(24, 0, 0, 0)
+                child_layout.setSpacing(3)
                 for view in views:
                     label, kind = statuses[view.key]
                     row = ConnectionRow(
@@ -1173,8 +1174,8 @@ class AppsPage(QtWidgets.QWidget):
 
     def _build_ui(self) -> None:
         root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(18, 14, 18, 14)
-        root.setSpacing(8)
+        root.setContentsMargins(14, 10, 14, 10)
+        root.setSpacing(6)
         header_col = QtWidgets.QVBoxLayout()
         header_col.setSpacing(2)
         title = QtWidgets.QLabel("Apps")
@@ -1188,7 +1189,7 @@ class AppsPage(QtWidgets.QWidget):
         header_col.addWidget(sub)
         root.addLayout(header_col)
         content = QtWidgets.QHBoxLayout()
-        content.setSpacing(12)
+        content.setSpacing(10)
         left = QtWidgets.QVBoxLayout()
         self.scroll = QtWidgets.QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -1926,8 +1927,8 @@ class PermissionsPage(QtWidgets.QWidget):
 
     def _build_ui(self) -> None:
         root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(18, 14, 18, 14)
-        root.setSpacing(8)
+        root.setContentsMargins(14, 10, 14, 10)
+        root.setSpacing(6)
         title = QtWidgets.QLabel("Permissions")
         title.setObjectName("PageTitle")
         root.addWidget(title)
@@ -1944,7 +1945,7 @@ class PermissionsPage(QtWidgets.QWidget):
         holder = QtWidgets.QWidget()
         self.list_layout = QtWidgets.QVBoxLayout(holder)
         self.list_layout.setContentsMargins(0, 0, 0, 0)
-        self.list_layout.setSpacing(10)
+        self.list_layout.setSpacing(6)
         self.scroll.setWidget(holder)
         root.addWidget(self.scroll, 1)
 
@@ -2059,6 +2060,7 @@ class SettingsPage(QtWidgets.QWidget):
     details_requested = pyqtSignal()
     show_welcome_requested = pyqtSignal()
     toggle_protection_requested = pyqtSignal(bool)
+    theme_changed = pyqtSignal(str)
 
     def __init__(self, controller, toast: callable = None, parent=None):
         super().__init__(parent)
@@ -2066,18 +2068,20 @@ class SettingsPage(QtWidgets.QWidget):
         self.toast = toast
         self.service_checks: dict = {}
         self._service_tiles: dict = {}
+        self._theme_tiles: dict = {}
         self._build_ui()
         self.controller.status_changed.connect(self._update_status)
         self.controller.rules_changed.connect(self._on_rules_changed)
         self._update_status(self.controller.status)
         self._sync_service_checks()
+        self._sync_theme_tiles()
 
     def _section_card(self, title: str) -> tuple:
         card = QtWidgets.QFrame()
         card.setObjectName("Card")
         layout = QtWidgets.QVBoxLayout(card)
-        layout.setContentsMargins(16, 14, 16, 14)
-        layout.setSpacing(8)
+        layout.setContentsMargins(12, 10, 12, 10)
+        layout.setSpacing(6)
         head = QtWidgets.QLabel(title)
         head.setObjectName("SectionTitle")
         layout.addWidget(head)
@@ -2091,7 +2095,7 @@ class SettingsPage(QtWidgets.QWidget):
         title.setObjectName("PageTitle")
         outer.addWidget(title)
         subtitle = QtWidgets.QLabel(
-            "Protection status, blocklists and welcome guide."
+            "Appearance, protection status, blocklists and welcome guide."
         )
         subtitle.setObjectName("MutedLabel")
         subtitle.setWordWrap(True)
@@ -2103,9 +2107,36 @@ class SettingsPage(QtWidgets.QWidget):
         holder = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(holder)
         layout.setContentsMargins(0, 0, 4, 0)
-        layout.setSpacing(12)
+        layout.setSpacing(8)
         scroll.setWidget(holder)
         outer.addWidget(scroll, 1)
+
+        # Appearance card
+        card, cl = self._section_card("Appearance")
+        theme_note = QtWidgets.QLabel(
+            "Choose a look for Gatekeeper. Themes change colors and typography "
+            "only — waiting decisions always stay red, and permissions never change."
+        )
+        theme_note.setObjectName("MutedLabel")
+        theme_note.setWordWrap(True)
+        cl.addWidget(theme_note)
+        theme_grid = QtWidgets.QGridLayout()
+        theme_grid.setHorizontalSpacing(10)
+        theme_grid.setVerticalSpacing(9)
+        self._theme_group = QtWidgets.QButtonGroup(self)
+        self._theme_group.setExclusive(True)
+        for idx, info in enumerate(theme.available_themes()):
+            tile = ThemeTile(info)
+            tile.clicked.connect(
+                lambda _checked=False, tid=info["id"]: self._on_theme_selected(tid)
+            )
+            self._theme_group.addButton(tile)
+            theme_grid.addWidget(tile, idx // 2, idx % 2)
+            self._theme_tiles[info["id"]] = tile
+        theme_grid.setColumnStretch(0, 1)
+        theme_grid.setColumnStretch(1, 1)
+        cl.addLayout(theme_grid)
+        layout.addWidget(card)
 
         # Protection card
         card, cl = self._section_card("Protection")
@@ -2250,6 +2281,46 @@ class SettingsPage(QtWidgets.QWidget):
 
     def _on_toggle_clicked(self) -> None:
         self.toggle_protection_requested.emit(self._toggle_on)
+
+    # -- appearance --------------------------------------------------------
+
+    def _current_theme(self) -> str:
+        try:
+            value = self.controller.settings.value("ui/theme", "auto")
+        except Exception:
+            value = "auto"
+        return theme.normalize_theme(value)
+
+    def _sync_theme_tiles(self) -> None:
+        current = self._current_theme()
+        for tid, tile in self._theme_tiles.items():
+            tile.blockSignals(True)
+            tile.setChecked(tid == current)
+            tile.blockSignals(False)
+
+    def set_theme(self, theme_id: str) -> None:
+        """Select a theme tile without emitting the change signal."""
+        normalized = theme.normalize_theme(theme_id)
+        for tid, tile in self._theme_tiles.items():
+            tile.blockSignals(True)
+            tile.setChecked(tid == normalized)
+            tile.blockSignals(False)
+
+    def _on_theme_selected(self, theme_id: str) -> None:
+        theme_id = theme.normalize_theme(theme_id)
+        tile = self._theme_tiles.get(theme_id)
+        if tile is not None and not tile.isChecked():
+            tile.setChecked(True)
+        try:
+            self.controller.settings.setValue("ui/theme", theme_id)
+            self.controller.settings.sync()
+        except Exception:
+            pass
+        self.theme_changed.emit(theme_id)
+        if self.toast:
+            _toast_message(
+                self.toast, f"Theme: {theme.theme_name(theme_id)}", None, 3000
+            )
 
     def _update_about(self) -> None:
         from .. import __version__

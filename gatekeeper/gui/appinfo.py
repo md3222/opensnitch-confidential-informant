@@ -75,6 +75,57 @@ _BUILTIN_APPS: Dict[str, Tuple[str, str, str]] = {
     "git-remote-http": ("Git", "git", "Git remote helper (HTTP)"),
     "git-remote-https": ("Git", "git", "Git remote helper (HTTPS)"),
     "git": ("Git", "git", "Version control"),
+    "gh": ("GitHub CLI", "github", "GitHub command-line tool"),
+    "hub": ("GitHub CLI", "github", "GitHub command-line tool"),
+    "opencode": ("OpenCode", "utilities-terminal", "AI coding assistant"),
+    "code": ("Code", "code", "Code editor"),
+    "code-oss": ("Code", "code-oss", "Code editor"),
+    "codium": ("VSCodium", "vscodium", "Code editor"),
+    "alacritty": ("Alacritty", "utilities-terminal", "Terminal emulator"),
+    "kitty": ("kitty", "utilities-terminal", "Terminal emulator"),
+    "wezterm": ("WezTerm", "utilities-terminal", "Terminal emulator"),
+    "docker": ("Docker", "docker", "Container runtime"),
+    "podman": ("Podman", "podman", "Container runtime"),
+    "steam": ("Steam", "steam", "Game client"),
+    "thunderbird": ("Thunderbird", "thunderbird", "Mail client"),
+    "telegram-desktop": ("Telegram", "telegram", "Messaging client"),
+    "discord": ("Discord", "discord", "Voice and chat client"),
+    "spotify": ("Spotify", "spotify", "Music streaming"),
+}
+
+# Alternate icon names to try when a theme lacks the preferred icon.
+_ICON_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "firefox": ("firefox", "firefox-esr", "org.mozilla.firefox", "web-browser"),
+    "google-chrome": ("google-chrome", "google-chrome-stable", "chrome", "chromium-browser"),
+    "chromium": ("chromium", "chromium-browser", "google-chrome"),
+    "github": ("github", "git", "applications-development"),
+    "git": ("git", "git-gui", "applications-development"),
+    "code": ("code", "code-oss", "com.visualstudio.code", "vscode", "text-editor"),
+    "applications-development": (
+        "applications-development",
+        "applications-development-web",
+        "text-x-script",
+        "utilities-terminal",
+    ),
+    "application-x-executable": (
+        "application-x-executable",
+        "text-x-script",
+        "utilities-terminal",
+        "system-run",
+    ),
+    "utilities-terminal": ("utilities-terminal", "terminal", "utilities-terminal"),
+    "network-workgroup": ("network-workgroup", "applications-internet", "network-wired"),
+    "text-x-script": ("text-x-script", "utilities-terminal", "applications-development"),
+    "system-run": ("system-run", "utilities-terminal"),
+    "phone": ("phone", "smartphone", "device_phone"),
+    "steam": ("steam", "steam-icon"),
+    "thunderbird": ("thunderbird", "thunderbird-esr"),
+    "docker": ("docker", "docker-icon"),
+    "podman": ("podman", "applications-development"),
+    "telegram": ("telegram", "telegram-desktop"),
+    "discord": ("discord", "discord-bin"),
+    "spotify": ("spotify", "spotify-client"),
+    "okular": ("okular", "application-pdf"),
 }
 
 _DEFAULT_ICON = "application-x-executable"
@@ -527,9 +578,21 @@ def app_icon(
     candidates: List[str] = []
     if info.icon_name:
         candidates.append(info.icon_name)
+    for alias in _ICON_ALIASES.get(info.icon_name.lower(), ()):
+        if alias not in candidates:
+            candidates.append(alias)
+    if info.icon_name.lower() in ("application-x-executable", ""):
+        for alias in _ICON_ALIASES.get("application-x-executable", ()):
+            if alias not in candidates:
+                candidates.append(alias)
     for fallback in _FALLBACK_ICON_NAMES:
         if fallback not in candidates:
             candidates.append(fallback)
+
+    try:
+        from . import iconfiles
+    except Exception:  # pragma: no cover - defensive
+        iconfiles = None
 
     for name in candidates:
         try:
@@ -544,7 +607,23 @@ def app_icon(
                 icon = candidate
                 break
         except Exception:
-            continue
+            pass
+        if iconfiles is not None:
+            try:
+                found = iconfiles.find_icon_file(name, size)
+            except Exception:
+                found = None
+            if found:
+                try:
+                    candidate = QIcon(found)
+                except Exception:
+                    candidate = QIcon()
+                try:
+                    if not candidate.isNull():
+                        icon = candidate
+                        break
+                except Exception:
+                    pass
 
     if icon.isNull():
         # Drawing requires a live QGuiApplication; never construct a QPixmap

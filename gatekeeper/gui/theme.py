@@ -1,34 +1,55 @@
-"""Palette-aware Qt stylesheet for Gatekeeper.
+"""Palette-aware Qt stylesheets and built-in visual themes for Gatekeeper.
 
 ``apply_theme(app)`` builds a polished stylesheet from the application's
 current QPalette and QFont, so it follows KDE light/dark schemes automatically
-instead of hardcoding a theme.  Only the safety-alert colors (pending red and
-warning/session amber) are fixed for unmistakable contrast.
+instead of hardcoding a theme.  Pass a theme id (or call
+``apply_theme(app, "obsidian")``) to use one of the built-in high-contrast
+themes:
 
-The stylesheet targets the object names and dynamic states used by the GUI:
-#Header, #Sidebar, #NavButton, #PageTitle, #SectionTitle, #Card, #AppCard,
-#PendingBanner, #PendingCard, #PendingRow, #InspectorDrawer, #Toast,
-#StatusPillOn/Off/Warn, #BadgeAllowed/Blocked/Waiting/Neutral, #MutedLabel,
-#DangerLabel, #FilterChip, #ExpandButton, #InfoBox, #WarningBox,
-QPushButton#PrimaryButton/#DangerButton/#GhostButton/#LinkButton,
-QLineEdit#SearchBox, QListWidget#ConnectionList/#PermissionList, plus
-QPushButton/QToolButton/QCheckBox/QComboBox.
+* ``auto``       — follow the desktop palette (default)
+* ``obsidian``   — Obsidian Neon (deep navy + cyan/violet glow)
+* ``midnight``   — Midnight Blue (command-center blue)
+* ``ultraviolet``— Ultraviolet (indigo + lavender/cyan)
+* ``phosphor``   — Phosphor Terminal (green HUD, monospace)
+* ``amber``      — Amber HUD (carbon + amber, telemetry styling)
+* ``arctic``     — Arctic Glass (bright cool light theme)
+
+Safety colors (pending red, allowed green, warning amber) stay fixed and
+high-contrast in every theme.  Themes only change colors/typography.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from pathlib import Path
 from string import Template
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt5.QtGui import QColor, QPalette
+from PyQt5.QtGui import QColor, QFontDatabase, QPalette
 
-__all__ = ["RED", "RED_DARK", "GREEN", "AMBER", "apply_theme"]
+__all__ = [
+    "RED",
+    "RED_DARK",
+    "GREEN",
+    "AMBER",
+    "THEME_AUTO",
+    "THEMES",
+    "available_themes",
+    "normalize_theme",
+    "theme_name",
+    "active_theme",
+    "is_dark",
+    "chrome",
+    "preview_pixmap",
+    "apply_theme",
+]
 
 RED = "#c62828"
 RED_DARK = "#8e0000"
 GREEN = "#2e7d32"
 AMBER = "#8d6e00"
+
+THEME_AUTO = "auto"
 
 
 # ---------------------------------------------------------------------------
@@ -146,9 +167,9 @@ def _font_sizes(font: Any) -> Dict[str, int]:
     base_pt = max(6.0, min(36.0, base_pt))
     base_int = max(6, int(round(base_pt)))
     return {
-        "page_pt": base_int + 5,
-        "section_pt": base_int + 2,
-        "banner_pt": base_int + 1,
+        "page_pt": base_int + 4,
+        "section_pt": base_int + 1,
+        "banner_pt": base_int,
     }
 
 
@@ -157,16 +178,787 @@ def _hex(color: QColor) -> str:
     return color.name(QColor.HexRgb)
 
 
+def _mono_family() -> str:
+    try:
+        family = QFontDatabase.systemFont(QFontDatabase.FixedFont).family()
+        if family:
+            return family
+    except Exception:
+        pass
+    return "DejaVu Sans Mono"
+
+
+def _shift_hue(color: QColor, degrees: int) -> QColor:
+    try:
+        h, s, v, a = color.getHsv()
+        if h < 0:
+            return QColor(color)
+        shifted = QColor.fromHsv((h + degrees) % 360, max(90, s), max(120, v), a)
+        if shifted.isValid():
+            return shifted
+    except Exception:
+        pass
+    return QColor(color)
+
+
+# ---------------------------------------------------------------------------
+# Built-in theme definitions
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ThemeSpec:
+    id: str
+    name: str
+    description: str
+    dark: bool
+    palette: Dict[str, str] = field(default_factory=dict)
+    extras: Dict[str, str] = field(default_factory=dict)
+    mono_body: bool = False
+
+
+THEMES: Tuple[ThemeSpec, ...] = (
+    ThemeSpec(
+        id=THEME_AUTO,
+        name="Follow desktop",
+        description="Matches your KDE light or dark color scheme automatically.",
+        dark=False,
+    ),
+    ThemeSpec(
+        id="obsidian",
+        name="Obsidian Neon",
+        description="Deep night surfaces with cyan and violet signal glow.",
+        dark=True,
+        palette={
+            "Window": "#0a0f18",
+            "WindowText": "#e8f1fb",
+            "Base": "#0e1522",
+            "Text": "#e8f1fb",
+            "Button": "#151f30",
+            "ButtonText": "#e8f1fb",
+            "AlternateBase": "#111a29",
+            "Mid": "#3a4a61",
+            "Highlight": "#22d3ee",
+            "HighlightedText": "#04121a",
+            "ToolTipBase": "#101a2a",
+            "ToolTipText": "#e8f1fb",
+        },
+        extras={
+            "accent": "#22d3ee",
+            "accent_2": "#7c5cff",
+            "header_left": "#091321",
+            "header_mid": "#0e1d31",
+            "header_right": "#080e18",
+            "header_rule_left": "#22d3ee",
+            "header_rule_right": "#7c5cff",
+            "sidebar_top": "#0c1523",
+            "sidebar_bottom": "#070c14",
+            "sidebar_bg": "#0a111d",
+            "card_top": "#131e2f",
+            "card_bottom": "#0d1624",
+            "card_bg": "#0d1624",
+            "card_border_hi": "#263a56",
+            "border": "#1c2b40",
+            "border_subtle": "#152033",
+            "border_strong": "#2e4363",
+            "tile_bg": "#111b2b",
+            "tile_hover": "#17253a",
+            "muted_text": "#8fa5c2",
+            "scrollbar": "#24364f",
+            "scrollbar_hover": "#22d3ee",
+        },
+    ),
+    ThemeSpec(
+        id="midnight",
+        name="Midnight Blue",
+        description="Command-center navy with electric blue instrumentation.",
+        dark=True,
+        palette={
+            "Window": "#07111f",
+            "WindowText": "#e6f0ff",
+            "Base": "#0b1930",
+            "Text": "#e6f0ff",
+            "Button": "#122645",
+            "ButtonText": "#e6f0ff",
+            "AlternateBase": "#0f203b",
+            "Mid": "#3d5b86",
+            "Highlight": "#4da3ff",
+            "HighlightedText": "#04101f",
+            "ToolTipBase": "#0c1b33",
+            "ToolTipText": "#e6f0ff",
+        },
+        extras={
+            "accent": "#4da3ff",
+            "accent_2": "#38e1d6",
+            "header_left": "#08172d",
+            "header_mid": "#0e2647",
+            "header_right": "#071120",
+            "header_rule_left": "#4da3ff",
+            "header_rule_right": "#38e1d6",
+            "sidebar_top": "#081529",
+            "sidebar_bottom": "#050d18",
+            "sidebar_bg": "#071224",
+            "card_top": "#12294a",
+            "card_bottom": "#0c1e38",
+            "card_bg": "#0c1e38",
+            "card_border_hi": "#274b7c",
+            "border": "#1a355a",
+            "border_subtle": "#132847",
+            "border_strong": "#2c5389",
+            "tile_bg": "#0f2342",
+            "tile_hover": "#173257",
+            "muted_text": "#91a9ca",
+            "scrollbar": "#21416c",
+            "scrollbar_hover": "#4da3ff",
+        },
+    ),
+    ThemeSpec(
+        id="ultraviolet",
+        name="Ultraviolet",
+        description="Indigo-black panels with lavender and cyan accents.",
+        dark=True,
+        palette={
+            "Window": "#0d0a18",
+            "WindowText": "#f1ebff",
+            "Base": "#151024",
+            "Text": "#f1ebff",
+            "Button": "#1f1836",
+            "ButtonText": "#f1ebff",
+            "AlternateBase": "#19132c",
+            "Mid": "#4c3d6e",
+            "Highlight": "#a78bfa",
+            "HighlightedText": "#10081f",
+            "ToolTipBase": "#1a1330",
+            "ToolTipText": "#f1ebff",
+        },
+        extras={
+            "accent": "#a78bfa",
+            "accent_2": "#22d3ee",
+            "header_left": "#130d26",
+            "header_mid": "#1c1238",
+            "header_right": "#0b0816",
+            "header_rule_left": "#a78bfa",
+            "header_rule_right": "#22d3ee",
+            "sidebar_top": "#120d24",
+            "sidebar_bottom": "#080611",
+            "sidebar_bg": "#0f0b1d",
+            "card_top": "#21183a",
+            "card_bottom": "#18122c",
+            "card_bg": "#18122c",
+            "card_border_hi": "#3d2d66",
+            "border": "#2d224d",
+            "border_subtle": "#211936",
+            "border_strong": "#483873",
+            "tile_bg": "#1c1533",
+            "tile_hover": "#281e47",
+            "muted_text": "#a99bc9",
+            "scrollbar": "#3a2c61",
+            "scrollbar_hover": "#a78bfa",
+        },
+    ),
+    ThemeSpec(
+        id="phosphor",
+        name="Phosphor Terminal",
+        description="Green-on-black HUD with monospace console typography.",
+        dark=True,
+        mono_body=True,
+        palette={
+            "Window": "#030806",
+            "WindowText": "#d9ffe8",
+            "Base": "#06110b",
+            "Text": "#d9ffe8",
+            "Button": "#0c2015",
+            "ButtonText": "#d9ffe8",
+            "AlternateBase": "#09190f",
+            "Mid": "#2b5c3f",
+            "Highlight": "#39ff88",
+            "HighlightedText": "#02140a",
+            "ToolTipBase": "#07160e",
+            "ToolTipText": "#d9ffe8",
+        },
+        extras={
+            "accent": "#39ff88",
+            "accent_2": "#00d1b2",
+            "header_left": "#041009",
+            "header_mid": "#081f14",
+            "header_right": "#030a07",
+            "header_rule_left": "#39ff88",
+            "header_rule_right": "#00d1b2",
+            "sidebar_top": "#05110a",
+            "sidebar_bottom": "#020604",
+            "sidebar_bg": "#040d07",
+            "card_top": "#0b1f13",
+            "card_bottom": "#06140c",
+            "card_bg": "#06140c",
+            "card_border_hi": "#1c4f32",
+            "border": "#153b25",
+            "border_subtle": "#0e2919",
+            "border_strong": "#276143",
+            "tile_bg": "#081a0f",
+            "tile_hover": "#0e2a1a",
+            "muted_text": "#87b99c",
+            "scrollbar": "#1b4a30",
+            "scrollbar_hover": "#39ff88",
+        },
+    ),
+    ThemeSpec(
+        id="amber",
+        name="Amber HUD",
+        description="Carbon black with warm amber instrument-panel accents.",
+        dark=True,
+        palette={
+            "Window": "#0d0b08",
+            "WindowText": "#fff1d6",
+            "Base": "#15110b",
+            "Text": "#fff1d6",
+            "Button": "#221b10",
+            "ButtonText": "#fff1d6",
+            "AlternateBase": "#1a150e",
+            "Mid": "#5a4626",
+            "Highlight": "#ffb020",
+            "HighlightedText": "#1a1000",
+            "ToolTipBase": "#1c160e",
+            "ToolTipText": "#fff1d6",
+        },
+        extras={
+            "accent": "#ffb020",
+            "accent_2": "#ff7a18",
+            "header_left": "#171006",
+            "header_mid": "#241808",
+            "header_right": "#0e0a05",
+            "header_rule_left": "#ffb020",
+            "header_rule_right": "#ff7a18",
+            "sidebar_top": "#151007",
+            "sidebar_bottom": "#080604",
+            "sidebar_bg": "#100c06",
+            "card_top": "#21190e",
+            "card_bottom": "#16110a",
+            "card_bg": "#16110a",
+            "card_border_hi": "#4a3619",
+            "border": "#382a15",
+            "border_subtle": "#281e10",
+            "border_strong": "#5b421f",
+            "tile_bg": "#1c150c",
+            "tile_hover": "#292013",
+            "muted_text": "#bfa77f",
+            "scrollbar": "#44331a",
+            "scrollbar_hover": "#ffb020",
+        },
+    ),
+    ThemeSpec(
+        id="arctic",
+        name="Arctic Glass",
+        description="Bright frosted light theme with crisp cyan-blue detail.",
+        dark=False,
+        palette={
+            "Window": "#eef4fb",
+            "WindowText": "#0f1b2d",
+            "Base": "#ffffff",
+            "Text": "#0f1b2d",
+            "Button": "#e2ecf7",
+            "ButtonText": "#0f1b2d",
+            "AlternateBase": "#f4f8fd",
+            "Mid": "#a9bdd4",
+            "Highlight": "#0284c7",
+            "HighlightedText": "#ffffff",
+            "ToolTipBase": "#ffffff",
+            "ToolTipText": "#0f1b2d",
+        },
+        extras={
+            "accent": "#0284c7",
+            "accent_2": "#0d9488",
+            "header_left": "#ffffff",
+            "header_mid": "#eef6ff",
+            "header_right": "#e3f0fd",
+            "header_rule_left": "#0284c7",
+            "header_rule_right": "#0d9488",
+            "sidebar_top": "#f8fbff",
+            "sidebar_bottom": "#e9f2fb",
+            "sidebar_bg": "#f1f7fd",
+            "card_top": "#ffffff",
+            "card_bottom": "#f5faff",
+            "card_bg": "#f5faff",
+            "card_border_hi": "#ffffff",
+            "border": "#cfdcea",
+            "border_subtle": "#dde8f3",
+            "border_strong": "#b4c7dd",
+            "tile_bg": "#eef5fc",
+            "tile_hover": "#e2eefb",
+            "muted_text": "#5b6e86",
+            "scrollbar": "#b9cde1",
+            "scrollbar_hover": "#0284c7",
+        },
+    ),
+)
+
+THEME_BY_ID: Dict[str, ThemeSpec] = {spec.id: spec for spec in THEMES}
+
+_ACTIVE_THEME = THEME_AUTO
+_LAST_MAPPING: Optional[Dict[str, str]] = None
+_LAST_CHROME: Optional[Dict[str, Any]] = None
+_PREVIEW_CACHE: Dict[Tuple[str, int, int], Any] = {}
+
+
+def available_themes() -> List[Dict[str, Any]]:
+    """Return theme metadata for the Settings theme picker."""
+    out: List[Dict[str, Any]] = []
+    for spec in THEMES:
+        accent = spec.extras.get("accent") or "#3daee9"
+        accent2 = spec.extras.get("accent_2") or accent
+        surface = (
+            spec.palette.get("Window", "#eff0f1")
+            if spec.id == THEME_AUTO
+            else spec.extras.get("card_bottom")
+            or spec.palette.get("Base", "#ffffff")
+        )
+        out.append(
+            {
+                "id": spec.id,
+                "name": spec.name,
+                "description": spec.description,
+                "dark": bool(spec.dark),
+                "swatches": [accent, accent2, surface],
+            }
+        )
+    return out
+
+
+def normalize_theme(value: Any) -> str:
+    """Coerce a settings value to a known theme id (falls back to auto)."""
+    try:
+        key = str(value or "").strip().lower()
+    except Exception:
+        return THEME_AUTO
+    if key in THEME_BY_ID:
+        return key
+    aliases = {
+        "system": THEME_AUTO,
+        "desktop": THEME_AUTO,
+        "default": THEME_AUTO,
+        "neon": "obsidian",
+        "obsidian-neon": "obsidian",
+        "dark": "obsidian",
+        "blue": "midnight",
+        "purple": "ultraviolet",
+        "violet": "ultraviolet",
+        "green": "phosphor",
+        "matrix": "phosphor",
+        "terminal": "phosphor",
+        "orange": "amber",
+        "light": "arctic",
+        "glass": "arctic",
+    }
+    return aliases.get(key, THEME_AUTO)
+
+
+def active_theme() -> str:
+    return _ACTIVE_THEME
+
+
+def theme_name(theme_id: Any = None) -> str:
+    key = normalize_theme(_ACTIVE_THEME if theme_id is None else theme_id)
+    return THEME_BY_ID[key].name
+
+
+def _resolve_theme(theme_id: Any = None) -> str:
+    if theme_id is None:
+        return _ACTIVE_THEME
+    return normalize_theme(theme_id)
+
+
+# ---------------------------------------------------------------------------
+# Mapping builder
+# ---------------------------------------------------------------------------
+
+
+def _palette_base_colors(app: Any, theme_id: str) -> Dict[str, QColor]:
+    spec = THEME_BY_ID[theme_id]
+    if theme_id != THEME_AUTO and spec.palette:
+        return {
+            "window": QColor(spec.palette.get("Window", "#eff0f1")),
+            "window_text": QColor(spec.palette.get("WindowText", "#232627")),
+            "base": QColor(spec.palette.get("Base", "#ffffff")),
+            "text": QColor(spec.palette.get("Text", "#232627")),
+            "button": QColor(spec.palette.get("Button", "#eff0f1")),
+            "button_text_raw": QColor(spec.palette.get("ButtonText", "#232627")),
+            "alternate": QColor(spec.palette.get("AlternateBase", "#f7f7f7")),
+            "mid": QColor(spec.palette.get("Mid", "#bdc3c7")),
+            "highlight": QColor(spec.palette.get("Highlight", "#3daee9")),
+            "highlighted_text": QColor(spec.palette.get("HighlightedText", "#ffffff")),
+            "tooltip_base": QColor(spec.palette.get("ToolTipBase", "#ffffdc")),
+            "tooltip_text": QColor(spec.palette.get("ToolTipText", "#232627")),
+        }
+
+    try:
+        palette = app.palette() if app is not None else None
+    except Exception:
+        palette = None
+
+    # Palette-driven base colors (with the same fallbacks as before).
+    window = _palette_color(palette, "Window", "#eff0f1")
+    window_text = _palette_color(palette, "WindowText", "#232627")
+    base = _palette_color(palette, "Base", "#ffffff")
+    text = _palette_color(palette, "Text", "#232627")
+    button = _palette_color(palette, "Button", "#eff0f1")
+    button_text_raw = _palette_color(palette, "ButtonText", "#232627")
+    alternate = _palette_color(palette, "AlternateBase", "#f7f7f7")
+    mid = _palette_color(palette, "Mid", "#bdc3c7")
+    highlight = _palette_color(palette, "Highlight", "#3daee9")
+    highlighted_text = _palette_color(palette, "HighlightedText", "#ffffff")
+    tooltip_base = _palette_color(palette, "ToolTipBase", "#ffffdc")
+    tooltip_text = _palette_color(palette, "ToolTipText", "#232627")
+    return {
+        "window": window,
+        "window_text": window_text,
+        "base": base,
+        "text": text,
+        "button": button,
+        "button_text_raw": button_text_raw,
+        "alternate": alternate,
+        "mid": mid,
+        "highlight": highlight,
+        "highlighted_text": highlighted_text,
+        "tooltip_base": tooltip_base,
+        "tooltip_text": tooltip_text,
+    }
+
+
+def _build_mapping(app: Any, theme_id: str) -> Dict[str, str]:
+    theme_id = normalize_theme(theme_id)
+    spec = THEME_BY_ID[theme_id]
+    extras = spec.extras if theme_id != THEME_AUTO else {}
+
+    colors = _palette_base_colors(app, theme_id)
+    window = colors["window"]
+    window_text = colors["window_text"]
+    base = colors["base"]
+    text = colors["text"]
+    button = colors["button"]
+    button_text_raw = colors["button_text_raw"]
+    alternate = colors["alternate"]
+    mid = colors["mid"]
+    highlight = colors["highlight"]
+    highlighted_text = colors["highlighted_text"]
+    tooltip_base = colors["tooltip_base"]
+    tooltip_text = colors["tooltip_text"]
+
+    try:
+        font = app.font() if app is not None else None
+    except Exception:
+        font = None
+
+    white = QColor("#ffffff")
+    black = QColor("#000000")
+    red = QColor(RED)
+    red_dark = QColor(RED_DARK)
+    green = QColor(GREEN)
+    amber = QColor(AMBER)
+
+    # Readable text roles.
+    button_text = _ensure_contrast(button_text_raw, button, 4.5)
+    selected_text = _ensure_contrast(highlighted_text, highlight, 3.0)
+    muted_text = _ensure_contrast(_mix(window_text, window, 0.40), window, 3.5)
+    disabled_text = _ensure_contrast(_mix(window_text, window, 0.58), window, 2.8)
+    disabled_bg = _mix(button, window, 0.5)
+    danger_text = _ensure_contrast(red, _mix(window, base, 0.5), 4.5)
+    link_color = _ensure_contrast(highlight, _mix(window, base, 0.5), 4.5)
+    link_hover = _mix(link_color, window_text, 0.25)
+    link_pressed = _mix(link_color, window_text, 0.42)
+
+    # Structural colors derived from the palette.
+    border = _mix(mid, window, 0.30)
+    border_subtle = _mix(mid, window, 0.55)
+    border_strong = _mix(mid, window_text, 0.12)
+    card_bg = base
+    card_hover_bg = _mix(base, highlight, 0.07)
+    tile_bg = _mix(card_bg, window, 0.32)
+    tile_hover = _mix(tile_bg, highlight, 0.08)
+    sidebar_bg = _mix(window, base, 0.40)
+    header_bg = _mix(window, base, 0.16)
+    header_top = _mix(header_bg, highlight, 0.07)
+    hover_bg = _mix(base, highlight, 0.14)
+    pressed_bg = _mix(base, highlight, 0.26)
+    checked_bg = _mix(base, highlight, 0.24)
+    checked_hover_bg = _mix(base, highlight, 0.30)
+    checked_border = _mix(base, highlight, 0.55)
+
+    # Button interactions.
+    button_hover_bg = _mix(button, highlight, 0.14)
+    button_pressed_bg = _mix(button, highlight, 0.26)
+
+    # Primary action: preserve palette Highlight hue, adjust only if needed
+    # to keep HighlightedText readable.
+    primary_bg = _fit_background_for_text(highlight, highlighted_text, 4.5)
+    primary_text = _ensure_contrast(highlighted_text, primary_bg, 4.5)
+    primary_border = _mix(primary_bg, black, 0.22)
+    primary_hover = _hover_shift(primary_bg, 0.12)
+    primary_hover_border = _mix(primary_hover, black, 0.22)
+    primary_pressed = _pressed_shift(primary_bg, 0.16)
+    primary_focus = primary_text
+    danger_hover = _mix(red, white, 0.10)
+
+    # Status / info surfaces.
+    green_dark = _mix(green, black, 0.25)
+    amber_dark = _mix(amber, black, 0.25)
+    off_pill_bg = _mix(button, window_text, 0.10)
+    neutral_badge_bg = _mix(base, window_text, 0.08)
+    info_bg = _mix(base, highlight, 0.12)
+    info_border = _mix(base, highlight, 0.45)
+    warning_bg = _mix(base, amber, 0.15)
+    warning_text = _ensure_contrast(window_text, warning_bg, 4.5)
+    sidebar_green = _ensure_contrast(green, tile_bg, 4.5)
+    sidebar_amber = _ensure_contrast(amber, tile_bg, 4.5)
+    sidebar_danger = _ensure_contrast(red, tile_bg, 4.5)
+    toast_bg = _mix(base, highlight, 0.16)
+    scrollbar = _mix(mid, window, 0.18)
+    scrollbar_hover = _mix(highlight, window, 0.35)
+    toast_text = _ensure_contrast(window_text, toast_bg, 4.5)
+    toast_border = _mix(base, highlight, 0.55)
+
+    # Amber session/"while app is open" grouping.
+    session_bg = _mix(base, amber, 0.14)
+    session_border = _mix(base, amber, 0.62)
+    session_text = _ensure_contrast(window_text, session_bg, 4.5)
+
+    # Pending surfaces (fixed red, white text); button variants on red.
+    pending_hover = _mix(red, white, 0.14)
+    pending_pressed = _mix(red, red_dark, 0.35)
+    pending_danger_hover = _mix(red_dark, white, 0.14)
+    pending_danger_pressed = _mix(red_dark, black, 0.25)
+    pending_disabled_bg = _mix(red, red_dark, 0.45)
+    pending_disabled_text = _mix(white, red, 0.22)
+    pending_disabled_border = _mix(red_dark, white, 0.20)
+
+    # High-tech chrome surfaces and gradients.
+    if theme_id == THEME_AUTO:
+        accent = QColor(highlight)
+        accent_2 = _shift_hue(accent, 150)
+        header_left = _mix(header_bg, accent, 0.11)
+        header_mid = header_bg
+        header_right = _mix(header_bg, accent_2, 0.08)
+        header_rule_left = accent
+        header_rule_right = accent_2
+        sidebar_top = _mix(sidebar_bg, white if _relative_luminance(sidebar_bg) < 0.5 else black, 0.05)
+        sidebar_bottom = _mix(sidebar_bg, black if _relative_luminance(sidebar_bg) < 0.5 else white, 0.04)
+        card_top = _mix(card_bg, accent, 0.025)
+        card_bottom = card_bg
+        card_border_hi = _mix(card_bg, accent, 0.22)
+    else:
+        accent = QColor(extras.get("accent") or _hex(highlight))
+        accent_2 = QColor(extras.get("accent_2") or _hex(_shift_hue(accent, 140)))
+        header_left = QColor(extras.get("header_left", _hex(header_bg)))
+        header_mid = QColor(extras.get("header_mid", _hex(header_bg)))
+        header_right = QColor(extras.get("header_right", _hex(header_bg)))
+        header_rule_left = QColor(extras.get("header_rule_left", _hex(accent)))
+        header_rule_right = QColor(extras.get("header_rule_right", _hex(accent_2)))
+        sidebar_top = QColor(extras.get("sidebar_top", _hex(sidebar_bg)))
+        sidebar_bottom = QColor(extras.get("sidebar_bottom", _hex(sidebar_bg)))
+        if extras.get("sidebar_bg"):
+            sidebar_bg = QColor(extras["sidebar_bg"])
+        card_top = QColor(extras.get("card_top", _hex(card_bg)))
+        card_bottom = QColor(extras.get("card_bottom", _hex(card_bg)))
+        if extras.get("card_bg"):
+            card_bg = QColor(extras["card_bg"])
+        card_border_hi = QColor(extras.get("card_border_hi", _hex(_mix(card_bg, accent, 0.30))))
+        if extras.get("border"):
+            border = QColor(extras["border"])
+        if extras.get("border_subtle"):
+            border_subtle = QColor(extras["border_subtle"])
+        if extras.get("border_strong"):
+            border_strong = QColor(extras["border_strong"])
+        if extras.get("tile_bg"):
+            tile_bg = QColor(extras["tile_bg"])
+        if extras.get("tile_hover"):
+            tile_hover = QColor(extras["tile_hover"])
+        if extras.get("muted_text"):
+            muted_text = QColor(extras["muted_text"])
+        if extras.get("scrollbar"):
+            scrollbar = QColor(extras["scrollbar"])
+        if extras.get("scrollbar_hover"):
+            scrollbar_hover = QColor(extras["scrollbar_hover"])
+        # Recompute derived roles touching overridden colors.
+        hover_bg = _mix(base, accent, 0.14)
+        pressed_bg = _mix(base, accent, 0.26)
+        checked_bg = _mix(base, accent, 0.22)
+        checked_hover_bg = _mix(base, accent, 0.30)
+        checked_border = _mix(base, accent, 0.62)
+        card_hover_bg = _mix(card_bg, accent, 0.12)
+        sidebar_green = _ensure_contrast(green, tile_bg, 4.5)
+        sidebar_amber = _ensure_contrast(amber, tile_bg, 4.5)
+        sidebar_danger = _ensure_contrast(red, tile_bg, 4.5)
+        info_bg = _mix(card_bg, accent, 0.14)
+        info_border = _mix(card_bg, accent, 0.48)
+        toast_bg = _mix(card_bg, accent, 0.18)
+        toast_text = _ensure_contrast(window_text, toast_bg, 4.5)
+        toast_border = _mix(card_bg, accent, 0.60)
+        link_color = _ensure_contrast(accent, _mix(window, card_bg, 0.5), 4.5)
+        link_hover = _mix(link_color, window_text, 0.25)
+        link_pressed = _mix(link_color, window_text, 0.42)
+        danger_text = _ensure_contrast(red, _mix(window, card_bg, 0.5), 4.5)
+
+    header_bg = header_mid
+    header_top = header_left
+
+    # Extra visual tokens used by the fancier stylesheet.
+    accent_soft_bg = _mix(base, accent, 0.12)
+    accent_line = _mix(base, accent, 0.55)
+    panel_bg = _mix(card_bg, window, 0.25)
+    row_neutral = accent_2
+    telemetry_bg = _mix(card_bg, window, 0.30)
+    telemetry_border = _mix(telemetry_bg, accent, 0.45)
+    brand_color = _ensure_contrast(window_text, header_mid, 4.5)
+    brand_sub_color = _ensure_contrast(accent, header_mid, 3.5)
+    theme_tile_bg = tile_bg
+    theme_tile_checked_bg = _mix(tile_bg, accent, 0.24)
+    empty_bg_top = panel_bg
+    empty_bg_bottom = _mix(panel_bg, window, 0.35)
+    input_bg = base
+    decision_bg = _mix(card_bg, window, 0.15)
+    pending_top = QColor(RED)
+    pending_bottom = QColor(RED_DARK)
+    pending_glow = _mix(red, white, 0.30)
+
+    mono = _mono_family()
+    mono_font = mono.replace('"', "'")
+    body_font_decl = f'font-family: "{mono_font}";' if spec.mono_body else ""
+    sizes = _font_sizes(font)
+    try:
+        check_icon = Path(__file__).with_name("check.png").as_posix()
+    except Exception:
+        check_icon = ""
+
+    mapping: Dict[str, str] = {
+        "window": _hex(window),
+        "window_text": _hex(window_text),
+        "base": _hex(base),
+        "text": _hex(text),
+        "alternate": _hex(alternate),
+        "button_bg": _hex(button),
+        "button_text": _hex(button_text),
+        "button_hover_bg": _hex(button_hover_bg),
+        "button_pressed_bg": _hex(button_pressed_bg),
+        "disabled_bg": _hex(disabled_bg),
+        "disabled_text": _hex(disabled_text),
+        "border": _hex(border),
+        "border_subtle": _hex(border_subtle),
+        "border_strong": _hex(border_strong),
+        "highlight": _hex(highlight),
+        "highlighted_text": _hex(highlighted_text),
+        "selected_text": _hex(selected_text),
+        "hover_bg": _hex(hover_bg),
+        "pressed_bg": _hex(pressed_bg),
+        "checked_bg": _hex(checked_bg),
+        "checked_hover_bg": _hex(checked_hover_bg),
+        "checked_border": _hex(checked_border),
+        "page_pt": str(sizes["page_pt"]),
+        "section_pt": str(sizes["section_pt"]),
+        "banner_pt": str(sizes["banner_pt"]),
+        "RED": RED,
+        "RED_DARK": RED_DARK,
+        "GREEN": GREEN,
+        "AMBER": AMBER,
+        "green_dark": _hex(green_dark),
+        "amber_dark": _hex(amber_dark),
+        "card_bg": _hex(card_bg),
+        "card_hover_bg": _hex(card_hover_bg),
+        "header_bg": _hex(header_bg),
+        "sidebar_bg": _hex(sidebar_bg),
+        "header_top": _hex(header_top),
+        "tile_bg": _hex(tile_bg),
+        "tile_hover": _hex(tile_hover),
+        "sidebar_green": _hex(sidebar_green),
+        "sidebar_amber": _hex(sidebar_amber),
+        "sidebar_danger": _hex(sidebar_danger),
+        "scrollbar": _hex(scrollbar),
+        "scrollbar_hover": _hex(scrollbar_hover),
+        "check_icon": check_icon,
+        "muted_text": _hex(muted_text),
+        "danger_text": _hex(danger_text),
+        "link_color": _hex(link_color),
+        "link_hover": _hex(link_hover),
+        "link_pressed": _hex(link_pressed),
+        "primary_bg": _hex(primary_bg),
+        "primary_text": _hex(primary_text),
+        "primary_border": _hex(primary_border),
+        "primary_hover": _hex(primary_hover),
+        "primary_hover_border": _hex(primary_hover_border),
+        "primary_pressed": _hex(primary_pressed),
+        "primary_focus": _hex(primary_focus),
+        "danger_hover": _hex(danger_hover),
+        "off_pill_bg": _hex(off_pill_bg),
+        "neutral_badge_bg": _hex(neutral_badge_bg),
+        "info_bg": _hex(info_bg),
+        "info_border": _hex(info_border),
+        "warning_bg": _hex(warning_bg),
+        "warning_text": _hex(warning_text),
+        "toast_bg": _hex(toast_bg),
+        "toast_text": _hex(toast_text),
+        "toast_border": _hex(toast_border),
+        "session_bg": _hex(session_bg),
+        "session_border": _hex(session_border),
+        "session_text": _hex(session_text),
+        "tooltip_base": _hex(tooltip_base),
+        "tooltip_text": _hex(tooltip_text),
+        "pending_hover": _hex(pending_hover),
+        "pending_pressed": _hex(pending_pressed),
+        "pending_danger_hover": _hex(pending_danger_hover),
+        "pending_danger_pressed": _hex(pending_danger_pressed),
+        "pending_disabled_bg": _hex(pending_disabled_bg),
+        "pending_disabled_text": _hex(pending_disabled_text),
+        "pending_disabled_border": _hex(pending_disabled_border),
+        # High-tech chrome tokens
+        "accent": _hex(accent),
+        "accent_2": _hex(accent_2),
+        "accent_soft_bg": _hex(accent_soft_bg),
+        "accent_line": _hex(accent_line),
+        "header_left": _hex(header_left),
+        "header_mid": _hex(header_mid),
+        "header_right": _hex(header_right),
+        "header_rule_left": _hex(header_rule_left),
+        "header_rule_right": _hex(header_rule_right),
+        "sidebar_top": _hex(sidebar_top),
+        "sidebar_bottom": _hex(sidebar_bottom),
+        "card_top": _hex(card_top),
+        "card_bottom": _hex(card_bottom),
+        "card_border_hi": _hex(card_border_hi),
+        "panel_bg": _hex(panel_bg),
+        "telemetry_bg": _hex(telemetry_bg),
+        "telemetry_border": _hex(telemetry_border),
+        "brand_color": _hex(brand_color),
+        "brand_sub_color": _hex(brand_sub_color),
+        "theme_tile_bg": _hex(theme_tile_bg),
+        "theme_tile_checked_bg": _hex(theme_tile_checked_bg),
+        "empty_bg_top": _hex(empty_bg_top),
+        "empty_bg_bottom": _hex(empty_bg_bottom),
+        "input_bg": _hex(input_bg),
+        "decision_bg": _hex(decision_bg),
+        "pending_top": _hex(pending_top),
+        "pending_bottom": _hex(pending_bottom),
+        "pending_glow": _hex(pending_glow),
+        "row_neutral": _hex(row_neutral),
+        "mono_font": mono_font,
+        "body_font_decl": body_font_decl,
+    }
+    return mapping
+
+
 # ---------------------------------------------------------------------------
 # Stylesheet template
 # ---------------------------------------------------------------------------
 
 _QSS_TEMPLATE = Template(
-    """
+    r"""
 /* Base surfaces */
+QWidget {
+    ${body_font_decl}
+}
 QMainWindow, QDialog {
     background-color: ${window};
     color: ${window_text};
+}
+#AppRoot {
+    background: qradialgradient(cx:0.5, cy:0.0, radius:1.15, fx:0.5, fy:0.0,
+        stop:0 ${card_top}, stop:0.40 ${window}, stop:1 ${window});
 }
 QLabel {
     background-color: transparent;
@@ -182,13 +974,22 @@ QToolTip {
 
 /* Header and sidebar */
 #Header {
-    background: qlineargradient(x1:0, y1:0, x2:0, y2:1, stop:0 ${header_top}, stop:1 ${header_bg});
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 ${header_left}, stop:0.55 ${header_mid}, stop:1 ${header_right});
     color: ${window_text};
     border-bottom: 1px solid ${border};
     padding: 0px;
 }
+#HeaderRule {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 ${header_rule_left}, stop:0.55 ${header_rule_right}, stop:1 ${header_right});
+    border: none;
+    min-height: 2px;
+    max-height: 2px;
+}
 #Sidebar {
-    background-color: ${sidebar_bg};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 ${sidebar_top}, stop:1 ${sidebar_bottom});
     color: ${window_text};
     border-right: 1px solid ${border};
     padding: 0px;
@@ -197,8 +998,8 @@ QToolTip {
     background-color: transparent;
     color: ${window_text};
     border: 1px solid transparent;
-    border-radius: 8px;
-    padding: 9px 12px;
+    border-radius: 7px;
+    padding: 6px 10px;
     text-align: left;
     font-weight: normal;
 }
@@ -210,9 +1011,10 @@ QToolTip {
     background-color: ${pressed_bg};
 }
 #NavButton:checked {
-    background-color: ${checked_bg};
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 ${accent_soft_bg}, stop:1 ${checked_bg});
     border: 1px solid ${checked_border};
-    border-left: 3px solid ${highlight};
+    border-left: 3px solid ${accent};
     color: ${window_text};
     font-weight: bold;
 }
@@ -228,8 +1030,10 @@ QToolTip {
     border-color: ${border};
 }
 #SidebarStatus {
-    background-color: ${tile_bg};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 ${card_top}, stop:1 ${card_bottom});
     border: 1px solid ${border};
+    border-top: 1px solid ${card_border_hi};
     border-radius: 9px;
 }
 #SidebarStatus QLabel {
@@ -264,6 +1068,12 @@ QToolTip {
     color: ${muted_text};
     font-size: 8pt;
 }
+#SidebarTelemetry {
+    color: ${accent};
+    font-size: 7.5pt;
+    font-family: "${mono_font}";
+    font-weight: bold;
+}
 #MenuButton {
     font-size: 14pt;
     font-weight: bold;
@@ -272,6 +1082,31 @@ QToolTip {
 #MenuButton::menu-indicator {
     image: none;
     width: 0px;
+}
+
+/* Brand and telemetry */
+#Brand {
+    background-color: transparent;
+    color: ${brand_color};
+    font-size: ${section_pt}pt;
+    font-weight: bold;
+}
+#BrandSub {
+    background-color: transparent;
+    color: ${brand_sub_color};
+    font-size: 6.5pt;
+    font-weight: bold;
+    font-family: "${mono_font}";
+}
+#TelemetryLabel {
+    background-color: ${telemetry_bg};
+    color: ${accent};
+    border: 1px solid ${telemetry_border};
+    border-radius: 11px;
+    padding: 3px 8px;
+    font-family: "${mono_font}";
+    font-size: 7.5pt;
+    font-weight: bold;
 }
 
 /* Typography */
@@ -301,22 +1136,26 @@ QToolTip {
 
 /* Cards and panels */
 #Card {
-    background-color: ${card_bg};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 ${card_top}, stop:1 ${card_bottom});
     color: ${text};
     border: 1px solid ${border};
-    border-radius: 12px;
-    padding: 12px;
+    border-top: 1px solid ${card_border_hi};
+    border-radius: 10px;
+    padding: 10px;
 }
 #AppCard {
-    background-color: ${card_bg};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 ${card_top}, stop:1 ${card_bottom});
     color: ${text};
     border: 1px solid ${border};
-    border-radius: 10px;
-    padding: 3px 5px;
+    border-top: 1px solid ${card_border_hi};
+    border-radius: 9px;
+    padding: 2px 4px;
 }
 #AppCard:hover {
     background-color: ${card_hover_bg};
-    border-color: ${highlight};
+    border-color: ${accent};
 }
 #ServiceTile {
     background-color: ${tile_bg};
@@ -325,7 +1164,7 @@ QToolTip {
 }
 #ServiceTile:hover {
     background-color: ${tile_hover};
-    border-color: ${border_strong};
+    border-color: ${accent_line};
 }
 #ServiceTile[checked="true"] {
     background-color: ${checked_bg};
@@ -340,7 +1179,8 @@ QToolTip {
     font-size: 8.5pt;
 }
 #EmptyStateCard {
-    background-color: ${tile_bg};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 ${empty_bg_top}, stop:1 ${empty_bg_bottom});
     border: 1px dashed ${border_strong};
     border-radius: 12px;
 }
@@ -350,8 +1190,9 @@ QToolTip {
     border-radius: 13px;
 }
 #DecisionSummary {
-    background-color: ${tile_bg};
+    background-color: ${decision_bg};
     border: 1px solid ${border};
+    border-left: 3px solid ${accent};
     border-radius: 10px;
 }
 #DecisionTitle {
@@ -365,17 +1206,20 @@ QToolTip {
     font-weight: bold;
 }
 #InspectorDrawer {
-    background-color: ${card_bg};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 ${card_top}, stop:1 ${card_bottom});
     color: ${text};
     border-left: 1px solid ${border};
+    border-top: 1px solid ${card_border_hi};
     padding: 14px;
 }
 #InfoBox {
     background-color: ${info_bg};
     color: ${window_text};
     border: 1px solid ${info_border};
+    border-left: 3px solid ${accent};
     border-radius: 8px;
-    padding: 10px 12px;
+    padding: 7px 9px;
 }
 #WarningBox {
     background-color: ${warning_bg};
@@ -383,14 +1227,15 @@ QToolTip {
     border: 1px solid ${AMBER};
     border-left: 4px solid ${AMBER};
     border-radius: 8px;
-    padding: 10px 12px;
+    padding: 7px 9px;
 }
 #Toast {
-    background-color: ${toast_bg};
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 ${toast_bg}, stop:1 ${card_bottom});
     color: ${toast_text};
     border: 1px solid ${toast_border};
-    border-radius: 10px;
-    padding: 10px 14px;
+    border-radius: 9px;
+    padding: 7px 11px;
 }
 #Toast QLabel {
     color: ${toast_text};
@@ -398,11 +1243,12 @@ QToolTip {
 
 /* Pending decisions: always strong red with white text */
 #PendingBanner {
-    background-color: ${RED};
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 ${pending_top}, stop:1 ${pending_bottom});
     color: #ffffff;
-    border: 1px solid ${RED_DARK};
-    border-radius: 8px;
-    padding: 10px 14px;
+    border: 1px solid ${pending_glow};
+    border-radius: 9px;
+    padding: 7px 12px;
     font-size: ${banner_pt}pt;
     font-weight: bold;
 }
@@ -411,11 +1257,12 @@ QToolTip {
     font-weight: bold;
 }
 #PendingCard {
-    background-color: ${RED};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 ${pending_top}, stop:1 ${pending_bottom});
     color: #ffffff;
-    border: 2px solid ${RED_DARK};
+    border: 2px solid ${pending_glow};
     border-radius: 10px;
-    padding: 14px;
+    padding: 10px;
 }
 #PendingCard QLabel {
     color: #ffffff;
@@ -439,11 +1286,12 @@ QToolTip {
 /* Status pills and badges */
 #StatusPillOn, #StatusPillOff, #StatusPillWarn {
     border-radius: 10px;
-    padding: 3px 10px;
+    padding: 2px 8px;
     font-weight: bold;
 }
 #StatusPillOn, QLabel#StatusPillOn {
-    background-color: ${GREEN};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 ${GREEN}, stop:1 ${green_dark});
     color: #ffffff;
     border: 1px solid ${green_dark};
 }
@@ -459,7 +1307,8 @@ QToolTip {
     color: ${window_text};
 }
 #StatusPillWarn, QLabel#StatusPillWarn {
-    background-color: ${AMBER};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 ${AMBER}, stop:1 ${amber_dark});
     color: #ffffff;
     border: 1px solid ${amber_dark};
 }
@@ -468,7 +1317,7 @@ QToolTip {
 }
 #BadgeAllowed, #BadgeBlocked, #BadgeWaiting, #BadgeNeutral {
     border-radius: 9px;
-    padding: 2px 8px;
+    padding: 1px 7px;
     font-weight: bold;
 }
 #BadgeAllowed, QLabel#BadgeAllowed {
@@ -521,18 +1370,19 @@ QLabel[group="session"], QPushButton[group="session"], QToolButton[group="sessio
     background-color: ${base};
     color: ${text};
     border: 1px solid ${border_strong};
-    border-radius: 13px;
-    padding: 5px 12px;
+    border-radius: 12px;
+    padding: 4px 10px;
 }
 #FilterChip:hover {
     background-color: ${hover_bg};
-    border-color: ${highlight};
+    border-color: ${accent};
 }
 #FilterChip:checked {
-    background-color: ${checked_bg};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 ${checked_bg}, stop:1 ${accent_soft_bg});
     border: 1px solid ${checked_border};
     color: ${window_text};
-    font-weight: bold;
+    font-weight: normal;
 }
 #FilterChip:checked:hover {
     background-color: ${checked_hover_bg};
@@ -549,8 +1399,8 @@ QLabel[group="session"], QPushButton[group="session"], QToolButton[group="sessio
     background-color: transparent;
     color: ${muted_text};
     border: 1px solid transparent;
-    border-radius: 10px;
-    padding: 3px 9px;
+    border-radius: 9px;
+    padding: 2px 8px;
     font-weight: normal;
 }
 #CompactChip:hover {
@@ -561,7 +1411,7 @@ QLabel[group="session"], QPushButton[group="session"], QToolButton[group="sessio
     background-color: ${checked_bg};
     border: 1px solid ${checked_border};
     color: ${window_text};
-    font-weight: normal;
+    font-weight: bold;
 }
 #CompactChip:checked:hover {
     background-color: ${checked_hover_bg};
@@ -581,11 +1431,11 @@ QPushButton {
     color: ${button_text};
     border: 1px solid ${border_strong};
     border-radius: 6px;
-    padding: 6px 12px;
+    padding: 5px 10px;
 }
 QPushButton:hover {
     background-color: ${button_hover_bg};
-    border-color: ${highlight};
+    border-color: ${accent};
 }
 QPushButton:pressed {
     background-color: ${button_pressed_bg};
@@ -599,11 +1449,12 @@ QPushButton:disabled {
     border: 1px solid ${border};
 }
 QPushButton#PrimaryButton {
-    background-color: ${primary_bg};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 ${primary_bg}, stop:1 ${primary_hover});
     color: ${primary_text};
     border: 1px solid ${primary_border};
     border-radius: 6px;
-    padding: 7px 14px;
+    padding: 5px 11px;
     font-weight: bold;
 }
 QPushButton#PrimaryButton:hover {
@@ -621,12 +1472,24 @@ QPushButton#PrimaryButton:disabled {
     color: ${disabled_text};
     border: 1px solid ${border};
 }
+QPushButton#SecondaryButton {
+    background-color: ${button_bg};
+    color: ${button_text};
+    border: 1px solid ${border_strong};
+    border-radius: 6px;
+    padding: 5px 11px;
+}
+QPushButton#SecondaryButton:hover {
+    background-color: ${button_hover_bg};
+    border-color: ${accent};
+}
 QPushButton#DangerButton {
-    background-color: ${RED};
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 ${RED}, stop:1 ${RED_DARK});
     color: #ffffff;
     border: 1px solid ${RED_DARK};
     border-radius: 6px;
-    padding: 7px 14px;
+    padding: 5px 11px;
     font-weight: bold;
 }
 QPushButton#DangerButton:hover {
@@ -649,11 +1512,11 @@ QPushButton#GhostButton {
     color: ${window_text};
     border: 1px solid ${border_strong};
     border-radius: 6px;
-    padding: 7px 14px;
+    padding: 5px 11px;
 }
 QPushButton#GhostButton:hover {
     background-color: ${hover_bg};
-    border-color: ${highlight};
+    border-color: ${accent};
 }
 QPushButton#GhostButton:pressed {
     background-color: ${pressed_bg};
@@ -671,7 +1534,7 @@ QPushButton#LinkButton {
     color: ${link_color};
     border: 1px solid transparent;
     border-radius: 4px;
-    padding: 4px 6px;
+    padding: 3px 5px;
     text-align: left;
 }
 QPushButton#LinkButton:hover {
@@ -690,9 +1553,49 @@ QPushButton#LinkButton:disabled {
     border-color: transparent;
 }
 
+/* Theme picker tiles */
+QPushButton#ThemeTile {
+    background-color: ${theme_tile_bg};
+    color: ${window_text};
+    border: 1px solid ${border};
+    border-radius: 10px;
+    padding: 6px;
+    text-align: left;
+}
+QPushButton#ThemeTile:hover {
+    background-color: ${tile_hover};
+    border-color: ${accent_line};
+}
+QPushButton#ThemeTile:checked {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 ${theme_tile_checked_bg}, stop:1 ${accent_soft_bg});
+    border: 2px solid ${accent};
+}
+QPushButton#ThemeTile:focus {
+    border: 2px solid ${highlight};
+}
+#ThemeName {
+    background-color: transparent;
+    color: ${window_text};
+    font-weight: bold;
+    font-size: ${banner_pt}pt;
+}
+#ThemeDesc {
+    background-color: transparent;
+    color: ${muted_text};
+    font-size: 7.5pt;
+}
+#ThemeMeta {
+    background-color: transparent;
+    color: ${accent};
+    font-size: 6.5pt;
+    font-weight: bold;
+    font-family: "${mono_font}";
+}
+
 /* Buttons placed on red pending surfaces stay legible */
 #PendingBanner QPushButton#PrimaryButton, #PendingCard QPushButton#PrimaryButton, #PendingRow QPushButton#PrimaryButton {
-    background-color: #ffffff;
+    background: #ffffff;
     color: ${RED_DARK};
     border: 1px solid #ffffff;
 }
@@ -707,7 +1610,7 @@ QPushButton#LinkButton:disabled {
     border: 2px solid ${highlight};
 }
 #PendingBanner QPushButton#DangerButton, #PendingCard QPushButton#DangerButton, #PendingRow QPushButton#DangerButton {
-    background-color: ${RED_DARK};
+    background: ${RED_DARK};
     color: #ffffff;
     border: 1px solid #ffffff;
 }
@@ -754,11 +1657,11 @@ QPushButton#LinkButton:disabled {
 
 /* Inputs */
 QLineEdit, QPlainTextEdit {
-    background-color: ${base};
+    background-color: ${input_bg};
     color: ${text};
     border: 1px solid ${border_strong};
     border-radius: 6px;
-    padding: 5px 8px;
+    padding: 4px 7px;
     selection-background-color: ${highlight};
     selection-color: ${selected_text};
 }
@@ -774,13 +1677,13 @@ QLineEdit#SearchBox {
     background-color: ${base};
     color: ${text};
     border: 1px solid ${border_strong};
-    border-radius: 14px;
-    padding: 6px 12px;
+    border-radius: 13px;
+    padding: 4px 10px;
     selection-background-color: ${highlight};
     selection-color: ${selected_text};
 }
 QLineEdit#SearchBox:hover {
-    border-color: ${highlight};
+    border-color: ${accent};
 }
 QLineEdit#SearchBox:focus {
     border: 2px solid ${highlight};
@@ -803,8 +1706,8 @@ QCheckBox:disabled {
     color: ${disabled_text};
 }
 QCheckBox::indicator {
-    width: 18px;
-    height: 18px;
+    width: 16px;
+    height: 16px;
     border-radius: 5px;
     border: 1px solid ${border_strong};
     background-color: ${base};
@@ -830,12 +1733,12 @@ QComboBox {
     color: ${text};
     border: 1px solid ${border_strong};
     border-radius: 6px;
-    padding: 5px 10px;
+    padding: 4px 8px;
     selection-background-color: ${highlight};
     selection-color: ${selected_text};
 }
 QComboBox:hover {
-    border-color: ${highlight};
+    border-color: ${accent};
 }
 QComboBox:focus {
     border: 2px solid ${highlight};
@@ -859,7 +1762,7 @@ QToolButton {
     color: ${window_text};
     border: 1px solid transparent;
     border-radius: 6px;
-    padding: 5px 8px;
+    padding: 4px 6px;
 }
 QToolButton:hover {
     background-color: ${hover_bg};
@@ -913,7 +1816,7 @@ QListWidget#ConnectionList:focus, QListWidget#PermissionList:focus {
     border: 2px solid ${highlight};
 }
 QListWidget#ConnectionList::item, QListWidget#PermissionList::item {
-    padding: 8px 10px;
+    padding: 5px 8px;
     border-bottom: 1px solid ${border_subtle};
     border-radius: 5px;
 }
@@ -1002,12 +1905,6 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
 }
 
 /* Additional object names used by Gatekeeper views */
-#Brand {
-    background-color: transparent;
-    color: ${window_text};
-    font-size: ${section_pt}pt;
-    font-weight: bold;
-}
 #CardTitle, #RowTitle, #DrawerTitle {
     background-color: transparent;
     color: ${window_text};
@@ -1033,13 +1930,14 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
     border-radius: 8px;
 }
 #ConnectionRow, #AppTreeHeader, #PermissionRow {
-    background-color: ${card_bg};
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+        stop:0 ${card_top}, stop:1 ${card_bottom});
     border: 1px solid ${border};
     border-radius: 10px;
 }
 #ConnectionRow:hover, #AppTreeHeader:hover, #PermissionRow:hover {
     background-color: ${card_hover_bg};
-    border-color: ${highlight};
+    border-color: ${accent};
 }
 #AppTreeHeader #TreeChevron {
     color: ${muted_text};
@@ -1064,6 +1962,16 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
     background-color: ${checked_bg};
     border: 2px solid ${highlight};
 }
+/* Left status signal stripes on live rows */
+#ConnectionRow[kind="allowed"] {
+    border-left: 3px solid ${GREEN};
+}
+#ConnectionRow[kind="blocked"], #ConnectionRow[kind="waiting"] {
+    border-left: 3px solid ${RED};
+}
+#ConnectionRow[kind="neutral"] {
+    border-left: 3px solid ${row_neutral};
+}
 #PendingBanner #PendingBannerTitle {
     color: #ffffff;
     font-size: ${banner_pt}pt;
@@ -1087,7 +1995,7 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
     border: 1px solid #ffffff;
 }
 #PendingBanner QPushButton#SecondaryButton, #PendingCard QPushButton#SecondaryButton, #PendingRow QPushButton#SecondaryButton {
-    background-color: #ffffff;
+    background: #ffffff;
     color: ${RED_DARK};
     border: 1px solid #ffffff;
 }
@@ -1119,6 +2027,7 @@ QLineEdit:focus, QListWidget:focus {
 }
 #PermissionRow {
     background-color: transparent;
+    border: 1px solid transparent;
     border-bottom: 1px solid ${border_subtle};
     border-radius: 4px;
 }
@@ -1134,13 +2043,16 @@ QLineEdit:focus, QListWidget:focus {
     min-width: 0;
 }
 #RowSpeed {
-    color: ${text};
+    color: ${accent};
     font-weight: bold;
+    font-family: "${mono_font}";
+    font-size: 8.5pt;
 }
 #PendingBanner #InfoBox, #PendingCard #InfoBox, #PendingRow #InfoBox {
     background-color: transparent;
     color: #ffffff;
     border: 1px solid rgba(255, 255, 255, 0.75);
+    border-left: 3px solid #ffffff;
 }
 #PendingCard QPushButton {
     padding: 6px 10px;
@@ -1177,201 +2089,6 @@ QLineEdit:focus, QListWidget:focus {
 )
 
 
-def _build_stylesheet(app: Any) -> str:
-    try:
-        palette = app.palette()
-    except Exception:
-        palette = None
-    try:
-        font = app.font()
-    except Exception:
-        font = None
-
-    # Palette-driven base colors.
-    window = _palette_color(palette, "Window", "#eff0f1")
-    window_text = _palette_color(palette, "WindowText", "#232627")
-    base = _palette_color(palette, "Base", "#ffffff")
-    text = _palette_color(palette, "Text", "#232627")
-    button = _palette_color(palette, "Button", "#eff0f1")
-    button_text_raw = _palette_color(palette, "ButtonText", "#232627")
-    alternate = _palette_color(palette, "AlternateBase", "#f7f7f7")
-    mid = _palette_color(palette, "Mid", "#bdc3c7")
-    highlight = _palette_color(palette, "Highlight", "#3daee9")
-    highlighted_text = _palette_color(palette, "HighlightedText", "#ffffff")
-    tooltip_base = _palette_color(palette, "ToolTipBase", "#ffffdc")
-    tooltip_text = _palette_color(palette, "ToolTipText", "#232627")
-
-    white = QColor("#ffffff")
-    black = QColor("#000000")
-    red = QColor(RED)
-    red_dark = QColor(RED_DARK)
-    green = QColor(GREEN)
-    amber = QColor(AMBER)
-
-    # Readable text roles.
-    button_text = _ensure_contrast(button_text_raw, button, 4.5)
-    selected_text = _ensure_contrast(highlighted_text, highlight, 3.0)
-    muted_text = _ensure_contrast(_mix(window_text, window, 0.40), window, 3.5)
-    disabled_text = _ensure_contrast(_mix(window_text, window, 0.58), window, 2.8)
-    disabled_bg = _mix(button, window, 0.5)
-    danger_text = _ensure_contrast(red, _mix(window, base, 0.5), 4.5)
-    link_color = _ensure_contrast(highlight, _mix(window, base, 0.5), 4.5)
-    link_hover = _mix(link_color, window_text, 0.25)
-    link_pressed = _mix(link_color, window_text, 0.42)
-
-    # Structural colors derived from the palette.
-    border = _mix(mid, window, 0.30)
-    border_subtle = _mix(mid, window, 0.55)
-    border_strong = _mix(mid, window_text, 0.12)
-    card_bg = base
-    card_hover_bg = _mix(base, highlight, 0.07)
-    tile_bg = _mix(card_bg, window, 0.32)
-    tile_hover = _mix(tile_bg, highlight, 0.08)
-    sidebar_bg = _mix(window, base, 0.40)
-    header_bg = _mix(window, base, 0.16)
-    header_top = _mix(header_bg, highlight, 0.07)
-    hover_bg = _mix(base, highlight, 0.14)
-    pressed_bg = _mix(base, highlight, 0.26)
-    checked_bg = _mix(base, highlight, 0.24)
-    checked_hover_bg = _mix(base, highlight, 0.30)
-    checked_border = _mix(base, highlight, 0.55)
-
-    # Button interactions.
-    button_hover_bg = _mix(button, highlight, 0.14)
-    button_pressed_bg = _mix(button, highlight, 0.26)
-
-    # Primary action: preserve palette Highlight hue, adjust only if needed
-    # to keep HighlightedText readable.
-    primary_bg = _fit_background_for_text(highlight, highlighted_text, 4.5)
-    primary_text = _ensure_contrast(highlighted_text, primary_bg, 4.5)
-    primary_border = _mix(primary_bg, black, 0.22)
-    primary_hover = _hover_shift(primary_bg, 0.12)
-    primary_hover_border = _mix(primary_hover, black, 0.22)
-    primary_pressed = _pressed_shift(primary_bg, 0.16)
-    primary_focus = primary_text
-    danger_hover = _mix(red, white, 0.10)
-
-    # Status / info surfaces.
-    green_dark = _mix(green, black, 0.25)
-    amber_dark = _mix(amber, black, 0.25)
-    off_pill_bg = _mix(button, window_text, 0.10)
-    neutral_badge_bg = _mix(base, window_text, 0.08)
-    info_bg = _mix(base, highlight, 0.12)
-    info_border = _mix(base, highlight, 0.45)
-    warning_bg = _mix(base, amber, 0.15)
-    warning_text = _ensure_contrast(window_text, warning_bg, 4.5)
-    sidebar_green = _ensure_contrast(green, tile_bg, 4.5)
-    sidebar_amber = _ensure_contrast(amber, tile_bg, 4.5)
-    sidebar_danger = _ensure_contrast(red, tile_bg, 4.5)
-    toast_bg = _mix(base, highlight, 0.16)
-    scrollbar = _mix(mid, window, 0.18)
-    scrollbar_hover = _mix(highlight, window, 0.35)
-    toast_text = _ensure_contrast(window_text, toast_bg, 4.5)
-    toast_border = _mix(base, highlight, 0.55)
-
-    # Amber session/"while app is open" grouping.
-    session_bg = _mix(base, amber, 0.14)
-    session_border = _mix(base, amber, 0.62)
-    session_text = _ensure_contrast(window_text, session_bg, 4.5)
-
-    # Pending surfaces (fixed red, white text); button variants on red.
-    pending_hover = _mix(red, white, 0.14)
-    pending_pressed = _mix(red, red_dark, 0.35)
-    pending_danger_hover = _mix(red_dark, white, 0.14)
-    pending_danger_pressed = _mix(red_dark, black, 0.25)
-    pending_disabled_bg = _mix(red, red_dark, 0.45)
-    pending_disabled_text = _mix(white, red, 0.22)
-    pending_disabled_border = _mix(red_dark, white, 0.20)
-
-    sizes = _font_sizes(font)
-    try:
-        check_icon = Path(__file__).with_name("check.png").as_posix()
-    except Exception:
-        check_icon = ""
-
-    mapping: Dict[str, str] = {
-        "window": _hex(window),
-        "window_text": _hex(window_text),
-        "base": _hex(base),
-        "text": _hex(text),
-        "alternate": _hex(alternate),
-        "button_bg": _hex(button),
-        "button_text": _hex(button_text),
-        "button_hover_bg": _hex(button_hover_bg),
-        "button_pressed_bg": _hex(button_pressed_bg),
-        "disabled_bg": _hex(disabled_bg),
-        "disabled_text": _hex(disabled_text),
-        "border": _hex(border),
-        "border_subtle": _hex(border_subtle),
-        "border_strong": _hex(border_strong),
-        "highlight": _hex(highlight),
-        "highlighted_text": _hex(highlighted_text),
-        "selected_text": _hex(selected_text),
-        "hover_bg": _hex(hover_bg),
-        "pressed_bg": _hex(pressed_bg),
-        "checked_bg": _hex(checked_bg),
-        "checked_hover_bg": _hex(checked_hover_bg),
-        "checked_border": _hex(checked_border),
-        "page_pt": str(sizes["page_pt"]),
-        "section_pt": str(sizes["section_pt"]),
-        "banner_pt": str(sizes["banner_pt"]),
-        "RED": RED,
-        "RED_DARK": RED_DARK,
-        "GREEN": GREEN,
-        "AMBER": AMBER,
-        "green_dark": _hex(green_dark),
-        "amber_dark": _hex(amber_dark),
-        "card_bg": _hex(card_bg),
-        "card_hover_bg": _hex(card_hover_bg),
-        "header_bg": _hex(header_bg),
-        "sidebar_bg": _hex(sidebar_bg),
-        "header_top": _hex(header_top),
-        "tile_bg": _hex(tile_bg),
-        "tile_hover": _hex(tile_hover),
-        "sidebar_green": _hex(sidebar_green),
-        "sidebar_amber": _hex(sidebar_amber),
-        "sidebar_danger": _hex(sidebar_danger),
-        "scrollbar": _hex(scrollbar),
-        "scrollbar_hover": _hex(scrollbar_hover),
-        "check_icon": check_icon,
-        "muted_text": _hex(muted_text),
-        "danger_text": _hex(danger_text),
-        "link_color": _hex(link_color),
-        "link_hover": _hex(link_hover),
-        "link_pressed": _hex(link_pressed),
-        "primary_bg": _hex(primary_bg),
-        "primary_text": _hex(primary_text),
-        "primary_border": _hex(primary_border),
-        "primary_hover": _hex(primary_hover),
-        "primary_hover_border": _hex(primary_hover_border),
-        "primary_pressed": _hex(primary_pressed),
-        "primary_focus": _hex(primary_focus),
-        "danger_hover": _hex(danger_hover),
-        "off_pill_bg": _hex(off_pill_bg),
-        "neutral_badge_bg": _hex(neutral_badge_bg),
-        "info_bg": _hex(info_bg),
-        "info_border": _hex(info_border),
-        "warning_bg": _hex(warning_bg),
-        "warning_text": _hex(warning_text),
-        "toast_bg": _hex(toast_bg),
-        "toast_text": _hex(toast_text),
-        "toast_border": _hex(toast_border),
-        "session_bg": _hex(session_bg),
-        "session_border": _hex(session_border),
-        "session_text": _hex(session_text),
-        "tooltip_base": _hex(tooltip_base),
-        "tooltip_text": _hex(tooltip_text),
-        "pending_hover": _hex(pending_hover),
-        "pending_pressed": _hex(pending_pressed),
-        "pending_danger_hover": _hex(pending_danger_hover),
-        "pending_danger_pressed": _hex(pending_danger_pressed),
-        "pending_disabled_bg": _hex(pending_disabled_bg),
-        "pending_disabled_text": _hex(pending_disabled_text),
-        "pending_disabled_border": _hex(pending_disabled_border),
-    }
-    return _QSS_TEMPLATE.substitute(mapping)
-
-
 _FALLBACK_QSS = """
 QMainWindow, QDialog { background-color: #eff0f1; color: #232627; }
 #PendingBanner, #PendingCard, #PendingRow { background-color: #c62828; color: #ffffff; }
@@ -1380,20 +2097,258 @@ QLineEdit:focus, QListWidget:focus { border: 2px solid #3daee9; }
 """
 
 
-def apply_theme(app: Any) -> None:
-    """Apply the palette-aware Gatekeeper stylesheet to ``app``.
+def _chrome_from_mapping(theme_id: str, mapping: Dict[str, str]) -> Dict[str, Any]:
+    spec = THEME_BY_ID[theme_id]
+    dark = bool(spec.dark)
+    if theme_id == THEME_AUTO:
+        try:
+            window = QColor(mapping["window"])
+            dark = _relative_luminance(window) < 0.38
+        except Exception:
+            dark = False
+    return {
+        "id": theme_id,
+        "name": spec.name,
+        "dark": dark,
+        "surface": mapping["card_bottom"],
+        "window": mapping["window"],
+        "base": mapping["base"],
+        "text": mapping["window_text"],
+        "muted": mapping["muted_text"],
+        "accent": mapping["accent"],
+        "accent_2": mapping["accent_2"],
+        "icon": "#d7e3f4" if dark else "#2c3a4d",
+        "icon_muted": mapping["muted_text"],
+        "icon_active": mapping["accent"],
+        "swatches": [mapping["accent"], mapping["accent_2"], mapping["card_bottom"]],
+    }
 
-    Also hooks ``QApplication.paletteChanged`` once so switching the desktop
-    between light and dark schemes at runtime restyles the open windows.
+
+def _build_stylesheet(app: Any, theme_id: str = THEME_AUTO) -> str:
+    theme_id = normalize_theme(theme_id)
+    mapping = _build_mapping(app, theme_id)
+    global _LAST_MAPPING, _LAST_CHROME
+    _LAST_MAPPING = dict(mapping)
+    _LAST_CHROME = _chrome_from_mapping(theme_id, mapping)
+    return _QSS_TEMPLATE.substitute(mapping)
+
+
+def chrome(theme_id: Any = None) -> Dict[str, Any]:
+    """Return chrome colors for custom-painted UI (icons, badges, previews)."""
+    global _LAST_MAPPING, _LAST_CHROME
+    if theme_id is None:
+        target = _ACTIVE_THEME
+    else:
+        target = normalize_theme(theme_id)
+    if target == _ACTIVE_THEME and _LAST_CHROME is not None and _LAST_MAPPING is not None:
+        return dict(_LAST_CHROME)
+    app = None
+    try:
+        from PyQt5.QtWidgets import QApplication
+
+        app = QApplication.instance()
+    except Exception:
+        app = None
+    try:
+        mapping = _build_mapping(app, target)
+        info = _chrome_from_mapping(target, mapping)
+        if target == _ACTIVE_THEME:
+            _LAST_MAPPING = mapping
+            _LAST_CHROME = info
+        return dict(info)
+    except Exception:
+        return {
+            "id": target,
+            "name": theme_name(target),
+            "dark": bool(THEME_BY_ID[target].dark),
+            "surface": "#1a2332",
+            "window": "#0e1522",
+            "base": "#131c2b",
+            "text": "#e8f1fb",
+            "muted": "#8fa5c2",
+            "accent": "#22d3ee",
+            "accent_2": "#7c5cff",
+            "icon": "#d7e3f4",
+            "icon_muted": "#8fa5c2",
+            "icon_active": "#22d3ee",
+            "swatches": ["#22d3ee", "#7c5cff", "#1a2332"],
+        }
+
+
+def is_dark(theme_id: Any = None) -> bool:
+    return bool(chrome(theme_id).get("dark"))
+
+
+def preview_pixmap(theme_id: Any, width: int = 104, height: int = 62) -> Any:
+    """Render a small theme preview swatch (mini window mock-up)."""
+    from PyQt5.QtCore import QRectF, Qt
+    from PyQt5.QtGui import (
+        QBrush,
+        QGuiApplication,
+        QLinearGradient,
+        QPainter,
+        QPainterPath,
+        QPen,
+        QPixmap,
+    )
+
+    if QGuiApplication.instance() is None:
+        return None
+    target = normalize_theme(theme_id)
+    try:
+        width = max(48, int(width))
+        height = max(32, int(height))
+    except Exception:
+        width, height = 104, 62
+    key = (target, width, height)
+    cached = _PREVIEW_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    app = None
+    try:
+        from PyQt5.QtWidgets import QApplication
+
+        app = QApplication.instance()
+    except Exception:
+        app = None
+    try:
+        m = _build_mapping(app, target)
+    except Exception:
+        m = {}
+
+    pm = QPixmap(width, height)
+    pm.fill(Qt.transparent)
+    painter = QPainter(pm)
+    try:
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        rect = QRectF(0.5, 0.5, width - 1.0, height - 1.0)
+        radius = max(4.0, height * 0.12)
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, radius, radius)
+        painter.setClipPath(clip)
+        painter.fillRect(rect, QColor(m.get("window", "#20242c")))
+
+        # Header band
+        header_h = height * 0.28
+        header_rect = QRectF(0, 0, width, header_h)
+        grad = QLinearGradient(0, 0, width, 0)
+        grad.setColorAt(0.0, QColor(m.get("header_left", m.get("header_mid", "#20242c"))))
+        grad.setColorAt(0.55, QColor(m.get("header_mid", "#20242c")))
+        grad.setColorAt(1.0, QColor(m.get("header_right", "#20242c")))
+        painter.fillRect(header_rect, QBrush(grad))
+        # Header rule accent
+        rule = QRectF(0, header_h - 1.5, width, 2.0)
+        rgrad = QLinearGradient(0, 0, width, 0)
+        rgrad.setColorAt(0.0, QColor(m.get("header_rule_left", m.get("accent", "#22d3ee"))))
+        rgrad.setColorAt(0.55, QColor(m.get("header_rule_right", m.get("accent_2", "#7c5cff"))))
+        rgrad.setColorAt(1.0, QColor(m.get("header_right", "#20242c")))
+        painter.fillRect(rule, QBrush(rgrad))
+        # Brand dot + title line
+        accent = QColor(m.get("accent", "#22d3ee"))
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(accent)
+        painter.drawEllipse(QRectF(6, header_h * 0.30, 5, 5))
+        painter.setBrush(QColor(m.get("brand_color", m.get("window_text", "#ffffff"))))
+        painter.drawRoundedRect(QRectF(14, header_h * 0.33, width * 0.22, 3), 1.5, 1.5)
+        # Little status pill in header
+        pill = QRectF(width * 0.52, header_h * 0.22, width * 0.20, header_h * 0.44)
+        painter.setBrush(QColor(m.get("GREEN", GREEN)))
+        painter.drawRoundedRect(pill, pill.height() / 2, pill.height() / 2)
+
+        # Sidebar
+        side_w = width * 0.24
+        side_rect = QRectF(0, header_h + 0.5, side_w, height - header_h)
+        sgrad = QLinearGradient(0, side_rect.top(), 0, side_rect.bottom())
+        sgrad.setColorAt(0.0, QColor(m.get("sidebar_top", m.get("sidebar_bg", "#181c24"))))
+        sgrad.setColorAt(1.0, QColor(m.get("sidebar_bottom", m.get("sidebar_bg", "#181c24"))))
+        painter.fillRect(side_rect, QBrush(sgrad))
+        painter.setPen(QPen(QColor(m.get("border", "#333c4a")), 1.0))
+        painter.drawLine(int(side_w), int(header_h), int(side_w), height)
+        # Sidebar nav pills
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(m.get("accent_soft_bg", m.get("checked_bg", "#1d3445"))))
+        painter.drawRoundedRect(QRectF(5, header_h + 5, side_w - 10, 5), 2, 2)
+        painter.setBrush(QColor(m.get("border_strong", "#3a4658")))
+        for i in range(2):
+            painter.drawRoundedRect(QRectF(5, header_h + 14 + i * 7, side_w - 14, 3), 1.5, 1.5)
+
+        # Content cards
+        content_x = side_w + 6
+        content_w = width - content_x - 6
+        top_y = header_h + 6
+        card_h = (height - top_y - 8) / 2.0 - 2
+        for idx, (top_key, bottom_key) in enumerate(
+            (("card_top", "card_bottom"), ("card_top", "card_bottom"))
+        ):
+            card = QRectF(content_x, top_y + idx * (card_h + 4), content_w, card_h)
+            cg = QLinearGradient(0, card.top(), 0, card.bottom())
+            cg.setColorAt(0.0, QColor(m.get(top_key, m.get("card_bg", "#1a2230"))))
+            cg.setColorAt(1.0, QColor(m.get(bottom_key, m.get("card_bg", "#1a2230"))))
+            painter.setPen(QPen(QColor(m.get("border", "#333c4a")), 0.8))
+            painter.setBrush(QBrush(cg))
+            painter.drawRoundedRect(card, 3, 3)
+            # tiny content lines
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(accent if idx == 0 else QColor(m.get("GREEN", GREEN)))
+            dot = max(2.0, card_h * 0.25)
+            painter.drawRoundedRect(
+                QRectF(card.left() + 4, card.top() + card_h / 2 - dot / 2, dot, dot),
+                dot * 0.3,
+                dot * 0.3,
+            )
+            painter.setBrush(QColor(m.get("window_text", "#ffffff")))
+            line_w = content_w * (0.42 if idx == 0 else 0.55)
+            painter.drawRoundedRect(
+                QRectF(card.left() + 4 + dot + 3, card.top() + card_h * 0.32, line_w, 2.2),
+                1.1,
+                1.1,
+            )
+            painter.setBrush(QColor(m.get("muted_text", "#8a96a8")))
+            painter.drawRoundedRect(
+                QRectF(card.left() + 4 + dot + 3, card.top() + card_h * 0.62, line_w * 0.68, 1.8),
+                0.9,
+                0.9,
+            )
+        # Pending red stripe at bottom
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(m.get("RED", RED)))
+        painter.drawRoundedRect(
+            QRectF(content_x, height - 7, content_w, 3.5), 1.5, 1.5
+        )
+        # Outer border
+        painter.setClipping(False)
+        painter.setPen(QPen(QColor(m.get("border_strong", "#44506a")), 1.0))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawRoundedRect(rect, radius, radius)
+    finally:
+        painter.end()
+    if len(_PREVIEW_CACHE) >= 64:
+        _PREVIEW_CACHE.clear()
+    _PREVIEW_CACHE[key] = pm
+    return pm
+
+
+def apply_theme(app: Any, theme_id: Any = None) -> None:
+    """Apply the Gatekeeper stylesheet to ``app``.
+
+    ``theme_id`` may be a built-in theme id (see :data:`THEMES`).  When omitted
+    the current active theme is re-applied (``auto`` by default), preserving
+    palette-following behaviour.  Also hooks ``QApplication.paletteChanged``
+    once so switching the desktop between light and dark schemes at runtime
+    restyles the open windows while in ``auto`` mode.
     """
     if app is None:
         return
     if getattr(app, "_gatekeeper_applying_theme", False):
         return
+    global _ACTIVE_THEME
+    target = _resolve_theme(theme_id)
+    _ACTIVE_THEME = target
     try:
         app._gatekeeper_applying_theme = True
         try:
-            qss = _build_stylesheet(app)
+            qss = _build_stylesheet(app, target)
         except Exception:
             qss = _FALLBACK_QSS
         try:

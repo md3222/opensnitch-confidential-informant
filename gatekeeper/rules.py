@@ -73,6 +73,8 @@ _APP_NAMES = {
     "chronyd": "Clock sync",
     "systemd-resolved": "System DNS",
     "git-remote-http": "Git",
+    "gh": "GitHub CLI",
+    "opencode": "OpenCode",
     "konsole": "Konsole",
     "dolphin": "Dolphin",
     "okular": "Okular",
