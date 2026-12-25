@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import time
@@ -2379,6 +2380,332 @@ class ThemeAndTelemetryIntegrationTests(_GuiTestBase):
         self.assertIn("waiting", sidebar)
         # Listening sockets are not counted as live links.
         self.assertNotIn("3 links", sidebar)
+
+
+class AutoDecisionIntegrationTests(_GuiTestBase):
+    def _wait_future(self, future, timeout: float = 5.0, message: str = ""):
+        _wait_until(
+            self.app,
+            future.done,
+            timeout=timeout,
+            message=message or "AskRule future did not resolve",
+        )
+        return future.result(timeout=1.0)
+
+    def test_auto_mode_off_by_default_then_loopback_via_settings(self):
+        daemon = self.connect_daemon()
+        page = self.window.settings_page
+        self.assertFalse(self.controller.auto_config.enabled)
+        self.assertFalse(page.auto_enabled_check.isChecked())
+        self.assertTrue(page.auto_loopback_check.isChecked())
+        self.assertTrue(page.auto_standard_check.isChecked())
+        self.assertFalse(page.auto_learn_check.isChecked())
+        self.assertFalse(page.auto_loopback_check.isEnabled())
+        self.assertFalse(page.auto_learn_check.isEnabled())
+        self.assertEqual(self.window.brand_sub.text(), "APP FIREWALL // LIVE")
+        self.assertNotIn("auto", self.window.sidebar_telemetry.text())
+
+        fut = daemon.send_askrule(make_connection("/usr/bin/curl", "127.0.0.1"))
+        _wait_until(self.app, lambda: len(self.controller.pending) == 1)
+        _pump(self.app, 250)
+        self.assertFalse(fut.done())
+        self.assertEqual(self.controller.auto_decisions(), [])
+
+        page.auto_enabled_check.click()
+        _pump(self.app, 100)
+        self.assertTrue(self.settings.value("auto/enabled", type=bool))
+        self.assertTrue(page.auto_loopback_check.isEnabled())
+        self.assertIn("Auto-allow on", self.window.toast.label.text())
+        rule = self._wait_future(fut, message="loopback request was not auto-allowed")
+        self.assertEqual(rule.action, ACTION_ALLOW)
+        self.assertEqual(rule.duration, DURATION_ONCE)
+        _pump(self.app, 250)
+        self.assertEqual(self.controller.pending, [])
+        self.assertEqual(self.controller.service.pending_count(), 0)
+        # One-time only: no saved permission and no notification traffic.
+        self.assertEqual(
+            sorted(r.name for r in self.controller.rules),
+            ["allow-firefox", "deny-krunner"],
+        )
+        self.assertEqual(daemon.notifications_snapshot(), [])
+        records = self.controller.auto_decisions()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].code, "loopback")
+        self.assertEqual(records[0].count, 1)
+        self.assertIn("stays on this computer", records[0].reason)
+        self.assertEqual(self.window.brand_sub.text(), "APP FIREWALL // AUTO-ALLOW")
+        self.assertIn("auto", self.window.sidebar_telemetry.text())
+        self.assertTrue(self.window.activity_page.auto_box.isVisible())
+        self.assertIn(
+            "Loopback connection", self.window.activity_page.auto_label.text()
+        )
+        self.assertIn("Auto-allowed 1 connection", page.auto_summary.text())
+        self.assertIn("curl", page.auto_summary.text())
+        self.assertTrue(page.auto_clear_log_btn.isEnabled())
+        self.assertNotIn("Allowed curl once", self.window.toast.label.text())
+
+        page.auto_enabled_check.click()
+        _pump(self.app, 120)
+        self.assertFalse(self.settings.value("auto/enabled", type=bool))
+        self.assertEqual(self.window.brand_sub.text(), "APP FIREWALL // LIVE")
+        self.assertFalse(page.auto_loopback_check.isEnabled())
+        self.assertNotIn("auto", self.window.sidebar_telemetry.text())
+
+        page.auto_clear_log_btn.click()
+        _pump(self.app, 100)
+        self.assertEqual(self.controller.auto_decisions(), [])
+        self.assertFalse(self.window.activity_page.auto_box.isVisible())
+        self.assertIn("Automatic-decision log cleared", self.window.toast.label.text())
+
+    def test_auto_allow_respects_blocks_trust_and_class_toggles(self):
+        daemon = self.connect_daemon()
+        self.controller.set_auto_config(enabled=True)
+        _pump(self.app, 100)
+
+        # An existing Block permission always wins over loopback auto-allow.
+        fut_blocked = daemon.send_askrule(make_connection("krunner", "127.0.0.1"))
+        _wait_until(self.app, lambda: len(self.controller.pending) == 1)
+        _pump(self.app, 300)
+        self.assertFalse(fut_blocked.done())
+        self.assertEqual(self.controller.auto_decisions(), [])
+        tokens = self.controller.pending_groups()[0].tokens
+        self.assertTrue(
+            self.controller.resolve_pending(
+                tokens, "deny", DURATION_ONCE
+            ).ok
+        )
+        self._wait_future(fut_blocked)
+        _pump(self.app, 100)
+
+        # Curated standard process in a trusted path is auto-allowed once.
+        trusted = lambda path: path.startswith(("/usr/bin/", "/usr/lib/"))
+        with mock.patch(
+            "gatekeeper.autopolicy.is_trusted_system_executable",
+            side_effect=trusted,
+        ):
+            fut_apt = daemon.send_askrule(
+                make_connection("/usr/bin/apt-get", "deb.debian.org")
+            )
+            rule_apt = self._wait_future(
+                fut_apt, message="standard process was not auto-allowed"
+            )
+        self.assertEqual(rule_apt.action, ACTION_ALLOW)
+        self.assertEqual(rule_apt.duration, DURATION_ONCE)
+        _pump(self.app, 150)
+        self.assertEqual(self.controller.auto_decisions()[-1].code, "standard_process")
+        self.assertIn(
+            "package updates", self.controller.auto_decisions()[-1].reason
+        )
+
+        # Same basename from an untrusted directory stays waiting.
+        fut_bad = daemon.send_askrule(
+            make_connection("/tmp/apt-get", "deb.debian.org")
+        )
+        _wait_until(self.app, lambda: len(self.controller.pending) == 1)
+        _pump(self.app, 300)
+        self.assertFalse(fut_bad.done())
+        tokens = self.controller.pending_groups()[0].tokens
+        self.assertTrue(
+            self.controller.resolve_pending(tokens, "deny", DURATION_ONCE).ok
+        )
+        self._wait_future(fut_bad)
+        _pump(self.app, 80)
+
+        # An ordinary app connecting to a remote host still waits.  Allow
+        # once with learning off must not create a learned entry.
+        fut_curl = daemon.send_askrule(
+            make_connection("/usr/bin/curl", "example.com")
+        )
+        _wait_until(self.app, lambda: len(self.controller.pending) == 1)
+        _pump(self.app, 300)
+        self.assertFalse(fut_curl.done())
+        tokens = self.controller.pending_groups()[0].tokens
+        self.assertTrue(
+            self.controller.resolve_pending(
+                tokens, "allow", DURATION_ONCE
+            ).ok
+        )
+        self._wait_future(fut_curl)
+        _pump(self.app, 100)
+        self.assertEqual(self.controller.learned_allows(), [])
+
+        # Disabling the standard-process class stops auto-allowing it.
+        self.controller.set_auto_config(allow_standard_processes=False)
+        _pump(self.app, 100)
+        with mock.patch(
+            "gatekeeper.autopolicy.is_trusted_system_executable",
+            side_effect=trusted,
+        ):
+            fut_apt2 = daemon.send_askrule(
+                make_connection("/usr/bin/apt-get", "deb.debian.org")
+            )
+            _wait_until(self.app, lambda: len(self.controller.pending) == 1)
+            _pump(self.app, 250)
+            self.assertFalse(fut_apt2.done())
+        tokens = self.controller.pending_groups()[0].tokens
+        self.assertTrue(
+            self.controller.resolve_pending(tokens, "deny", DURATION_ONCE).ok
+        )
+        self._wait_future(fut_apt2)
+        _pump(self.app, 80)
+
+        # Disabling the loopback class stops auto-allowing loopback too.
+        self.controller.set_auto_config(allow_loopback=False)
+        _pump(self.app, 100)
+        fut_loop = daemon.send_askrule(
+            make_connection("/usr/bin/curl", "127.0.0.1")
+        )
+        _wait_until(self.app, lambda: len(self.controller.pending) == 1)
+        _pump(self.app, 250)
+        self.assertFalse(fut_loop.done())
+        tokens = self.controller.pending_groups()[0].tokens
+        self.assertTrue(
+            self.controller.resolve_pending(tokens, "deny", DURATION_ONCE).ok
+        )
+        self._wait_future(fut_loop)
+
+    def test_learning_from_allow_once_persists_masks_and_can_forget(self):
+        daemon = self.connect_daemon()
+        page = self.window.settings_page
+        self.controller.set_auto_config(enabled=True, learn=True)
+        _pump(self.app, 120)
+        self.assertTrue(page.auto_learn_check.isChecked())
+        self.assertTrue(page.auto_learn_check.isEnabled())
+
+        fut = daemon.send_askrule(
+            make_connection("/opt/firefox/firefox-bin", "example.com")
+        )
+        _wait_until(self.app, lambda: len(self.controller.pending) == 1)
+        _pump(self.app, 200)
+        self.assertFalse(fut.done())
+        tokens = self.controller.pending_groups()[0].tokens
+        self.assertTrue(
+            self.controller.resolve_pending(
+                tokens, "allow", DURATION_ONCE, scope="host"
+            ).ok
+        )
+        self._wait_future(fut)
+        _pump(self.app, 250)
+        learned = self.controller.learned_allows()
+        self.assertEqual(len(learned), 1)
+        self.assertEqual(learned[0].app_path, "/opt/firefox/firefox-bin")
+        self.assertEqual(
+            (learned[0].destination, learned[0].port, learned[0].protocol),
+            ("example.com", 443, "tcp"),
+        )
+        stored = self.settings.value("auto/learned", "")
+        self.assertIn("example.com", stored)
+        self.assertIn("example.com:443", page.auto_summary.text())
+        self.assertIn("Learned:", page.auto_summary.text())
+        self.assertTrue(page.auto_forget_btn.isEnabled())
+        self.assertEqual(page.auto_forget_btn.text(), "Forget learned (1)")
+
+        # Same exact app + destination is now auto-allowed as learned.
+        fut2 = daemon.send_askrule(
+            make_connection("/opt/firefox/firefox-bin", "example.com")
+        )
+        rule2 = self._wait_future(
+            fut2, message="learned app/destination was not auto-allowed"
+        )
+        self.assertEqual(rule2.action, ACTION_ALLOW)
+        self.assertEqual(rule2.duration, DURATION_ONCE)
+        _pump(self.app, 200)
+        self.assertEqual(self.controller.auto_decisions()[-1].code, "learned")
+        self.assertIn(
+            "Learned from your earlier Allow once decision",
+            page.auto_summary.text(),
+        )
+
+        # A different destination is not covered by the learned entry.
+        fut3 = daemon.send_askrule(
+            make_connection("/opt/firefox/firefox-bin", "example.org")
+        )
+        _wait_until(self.app, lambda: len(self.controller.pending) == 1)
+        _pump(self.app, 250)
+        self.assertFalse(fut3.done())
+        tokens = self.controller.pending_groups()[0].tokens
+        self.assertTrue(
+            self.controller.resolve_pending(tokens, "deny", DURATION_ONCE).ok
+        )
+        self._wait_future(fut3)
+        _pump(self.app, 80)
+
+        # Always allow creates a visible OpenSnitch rule, not a learned entry.
+        fut4 = daemon.send_askrule(
+            make_connection("/opt/firefox/firefox-bin", "example.net")
+        )
+        _wait_until(self.app, lambda: len(self.controller.pending) == 1)
+        tokens = self.controller.pending_groups()[0].tokens
+        self.assertTrue(
+            self.controller.resolve_pending(
+                tokens, "allow", DURATION_ALWAYS
+            ).ok
+        )
+        self._wait_future(fut4)
+        _pump(self.app, 200)
+        self.assertEqual(len(self.controller.learned_allows()), 1)
+
+        # Privacy mask hides destinations in the auto audit and Settings.
+        self.controller.set_mask(True)
+        _pump(self.app, 120)
+        self.assertIn("Hidden destination", page.auto_summary.text())
+        self.assertNotIn("example.com", page.auto_summary.text())
+        self.assertIn(
+            "Hidden destination", self.window.activity_page.auto_label.text()
+        )
+        self.controller.set_mask(False)
+        _pump(self.app, 120)
+        self.assertIn("example.com", page.auto_summary.text())
+
+        # A fresh controller instance reloads settings and learned entries.
+        from gatekeeper.gui.controller import GatekeeperController
+
+        new_sock = f"unix://{self.tempdir.name}/osui2.sock"
+        bridge2 = CoreBridge()
+        server2 = GatekeeperServer(new_sock, event_sink=bridge2.emit_event)
+        server2.start()
+        try:
+            controller2 = GatekeeperController(
+                server2.service,
+                bridge2,
+                new_sock,
+                settings=self.settings,
+                whois_enabled=False,
+                sample_interval=0.5,
+            )
+            try:
+                self.assertTrue(controller2.auto_config.enabled)
+                self.assertTrue(controller2.auto_config.learn)
+                self.assertEqual(
+                    [entry.key for entry in controller2.learned_allows()],
+                    [learned[0].key],
+                )
+            finally:
+                controller2.shutdown()
+        finally:
+            server2.stop()
+        _pump(self.app, 80)
+
+        page.auto_forget_btn.click()
+        _pump(self.app, 100)
+        self.assertEqual(self.controller.learned_allows(), [])
+        self.assertIn("0 learned allows", page.auto_summary.text())
+        self.assertFalse(page.auto_forget_btn.isEnabled())
+        self.assertEqual(json.loads(self.settings.value("auto/learned")), [])
+        self.assertIn("Forgot 1 learned allow", self.window.toast.label.text())
+
+        # Once forgotten, the same connection waits for an explicit decision.
+        fut5 = daemon.send_askrule(
+            make_connection("/opt/firefox/firefox-bin", "example.com")
+        )
+        _wait_until(self.app, lambda: len(self.controller.pending) == 1)
+        _pump(self.app, 250)
+        self.assertFalse(fut5.done())
+        tokens = self.controller.pending_groups()[0].tokens
+        self.assertTrue(
+            self.controller.resolve_pending(tokens, "deny", DURATION_ONCE).ok
+        )
+        self._wait_future(fut5)
 
 
 if __name__ == "__main__":

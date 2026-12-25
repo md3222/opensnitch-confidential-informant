@@ -73,6 +73,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.controller.pending_changed.connect(self._on_pending_changed)
         self.controller.mask_changed.connect(self._on_mask_changed)
         self.controller.alert_received.connect(self._on_alert)
+        if hasattr(self.controller, "auto_state_changed"):
+            self.controller.auto_state_changed.connect(self._on_auto_state_changed)
         if hasattr(self.controller, "snapshot_changed"):
             self.controller.snapshot_changed.connect(self._on_snapshot_telemetry)
         self.notification_activated.connect(self._on_notification_activated)
@@ -82,6 +84,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._on_pending_changed(controller.pending, controller.missed)
         self._on_mask_changed(controller.mask)
         self._update_telemetry_labels(getattr(controller, "snapshot", None))
+        self._on_auto_state_changed()
 
     # -- construction ------------------------------------------------------
 
@@ -405,6 +408,12 @@ class MainWindow(QtWidgets.QMainWindow):
             f"{pending} waiting"
         )
         try:
+            auto_conf = getattr(self.controller, "auto_config", None)
+            if bool(getattr(auto_conf, "enabled", False)):
+                text += " · auto"
+        except Exception:
+            pass
+        try:
             if (
                 hasattr(self, "sidebar_telemetry")
                 and self.sidebar_telemetry.text() != text
@@ -414,6 +423,48 @@ class MainWindow(QtWidgets.QMainWindow):
             pass
         try:
             self._pending_groups_count_hint = pending
+        except Exception:
+            pass
+
+    def _on_auto_state_changed(self, state=None) -> None:
+        if not isinstance(state, dict):
+            fn = getattr(self.controller, "auto_state", None)
+            try:
+                state = fn() if callable(fn) else {}
+            except Exception:
+                state = {}
+        config = (
+            state.get("config") if isinstance(state, dict) else None
+        ) or getattr(self.controller, "auto_config", None)
+        enabled = bool(getattr(config, "enabled", False))
+        self._auto_enabled = enabled
+        if hasattr(self, "brand_sub"):
+            label = (
+                "APP FIREWALL // AUTO-ALLOW" if enabled else "APP FIREWALL // LIVE"
+            )
+            if self.brand_sub.text() != label:
+                self.brand_sub.setText(label)
+            if enabled:
+                classes = []
+                if bool(getattr(config, "allow_loopback", False)):
+                    classes.append("loopback")
+                if bool(getattr(config, "allow_standard_processes", False)):
+                    classes.append("standard system processes")
+                if bool(getattr(config, "learn", False)):
+                    classes.append("learning from Allow once")
+                joined = ", ".join(classes) if classes else "no classes selected"
+                tip = (
+                    f"Automatic decisions are ON ({joined}). One-time allows "
+                    "only; see Settings → Automatic decisions."
+                )
+            else:
+                tip = (
+                    "Every new connection waits for you. Configure automatic "
+                    "decisions in Settings."
+                )
+            self.brand_sub.setToolTip(tip)
+        try:
+            self._update_telemetry_labels()
         except Exception:
             pass
 
@@ -785,16 +836,28 @@ class MainWindow(QtWidgets.QMainWindow):
                         continue
                     try:
                         try:
-                            result = self.controller.resolve_pending(
-                                tokens,
-                                "allow",
-                                DURATION_ONCE,
-                                scope="app",
-                                ignore_stale=True,
-                            )
+                            try:
+                                result = self.controller.resolve_pending(
+                                    tokens,
+                                    "allow",
+                                    DURATION_ONCE,
+                                    scope="app",
+                                    ignore_stale=True,
+                                    learn=False,
+                                )
+                            except TypeError:
+                                # Compatibility with lightweight controller
+                                # stand-ins that don't accept learn= or
+                                # ignore_stale.  Bypass never feeds learning:
+                                # it is a temporary pause, not an approval.
+                                result = self.controller.resolve_pending(
+                                    tokens,
+                                    "allow",
+                                    DURATION_ONCE,
+                                    scope="app",
+                                    ignore_stale=True,
+                                )
                         except TypeError:
-                            # Compatibility with lightweight controller
-                            # stand-ins that don't accept ignore_stale.
                             result = self.controller.resolve_pending(
                                 tokens,
                                 "allow",

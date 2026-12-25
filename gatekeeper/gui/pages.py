@@ -207,6 +207,8 @@ class ActivityPage(QtWidgets.QWidget):
         self.controller.rules_changed.connect(self._on_rules_changed)
         self.controller.mask_changed.connect(self._on_mask_changed)
         self.controller.status_changed.connect(self._on_status_changed)
+        if hasattr(self.controller, "auto_state_changed"):
+            self.controller.auto_state_changed.connect(self._on_auto_state_changed)
         self._timer = QtCore.QTimer(self)
         self._timer.setInterval(1000)
         self._timer.timeout.connect(self._tick)
@@ -214,6 +216,7 @@ class ActivityPage(QtWidgets.QWidget):
         self._on_status_changed(self.controller.status)
         self._rebuild_pending()
         self._rebuild_connections()
+        self._update_auto_box()
 
     # -- construction ------------------------------------------------------
 
@@ -269,6 +272,17 @@ class ActivityPage(QtWidgets.QWidget):
         missed_layout.addWidget(self.missed_label)
         self.missed_box.setVisible(False)
         left.addWidget(self.missed_box)
+
+        self.auto_box = QtWidgets.QFrame()
+        self.auto_box.setObjectName("InfoBox")
+        auto_layout = QtWidgets.QHBoxLayout(self.auto_box)
+        auto_layout.setContentsMargins(10, 5, 10, 5)
+        self.auto_label = QtWidgets.QLabel("")
+        self.auto_label.setObjectName("MutedLabel")
+        self.auto_label.setWordWrap(True)
+        auto_layout.addWidget(self.auto_label)
+        self.auto_box.setVisible(False)
+        left.addWidget(self.auto_box)
 
         filter_holder = QtWidgets.QWidget()
         filter_row = FlowLayout(filter_holder, 6, 6)
@@ -346,6 +360,57 @@ class ActivityPage(QtWidgets.QWidget):
         self._inspector_sig = None
         self._rebuild_pending()
         self._rebuild_connections(force_inspector=True)
+        self._update_auto_box()
+
+    def _on_auto_state_changed(self, _state=None) -> None:
+        self._update_auto_box()
+
+    def _update_auto_box(self) -> None:
+        box = getattr(self, "auto_box", None)
+        if box is None:
+            return
+        state_fn = getattr(self.controller, "auto_state", None)
+        state = state_fn() if callable(state_fn) else {}
+        decisions = list((state or {}).get("decisions") or [])
+        if not decisions:
+            box.setVisible(False)
+            self.auto_label.setText("")
+            return
+        last = decisions[-1]
+        total = sum(
+            max(1, int(getattr(rec, "count", 1) or 1)) for rec in decisions
+        )
+        conn = getattr(last, "connection", None)
+        try:
+            path = str(getattr(conn, "process_path", "") or "")
+            args = list(getattr(conn, "process_args", []) or [])
+            app_name = app_info(path, args).name if path else "App"
+        except Exception:
+            app_name = "App"
+        if bool(getattr(self.controller, "mask", False)):
+            dest = "Hidden destination"
+        else:
+            dest = str(
+                getattr(conn, "dst_host", "")
+                or getattr(conn, "dst_ip", "")
+                or "a destination"
+            )
+            try:
+                port = int(getattr(conn, "dst_port", 0) or 0)
+            except (TypeError, ValueError):
+                port = 0
+            if port:
+                dest = f"{dest}:{port}"
+        reason = str(getattr(last, "reason", "") or "")
+        text = (
+            f"Auto-allowed {total} connection{'s' if total != 1 else ''} this "
+            f"session — last: {app_name} → {dest}"
+        )
+        if reason:
+            text += f" · {reason}"
+        text += ". Review or clear in Settings → Automatic decisions."
+        self.auto_label.setText(text)
+        box.setVisible(True)
 
     def _on_rules_changed(self, _rules) -> None:
         self._inspector_sig = None
@@ -2072,9 +2137,14 @@ class SettingsPage(QtWidgets.QWidget):
         self._build_ui()
         self.controller.status_changed.connect(self._update_status)
         self.controller.rules_changed.connect(self._on_rules_changed)
+        if hasattr(self.controller, "auto_state_changed"):
+            self.controller.auto_state_changed.connect(self._on_auto_state_changed)
+        if hasattr(self.controller, "mask_changed"):
+            self.controller.mask_changed.connect(self._on_auto_mask_changed)
         self._update_status(self.controller.status)
         self._sync_service_checks()
         self._sync_theme_tiles()
+        self._sync_auto_ui()
 
     def _section_card(self, title: str) -> tuple:
         card = QtWidgets.QFrame()
@@ -2095,7 +2165,7 @@ class SettingsPage(QtWidgets.QWidget):
         title.setObjectName("PageTitle")
         outer.addWidget(title)
         subtitle = QtWidgets.QLabel(
-            "Appearance, protection status, blocklists and welcome guide."
+            "Appearance, protection status, automatic decisions, blocklists and welcome guide."
         )
         subtitle.setObjectName("MutedLabel")
         subtitle.setWordWrap(True)
@@ -2175,6 +2245,95 @@ class SettingsPage(QtWidgets.QWidget):
         btn_row.addStretch(1)
         cl.addLayout(btn_row)
         self._toggle_on = False
+        layout.addWidget(card)
+
+        # Automatic decisions card
+        card, cl = self._section_card("Automatic decisions")
+        auto_note = QtWidgets.QLabel(
+            "Optional. When enabled, Gatekeeper answers only the safe classes "
+            "you choose with a one-time Allow — never a saved rule and never a "
+            "timer. Existing Block permissions always win, and every automatic "
+            "allow is listed below."
+        )
+        auto_note.setObjectName("MutedLabel")
+        auto_note.setWordWrap(True)
+        cl.addWidget(auto_note)
+        self.auto_enabled_check = QtWidgets.QCheckBox(
+            "Auto-allow safe connections"
+        )
+        self.auto_enabled_check.setToolTip(
+            "Off by default. Qualifying requests are allowed once automatically "
+            "and recorded in the visible log below. Everything else still waits "
+            "for you; there is no timer and no default decision."
+        )
+        self.auto_enabled_check.toggled.connect(self._on_auto_enabled_toggled)
+        cl.addWidget(self.auto_enabled_check)
+        auto_children = QtWidgets.QWidget()
+        child_layout = QtWidgets.QVBoxLayout(auto_children)
+        child_layout.setContentsMargins(22, 0, 0, 0)
+        child_layout.setSpacing(4)
+        self.auto_loopback_check = QtWidgets.QCheckBox(
+            "Loopback connections (this computer only — 127.0.0.1 / ::1)"
+        )
+        self.auto_loopback_check.setToolTip(
+            "Allow connections whose destination is authoritatively loopback "
+            "(127.0.0.0/8, ::1, or an IPv4-mapped loopback address). The traffic "
+            "never leaves this machine."
+        )
+        self.auto_loopback_check.toggled.connect(
+            lambda checked: self._on_auto_child_toggled(
+                "allow_loopback", checked
+            )
+        )
+        child_layout.addWidget(self.auto_loopback_check)
+        self.auto_standard_check = QtWidgets.QCheckBox(
+            "Standard system processes (DNS, time sync, network setup, updates)"
+        )
+        self.auto_standard_check.setToolTip(
+            "Curated OS network processes only — for example systemd-resolved, "
+            "systemd-timesyncd, NetworkManager, dhcpcd, chronyd, avahi-daemon, "
+            "cupsd or package managers. The executable must be in a standard "
+            "system directory, owned by root and not group/other-writable. "
+            "Browsers and regular apps are never included."
+        )
+        self.auto_standard_check.toggled.connect(
+            lambda checked: self._on_auto_child_toggled(
+                "allow_standard_processes", checked
+            )
+        )
+        child_layout.addWidget(self.auto_standard_check)
+        self.auto_learn_check = QtWidgets.QCheckBox(
+            "Learn from my Allow once choices (same app + exact destination)"
+        )
+        self.auto_learn_check.setToolTip(
+            "When you click Allow once for a request, remember that exact app, "
+            "host/address, port and protocol. Future matching requests are "
+            "allowed once automatically. Learned entries are listed below and "
+            "can be forgotten at any time."
+        )
+        self.auto_learn_check.toggled.connect(
+            lambda checked: self._on_auto_child_toggled("learn", checked)
+        )
+        child_layout.addWidget(self.auto_learn_check)
+        cl.addWidget(auto_children)
+        self.auto_summary = QtWidgets.QLabel("")
+        self.auto_summary.setObjectName("MutedLabel")
+        self.auto_summary.setWordWrap(True)
+        self.auto_summary.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        cl.addWidget(self.auto_summary)
+        auto_btn_row = QtWidgets.QHBoxLayout()
+        self.auto_clear_log_btn = QtWidgets.QPushButton("Clear auto log")
+        self.auto_clear_log_btn.setObjectName("GhostButton")
+        self.auto_clear_log_btn.setAutoDefault(False)
+        self.auto_clear_log_btn.clicked.connect(self._on_clear_auto_log)
+        auto_btn_row.addWidget(self.auto_clear_log_btn)
+        self.auto_forget_btn = QtWidgets.QPushButton("Forget learned")
+        self.auto_forget_btn.setObjectName("GhostButton")
+        self.auto_forget_btn.setAutoDefault(False)
+        self.auto_forget_btn.clicked.connect(self._on_forget_learned)
+        auto_btn_row.addWidget(self.auto_forget_btn)
+        auto_btn_row.addStretch(1)
+        cl.addLayout(auto_btn_row)
         layout.addWidget(card)
 
         # Block major servers card
@@ -2321,6 +2480,184 @@ class SettingsPage(QtWidgets.QWidget):
             _toast_message(
                 self.toast, f"Theme: {theme.theme_name(theme_id)}", None, 3000
             )
+
+    # -- automatic decisions ----------------------------------------------
+
+    def _auto_state(self) -> dict:
+        fn = getattr(self.controller, "auto_state", None)
+        if callable(fn):
+            try:
+                state = fn()
+                return state if isinstance(state, dict) else {}
+            except Exception:
+                pass
+        return {}
+
+    def _sync_auto_ui(self, state=None) -> None:
+        auto_enabled = getattr(self, "auto_enabled_check", None)
+        if auto_enabled is None:
+            return
+        if not isinstance(state, dict) or not state:
+            state = self._auto_state()
+        config = state.get("config")
+        if config is None:
+            config = getattr(self.controller, "auto_config", None)
+        if config is None:
+            return
+        decisions = list(state.get("decisions") or [])
+        learned = list(state.get("learned") or [])
+        enabled = bool(getattr(config, "enabled", False))
+        checks = (
+            (self.auto_enabled_check, enabled),
+            (self.auto_loopback_check, bool(getattr(config, "allow_loopback", True))),
+            (
+                self.auto_standard_check,
+                bool(getattr(config, "allow_standard_processes", True)),
+            ),
+            (self.auto_learn_check, bool(getattr(config, "learn", False))),
+        )
+        for check, value in checks:
+            check.blockSignals(True)
+            check.setChecked(value)
+            check.blockSignals(False)
+        for check in (
+            self.auto_loopback_check,
+            self.auto_standard_check,
+            self.auto_learn_check,
+        ):
+            check.setEnabled(enabled)
+        self.auto_clear_log_btn.setEnabled(bool(decisions))
+        self.auto_forget_btn.setEnabled(bool(learned))
+        self.auto_forget_btn.setText(
+            f"Forget learned ({len(learned)})" if learned else "Forget learned"
+        )
+        total = sum(
+            max(1, int(getattr(rec, "count", 1) or 1)) for rec in decisions
+        )
+        lines = [
+            f"Auto-allowed {total} connection{'s' if total != 1 else ''} this "
+            f"session · {len(learned)} learned allow{'s' if len(learned) != 1 else ''}."
+        ]
+        mask = bool(getattr(self.controller, "mask", False))
+        if decisions:
+            parts = []
+            for rec in decisions[-3:]:
+                conn = getattr(rec, "connection", None)
+                try:
+                    path = str(getattr(conn, "process_path", "") or "")
+                    args = list(getattr(conn, "process_args", []) or [])
+                    app_name = app_info(path, args).name if path else "App"
+                except Exception:
+                    app_name = "App"
+                if mask:
+                    dest = "Hidden destination"
+                else:
+                    dest = str(
+                        getattr(conn, "dst_host", "")
+                        or getattr(conn, "dst_ip", "")
+                        or "destination"
+                    )
+                    try:
+                        port = int(getattr(conn, "dst_port", 0) or 0)
+                    except (TypeError, ValueError):
+                        port = 0
+                    if port:
+                        dest = f"{dest}:{port}"
+                at = float(getattr(rec, "at", 0) or 0)
+                when = time.strftime("%H:%M", time.localtime(at)) if at else ""
+                reason = str(getattr(rec, "reason", "") or "")
+                text = f"{when} {app_name} → {dest}".strip()
+                if reason:
+                    text += f" — {reason}"
+                parts.append(text)
+            lines.append("Recent: " + "; ".join(parts))
+        if learned:
+            shown = []
+            for entry in learned[-3:]:
+                if mask:
+                    dest = "Hidden destination"
+                else:
+                    dest = str(getattr(entry, "destination", "") or "destination")
+                    try:
+                        port = int(getattr(entry, "port", 0) or 0)
+                    except (TypeError, ValueError):
+                        port = 0
+                    if port:
+                        dest = f"{dest}:{port}"
+                label = (
+                    str(getattr(entry, "app_label", "") or "").strip()
+                    or str(getattr(entry, "app_path", "") or "").strip()
+                    or "App"
+                )
+                shown.append(f"{label} → {dest}")
+            more = (
+                f" (+{len(learned) - len(shown)} more)"
+                if len(learned) > len(shown)
+                else ""
+            )
+            lines.append("Learned: " + "; ".join(shown) + more)
+        elif enabled and bool(getattr(config, "learn", False)):
+            lines.append(
+                "Learning is on — your next Allow once choices will be "
+                "remembered here."
+            )
+        self.auto_summary.setText("\n".join(lines))
+
+    def _on_auto_state_changed(self, state=None) -> None:
+        self._sync_auto_ui(state)
+
+    def _on_auto_mask_changed(self, _mask: bool) -> None:
+        self._sync_auto_ui()
+
+    def _on_auto_enabled_toggled(self, checked: bool) -> None:
+        fn = getattr(self.controller, "set_auto_config", None)
+        if callable(fn):
+            fn(enabled=bool(checked))
+        self._sync_auto_ui()
+        if self.toast:
+            if checked:
+                _toast_message(
+                    self.toast,
+                    "Auto-allow on — only selected safe classes are allowed once and logged",
+                    None,
+                    5000,
+                )
+            else:
+                _toast_message(
+                    self.toast,
+                    "Auto-allow off — every new connection waits for you",
+                    None,
+                    4000,
+                )
+
+    def _on_auto_child_toggled(self, field: str, checked: bool) -> None:
+        fn = getattr(self.controller, "set_auto_config", None)
+        if callable(fn):
+            fn(**{field: bool(checked)})
+        self._sync_auto_ui()
+
+    def _on_clear_auto_log(self) -> None:
+        fn = getattr(self.controller, "clear_auto_decisions", None)
+        if callable(fn):
+            fn()
+        self._sync_auto_ui()
+        if self.toast:
+            _toast_message(self.toast, "Automatic-decision log cleared", None, 3000)
+
+    def _on_forget_learned(self) -> None:
+        fn = getattr(self.controller, "forget_learned", None)
+        removed = int(fn() or 0) if callable(fn) else 0
+        self._sync_auto_ui()
+        if self.toast:
+            if removed:
+                _toast_message(
+                    self.toast,
+                    f"Forgot {removed} learned allow{'s' if removed != 1 else ''}",
+                    None,
+                    3500,
+                )
+            else:
+                _toast_message(self.toast, "No learned allows to forget", None, 3000)
 
     def _update_about(self) -> None:
         from .. import __version__

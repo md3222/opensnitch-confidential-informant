@@ -14,13 +14,13 @@ OpenSnitch's enforcement daemon is excellent. The stock desktop prompt is built 
 
 The whole idea is simple: OpenSnitch's enforcement engine is excellent; its desktop frontend has been overdue for a modern implementation for years.
 
-> **Apps ask. You decide. No countdown. No default.**
+> **By default: Apps ask. You decide. No countdown. No default.**
 
 ## Where the old frontend falls short — and what Gatekeeper does instead
 
 | The stock OpenSnitch UI | Gatekeeper |
 | --- | --- |
-| Countdown bar silently applies a default decision when time runs out. | A pending request is **frozen indefinitely** until you explicitly click **Allow once**, **Always allow**, **Block**, or **Decide later**. No timer, no default, no auto-decision. |
+| Countdown bar silently applies a default decision when time runs out. | A pending request is **frozen indefinitely** until you explicitly click **Allow once**, **Always allow**, **Block**, or **Decide later**. No timer, no default, no timed auto-decision. Optional off-by-default **Automatic decisions** can answer only explicitly selected safe classes (loopback / curated standard processes / learned Allow once pairs) with a one-time Allow and a visible log — never a saved rule. |
 | Retrying apps spam prompts; a missed prompt is gone forever. | Retries are grouped, the queue stays pinned, and **Decide later** parks a request without hiding it. A red `!` appears in the tray, title, taskbar, banner, and queue. |
 | Raw executable paths, IPs, ports, and ASNs are the primary interface. | Plain language first — *"Cloudflare, Inc. — United States"*, *"HTTPS — encrypted web traffic"* — with raw endpoints, WHOIS, PTR, and process args one click away under **Details** / **Advanced mode**. |
 | No live picture of what is connecting or how much traffic is moving. | A live **Activity** view with per-connection **↑/↓ upload and download speeds**, transferred totals, search/filter, and an inspector. |
@@ -34,7 +34,9 @@ The whole idea is simple: OpenSnitch's enforcement engine is excellent; its desk
 
 ## What makes it different
 
-**No countdown. Ever.** A pending request is frozen until you click **Allow once**, **Always allow**, **Block**, or **Decide later**. There is no timer, no default, and no automatic decision while you're away. **Decide later** only parks the request in a pinned queue — it never hides it. If an app retries, retries are grouped; if the app gives up, the request moves to *No longer waiting* without changing any rule.
+**No countdown. Ever.** A pending request is frozen until you click **Allow once**, **Always allow**, **Block**, or **Decide later**. There is no timer, no default, and no timed automatic decision while you're away. **Decide later** only parks the request in a pinned queue — it never hides it. If an app retries, retries are grouped; if the app gives up, the request moves to *No longer waiting* without changing any rule.
+
+**Optional automation you control.** Automatic decisions are **off by default**. If you turn them on in **Settings → Automatic decisions**, Gatekeeper can answer only the safe classes you pick — loopback-only connections, a curated list of root-owned standard system processes (DNS, time sync, network setup, package updates), and/or exact app + destination pairs it learned from your own **Allow once** clicks — with a one-time Allow. Existing Block permissions always win, no saved rules are created, and every auto-allow is listed in Activity and Settings with controls to clear the log or forget learned pairs.
 
 **A red `!` you can't miss.** Tray icon, window title, taskbar urgency, pinned banner, and pending queue all show it. Dismissing a notification makes no decision.
 
@@ -74,7 +76,7 @@ ask firefox example.com
 
 v0.1.0 is the first public release: the full replacement UI, frozen decisions, live speeds, privacy mask, plain-language rules, and safe cutover/rollback. Next up are onboarding with a user-editable essentials list, watch-only mode, history and bandwidth views, Flatpak/AUR packaging and Debian `.deb` polish, and Wayland tray validation.
 
-A security decision only means something when a person actually makes it. Gatekeeper is the long-overdue modern implementation of that idea: plain language, live feedback, honest status, and no automatic decisions behind your back.
+A security decision only means something when a person actually makes it. Gatekeeper is the long-overdue modern implementation of that idea: plain language, live feedback, honest status, and no hidden automatic decisions behind your back.
 
 If you try it and something feels wrong, tell me. v0.1.0 is a beginning, not a finished product.
 

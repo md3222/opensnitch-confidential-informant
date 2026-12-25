@@ -3,21 +3,25 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import logging
 import re
 import shutil
 import threading
+import time
 from concurrent import futures
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Callable, Iterable
 
 from PyQt5.QtCore import QObject, QSettings, QTimer, pyqtSignal
 
+from .. import autopolicy
 from ..netcommon import strip_ip_zone
 from ..proto_bridge import (
     ACTION_DENY,
     DURATION_ALWAYS,
+    DURATION_ONCE,
     clone,
 )
 from ..rules import (
@@ -41,6 +45,10 @@ from ..daemon_server import GatekeeperService, OperationResult, PendingInfo
 from .netwatch_model import ConnectionView, NetwatchWorker, Snapshot
 
 LOG = logging.getLogger("gatekeeper.controller")
+
+_AUTO_LOG_LIMIT = 200
+_AUTO_LEARNED_LIMIT = 200
+_AUTO_TOKEN_SUPPRESS_LIMIT = 1000
 
 
 class CoreBridge(QObject):
@@ -124,6 +132,7 @@ class GatekeeperController(QObject):
     mask_changed = pyqtSignal(bool)
     alert_received = pyqtSignal(object, str)
     pending_confirmed = pyqtSignal(object)
+    auto_state_changed = pyqtSignal(object)
 
     def __init__(
         self,
@@ -160,6 +169,10 @@ class GatekeeperController(QObject):
         self._lookup_helpers_inflight = False
         self._lookup_helpers_retry = False
         self._lookup_helpers_failed = False
+        self._auto_config = self._load_auto_config()
+        self._auto_learned: list[autopolicy.LearnedAllow] = self._load_auto_learned()
+        self._auto_decisions: list[autopolicy.AutoRecord] = []
+        self._auto_tokens: set[int] = set()
 
         self._snapshot_bridge = _SnapshotBridge()
         self._snapshot_bridge.snapshot.connect(self._on_snapshot)
@@ -231,12 +244,14 @@ class GatekeeperController(QObject):
         self.worker.start()
         self.emit_all_state()
         self._ensure_lookup_helpers_async()
+        self._apply_auto_policy()
 
     def emit_all_state(self) -> None:
         self.status_changed.emit(self.status)
         self.rules_changed.emit(self.rules)
         self.pending_changed.emit(self.pending, self.missed)
         self.mask_changed.emit(self._mask)
+        self.auto_state_changed.emit(self.auto_state())
 
     def shutdown(self) -> None:
         if self._shutting_down:
@@ -302,11 +317,23 @@ class GatekeeperController(QObject):
                 # consistent instead of trusting a single peer payload.
                 self._refresh_rules()
                 self._refresh_status()
-            elif name in ("pending_added", "pending_removed", "missed_changed"):
+            elif name in ("pending_added",):
+                self._apply_auto_policy()
+                self._schedule_pending_refresh()
+            elif name in ("pending_removed", "missed_changed"):
                 self._schedule_pending_refresh()
             elif name == "pending_confirmed":
-                if isinstance(payload, dict) and payload.get("rule") is not None:
-                    self.pending_confirmed.emit(clone(payload["rule"]))
+                if isinstance(payload, dict):
+                    try:
+                        token = int(payload.get("token", 0) or 0)
+                    except (TypeError, ValueError, OverflowError):
+                        token = 0
+                    if token and token in self._auto_tokens:
+                        # Auto-allowed requests are logged in the auto audit
+                        # instead of the manual "Allowed once" toast.
+                        self._auto_tokens.discard(token)
+                    elif payload.get("rule") is not None:
+                        self.pending_confirmed.emit(clone(payload["rule"]))
             elif name == "ping":
                 if isinstance(payload, dict):
                     version = str(payload.get("daemon_version", "") or "").strip()
@@ -426,6 +453,304 @@ class GatekeeperController(QObject):
             for r in rules
             if is_app_wide_rule(r) and app_identifier_for_rule(r)
         ]
+
+    # -- optional automatic decisions --------------------------------------
+
+    def _load_auto_config(self) -> autopolicy.AutoConfig:
+        def flag(key: str, default: bool) -> bool:
+            try:
+                return bool(self.settings.value(key, default, type=bool))
+            except Exception:
+                return bool(default)
+
+        return autopolicy.AutoConfig(
+            enabled=flag("auto/enabled", False),
+            allow_loopback=flag("auto/loopback", True),
+            allow_standard_processes=flag("auto/standard_processes", True),
+            learn=flag("auto/learn", False),
+        )
+
+    def _load_auto_learned(self) -> list[autopolicy.LearnedAllow]:
+        try:
+            raw = self.settings.value("auto/learned", "")
+            if not raw:
+                return []
+            data = json.loads(raw if isinstance(raw, str) else str(raw))
+        except Exception:
+            return []
+        if not isinstance(data, list):
+            return []
+        entries: list[autopolicy.LearnedAllow] = []
+        seen: set = set()
+        for item in data:
+            entry = autopolicy.LearnedAllow.from_dict(item)
+            if entry is None or entry.key in seen:
+                continue
+            seen.add(entry.key)
+            entries.append(entry)
+        entries.sort(key=lambda e: (e.added_at, e.app_key, e.destination))
+        return entries[-_AUTO_LEARNED_LIMIT:]
+
+    def _save_auto_learned(self) -> None:
+        try:
+            self.settings.setValue(
+                "auto/learned",
+                json.dumps(
+                    [entry.to_dict() for entry in self._auto_learned],
+                    separators=(",", ":"),
+                ),
+            )
+            self.settings.sync()
+        except Exception:
+            LOG.exception("could not persist learned auto-allow entries")
+
+    @property
+    def auto_config(self) -> autopolicy.AutoConfig:
+        return self._auto_config
+
+    def auto_state(self) -> dict:
+        return {
+            "config": self._auto_config,
+            "decisions": list(self._auto_decisions),
+            "learned": list(self._auto_learned),
+        }
+
+    def auto_decisions(self) -> list[autopolicy.AutoRecord]:
+        return list(self._auto_decisions)
+
+    def learned_allows(self) -> list[autopolicy.LearnedAllow]:
+        return list(self._auto_learned)
+
+    def _emit_auto_state(self) -> None:
+        if self._shutting_down:
+            return
+        try:
+            self.auto_state_changed.emit(self.auto_state())
+        except RuntimeError:
+            pass
+
+    def set_auto_config(
+        self,
+        *,
+        enabled: bool | None = None,
+        allow_loopback: bool | None = None,
+        allow_standard_processes: bool | None = None,
+        learn: bool | None = None,
+    ) -> autopolicy.AutoConfig:
+        """Persist and apply automatic-decision settings live."""
+        current = self._auto_config
+        updated = replace(
+            current,
+            enabled=current.enabled if enabled is None else bool(enabled),
+            allow_loopback=(
+                current.allow_loopback
+                if allow_loopback is None
+                else bool(allow_loopback)
+            ),
+            allow_standard_processes=(
+                current.allow_standard_processes
+                if allow_standard_processes is None
+                else bool(allow_standard_processes)
+            ),
+            learn=current.learn if learn is None else bool(learn),
+        )
+        if updated == current:
+            return current
+        self._auto_config = updated
+        try:
+            self.settings.setValue("auto/enabled", bool(updated.enabled))
+            self.settings.setValue("auto/loopback", bool(updated.allow_loopback))
+            self.settings.setValue(
+                "auto/standard_processes", bool(updated.allow_standard_processes)
+            )
+            self.settings.setValue("auto/learn", bool(updated.learn))
+            self.settings.sync()
+        except Exception:
+            LOG.exception("could not persist automatic-decision settings")
+        self._emit_auto_state()
+        if updated.enabled:
+            self._apply_auto_policy()
+        return updated
+
+    def clear_auto_decisions(self) -> None:
+        if not self._auto_decisions:
+            return
+        self._auto_decisions.clear()
+        self._emit_auto_state()
+
+    def forget_learned(self, key=None) -> int:
+        if not self._auto_learned:
+            return 0
+        if key is None:
+            removed = len(self._auto_learned)
+            self._auto_learned = []
+        else:
+            wanted = tuple(key)
+            before = len(self._auto_learned)
+            self._auto_learned = [
+                entry for entry in self._auto_learned if entry.key != wanted
+            ]
+            removed = before - len(self._auto_learned)
+        if removed:
+            self._save_auto_learned()
+            self._emit_auto_state()
+        return removed
+
+    def _learned_key_set(self) -> set:
+        return {entry.key for entry in self._auto_learned}
+
+    def _apply_auto_policy(self) -> int:
+        """Answer qualifying pending requests with a one-time Allow.
+
+        Runs only when the user has explicitly enabled automatic decisions.
+        Returns the number of paused AskRule tokens allowed.  Never creates a
+        persistent rule and never overrides an existing Block permission.
+        """
+        if self._shutting_down or not self._auto_config.enabled:
+            return 0
+        try:
+            pending = self.service.pending_snapshot()
+        except Exception:
+            LOG.exception("could not read pending requests for auto policy")
+            return 0
+        if not pending:
+            return 0
+        try:
+            rules = self.service.get_rules()
+        except Exception:
+            rules = []
+        learned_keys = self._learned_key_set()
+        resolved = 0
+        for group in group_pending(pending):
+            conn = group.representative.connection
+            try:
+                decision = autopolicy.evaluate_connection(
+                    conn,
+                    self._auto_config,
+                    rules=rules,
+                    learned_keys=learned_keys,
+                )
+            except Exception:
+                LOG.exception("automatic decision evaluation failed")
+                continue
+            if decision is None:
+                continue
+            tokens = [int(token) for token in group.tokens]
+            if not tokens:
+                continue
+            # Add to the suppression set before resolving: AskRule can wake
+            # and emit pending_confirmed before resolve_pending() returns.
+            for token in tokens:
+                self._auto_tokens.add(token)
+            while len(self._auto_tokens) > _AUTO_TOKEN_SUPPRESS_LIMIT:
+                self._auto_tokens.pop()
+            try:
+                res = self.service.resolve_pending(
+                    tokens, ACTION_ALLOW, DURATION_ONCE, scope="app"
+                )
+            except Exception:
+                res = None
+                LOG.exception("automatic allow failed for a pending group")
+            if res is None or not getattr(res, "ok", False):
+                for token in tokens:
+                    self._auto_tokens.discard(token)
+                continue
+            record = autopolicy.AutoRecord(
+                at=time.time(),
+                token=int(group.representative.token),
+                tokens=tuple(tokens),
+                connection=clone(conn),
+                code=decision.code,
+                reason=decision.reason,
+            )
+            self._auto_decisions.append(record)
+            if len(self._auto_decisions) > _AUTO_LOG_LIMIT:
+                self._auto_decisions = self._auto_decisions[-_AUTO_LOG_LIMIT:]
+            resolved += len(tokens)
+            LOG.info(
+                "auto-allowed %s -> %s (%s)",
+                str(getattr(conn, "process_path", "") or "unknown app"),
+                str(
+                    getattr(conn, "dst_host", "")
+                    or getattr(conn, "dst_ip", "")
+                    or "destination"
+                ),
+                decision.code,
+            )
+        if resolved:
+            try:
+                self._refresh_pending()
+            except Exception:
+                LOG.exception("error refreshing pending decisions after auto allow")
+            self._emit_auto_state()
+        return resolved
+
+    def _learn_candidates_for_tokens(self, tokens) -> list[autopolicy.LearnedAllow]:
+        if not (self._auto_config.enabled and self._auto_config.learn):
+            return []
+        try:
+            wanted = {int(token) for token in tokens}
+        except (TypeError, ValueError, OverflowError):
+            return []
+        if not wanted:
+            return []
+        try:
+            pending = self.service.pending_snapshot()
+        except Exception:
+            return []
+        existing_keys = self._learned_key_set()
+        seen: set = set()
+        entries: list[autopolicy.LearnedAllow] = []
+        for info in pending:
+            try:
+                token = int(info.token)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if token not in wanted:
+                continue
+            conn = info.connection
+            label = ""
+            try:
+                from .appinfo import app_info
+
+                path = str(getattr(conn, "process_path", "") or "")
+                args = list(getattr(conn, "process_args", []) or [])
+                if path:
+                    label = app_info(path, args).name
+            except Exception:
+                label = ""
+            entry = autopolicy.learned_entry_for_connection(
+                conn, app_label=label
+            )
+            if entry is None:
+                continue
+            if entry.key in existing_keys or entry.key in seen:
+                continue
+            seen.add(entry.key)
+            entries.append(entry)
+        return entries
+
+    def _record_learned(self, entries: Iterable[autopolicy.LearnedAllow]) -> None:
+        new_entries = list(entries)
+        if not new_entries:
+            return
+        by_key = {entry.key: entry for entry in self._auto_learned}
+        changed = False
+        for entry in new_entries:
+            if entry.key not in by_key:
+                changed = True
+            by_key[entry.key] = entry
+        if not changed:
+            return
+        ordered = sorted(
+            by_key.values(),
+            key=lambda e: (e.added_at, e.app_key, e.destination),
+        )
+        if len(ordered) > _AUTO_LEARNED_LIMIT:
+            ordered = ordered[-_AUTO_LEARNED_LIMIT:]
+        self._auto_learned = ordered
+        self._save_auto_learned()
+        self._emit_auto_state()
 
     # -- privacy mask ------------------------------------------------------
 
@@ -563,16 +888,26 @@ class GatekeeperController(QObject):
         duration: str,
         scope: str = "app",
         ignore_stale: bool = False,
+        learn: bool = True,
     ) -> OperationResult:
         # Core resolve only builds the rule and wakes AskRule threads; it
         # never blocks on gRPC, so it is safe on the GUI thread.
+        token_list = list(tokens)
+        learn_entries: list[autopolicy.LearnedAllow] = []
+        if learn and action == ACTION_ALLOW and duration == DURATION_ONCE:
+            try:
+                learn_entries = self._learn_candidates_for_tokens(token_list)
+            except Exception:
+                LOG.exception("could not collect learned allow candidates")
         try:
             if ignore_stale:
                 res = self.service.resolve_pending(
-                    tokens, action, duration, scope=scope, ignore_stale=True
+                    token_list, action, duration, scope=scope, ignore_stale=True
                 )
             else:
-                res = self.service.resolve_pending(tokens, action, duration, scope=scope)
+                res = self.service.resolve_pending(
+                    token_list, action, duration, scope=scope
+                )
         except Exception as exc:
             LOG.exception("resolve_pending failed")
             return OperationResult(False, str(exc))
@@ -583,6 +918,11 @@ class GatekeeperController(QObject):
                 self._refresh_pending()
             except Exception:
                 LOG.exception("error refreshing pending decisions")
+            if learn_entries:
+                try:
+                    self._record_learned(learn_entries)
+                except Exception:
+                    LOG.exception("could not record learned allow")
         return res
 
     def resolve_pending_groups(
@@ -592,13 +932,27 @@ class GatekeeperController(QObject):
         duration: str,
         scope: str = "app",
         ignore_stale: bool = False,
+        learn: bool = True,
     ) -> OperationResult:
         """Resolve multiple matching pending groups with one shared rule."""
+        groups_in = [list(group) for group in token_groups]
+        learn_entries: list[autopolicy.LearnedAllow] = []
+        if learn and action == ACTION_ALLOW and duration == DURATION_ONCE:
+            try:
+                seen: set = set()
+                for group_tokens in groups_in:
+                    for entry in self._learn_candidates_for_tokens(group_tokens):
+                        if entry.key in seen:
+                            continue
+                        seen.add(entry.key)
+                        learn_entries.append(entry)
+            except Exception:
+                LOG.exception("could not collect learned allow candidates")
         fn = getattr(self.service, "resolve_pending_groups", None)
         try:
             if callable(fn):
                 res = fn(
-                    token_groups,
+                    groups_in,
                     action,
                     duration,
                     scope=scope,
@@ -608,13 +962,14 @@ class GatekeeperController(QObject):
                 # Compatibility fallback for lightweight test/controller
                 # stand-ins: sequential resolution (no cross-group sharing).
                 results = []
-                for tokens in token_groups:
+                for group_tokens in groups_in:
                     res = self.resolve_pending(
-                        tokens,
+                        group_tokens,
                         action,
                         duration,
                         scope=scope,
                         ignore_stale=ignore_stale,
+                        learn=learn,
                     )
                     if not res.ok:
                         break
@@ -640,6 +995,11 @@ class GatekeeperController(QObject):
                 self._refresh_pending()
             except Exception:
                 LOG.exception("error refreshing pending decisions")
+            if learn_entries:
+                try:
+                    self._record_learned(learn_entries)
+                except Exception:
+                    LOG.exception("could not record learned allow")
         return res
 
     # -- async rule operations --------------------------------------------

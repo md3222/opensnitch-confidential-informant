@@ -6,7 +6,7 @@
 
 ![Gatekeeper Activity view](docs/screenshots/activity.png)
 
-> **229 automated tests passing** · Python 3 · PyQt5 · gRPC · OpenSnitch 1.6.9 protocol
+> **243 automated tests passing** · Python 3 · PyQt5 · gRPC · OpenSnitch 1.6.9 protocol
 > Built to run on KDE/X11 today, with a TUI companion (`netwatch`) and staged cutover/rollback tooling.
 
 ---
@@ -23,9 +23,9 @@ OpenSnitch's enforcement daemon is excellent. It sits deep in the system, watche
 
 It keeps `opensnitchd` exactly where it belongs — as the unchanged root firewall engine — and replaces the stock UI with the modern, considered frontend this powerful engine has always deserved:
 
-> **Apps ask. You decide. No countdown. No default.**
+> **By default: Apps ask. You decide. No countdown. No default.**
 
-A pending connection is not "blocked". It is not "timed out". It is **paused until you answer**. There is no countdown, no progress bar, no default button on a timer, and no automatic decision while you are away. A red `!` refuses to be missed — in the tray, in the window title, in a pinned banner at the top of Activity, in the window taskbar urgency, and in a high-priority notification pointer. Dismissing a notification makes no decision.
+A pending connection is not "blocked". It is not "timed out". It is **paused until you answer**. There is no countdown, no progress bar, no default button on a timer, and no timer-driven automatic decision while you are away. An optional, off-by-default **Automatic decisions** setting can answer only the safe classes you explicitly enable (loopback, curated standard system processes, and/or pairs you previously allowed once) with a one-time Allow and a visible log — never a saved rule. A red `!` refuses to be missed — in the tray, in the window title, in a pinned banner at the top of Activity, in the window taskbar urgency, and in a high-priority notification pointer. Dismissing a notification makes no decision.
 
 And the interface speaks human:
 
@@ -51,7 +51,7 @@ The result is a firewall that feels less like a packet inspector and more like a
 
 | Stock OpenSnitch UI | Gatekeeper |
 | --- | --- |
-| Countdown decides for you when you're busy | Frozen decisions, no timer/default, explicit choices only |
+| Countdown decides for you when you're busy | Frozen decisions, no timer/default, explicit choices only; optional safe-class auto-allow is off by default and fully logged |
 | Spammy, missable prompts | Grouped retries, pinned queue, **Decide later**, red `!` everywhere |
 | Raw paths/IPs/ports first | Plain-English destinations and permission sentences |
 | No live connection or speed view | Live Activity view with per-connection ↑/↓ speeds |
@@ -68,6 +68,7 @@ The result is a firewall that feels less like a packet inspector and more like a
 - **Built-in themes** — **Follow desktop** (palette-aware light/dark), **Obsidian Neon**, **Midnight Blue**, **Ultraviolet**, **Phosphor Terminal** (monospace HUD), **Amber HUD** and **Arctic Glass**. Switch live from Settings → Appearance; the choice is persisted in Gatekeeper's settings. Themes only change colors/typography — pending decisions always stay unmistakably red, and permissions are untouched.
 - **Header telemetry** — a compact live throughput HUD (upload/download rates) and sidebar counters for live links and waiting decisions, hidden gracefully on narrow windows so the 1024×640 layout stays usable.
 - **Frozen pending decisions** — `AskRule` waits on a `threading.Event` with **no timeout**. Repeated retries from the same app/destination are grouped ("Firefox has tried 4 times — still waiting") while every frozen RPC is accounted for. If the app gives up, the request moves to **No longer waiting** without creating or deleting anything.
+- **Optional automatic decisions** — off by default under **Settings → Automatic decisions**. When you opt in, Gatekeeper can auto-answer only the classes you choose with a **one-time Allow** (never a saved rule, never a timer): loopback-only connections (127.0.0.0/8, ::1, IPv4-mapped loopback), curated standard system processes (DNS, time sync, network setup, package updates — root-owned, non-writable binaries in system directories only), and optionally exact app + destination pairs learned from your own **Allow once** clicks. Existing **Block** permissions always win; browsers and ordinary apps are never guessed safe. Every auto-allow appears in the Activity strip and Settings log, with **Clear auto log** and **Forget learned** controls; turning auto mode off restores frozen prompts immediately.
 - **Prompt cards** — **Allow once**, **Always allow**, **Block**, **Decide later** (parks the request collapsed, never hides it), expandable scope choices (whole app, exact site, site + subdomains, exact address/port/protocol), session-only blocking, elapsed wait time, safety copy, and remote-access warnings. No default autofocus action.
 - **Red `!` everywhere** — tray icon overlay, tooltip ("1 decision waiting"), window title, Activity banner/queue, `QApplication.alert()` taskbar urgency, and a critical KDE notification pointer. Keep running in the tray when closing the window; quitting with pending requests warns clearly.
 - **Apps** — app cards with Allowed / Blocked / Ask me master controls, live requests, and readable permissions.
@@ -136,14 +137,15 @@ cd gatekeeper
 
 The wrapper sets `PYTHONPATH` to the repository root, `QT_QPA_PLATFORM=offscreen` and `PYTHONDONTWRITEBYTECODE=1` before running `python3 -m unittest discover -s tests`.
 
-Current suite: **229 tests**, covering:
+Current suite: **243 tests**, covering:
 
 - shared netwatch parsing/grouping/WHOIS/PTR/`/proc` helpers (`test_netcommon`)
+- automatic allow policy: loopback detection, standard-process trust checks, explicit-block precedence, exact learning keys (`test_autopolicy`)
 - rule construction, validation, plain-English descriptions and matching (`test_rules`)
 - real gRPC server over temporary Unix sockets: all five RPCs, byte-for-byte `Subscribe` passthrough, reply correlation, OK-only state updates, frozen `AskRule`, cancellation/missed requests, reconnect/resync, socket security (`test_protocol`)
 - GUI support modules, built-in themes, palette-aware theme and previews (`test_gui_support`, `test_themes`)
 - local favicon databases (Firefox/Chromium), provider/service badges, privacy-masked badges, app icon theme lookup and absolute desktop icons (`test_favicons`)
-- offscreen GUI integration: pending groups, explicit decisions/undo, filters, scope selector, privacy mask, permission toggle/remove/undo, apps master controls, protection pause/restore, live speed rows, scroll preservation, theme picker persistence/live apply, header/sidebar telemetry, hidden system processes read-only (`test_gui`)
+- offscreen GUI integration: pending groups, explicit decisions/undo, filters, scope selector, privacy mask, permission toggle/remove/undo, apps master controls, protection pause/restore, live speed rows, scroll preservation, theme picker persistence/live apply, header/sidebar telemetry, auto-allow/learning persistence and privacy-masked auto logs, hidden system processes read-only (`test_gui`)
 - review regressions: early cancellation races, destination-list rules, masked details/Advanced mode, canonical app target selection, speed parsing/rates (`test_regressions`)
 - interpreter app identity, PTR/hostname separation and reciprocal loopback dedupe (`test_appident`)
 - rule resolution aligned with OpenSnitch, matcher dispatch, domain suffix hardening, pending/live matching and duplicate presets (`test_core_fixes`)
@@ -197,6 +199,7 @@ Safety boundaries:
 ```
 gatekeeper/
   proto_bridge.py     OpenSnitch protobuf import + protocol constants
+  autopolicy.py       opt-in safe-class auto-allow policy + learning keys
   rules.py            explicit rule builder, plain-English summaries, matching
   daemon_server.py    5-RPC UIServicer, socket/lock lifecycle, pending queue
   netcommon.py        shared netwatch helpers (sockets, WHOIS, PTR, /proc, ss -i)
