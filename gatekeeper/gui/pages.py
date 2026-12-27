@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from PyQt5 import QtCore, QtWidgets
 from PyQt5.QtCore import Qt, pyqtSignal
 
+from .. import netcommon
 from ..proto_bridge import (
     ACTION_ALLOW,
     ACTION_DENY,
@@ -57,6 +58,8 @@ from .widgets import (
     ConnectionRow,
     FlowLayout,
     InspectorDrawer,
+    NetworkDetailDrawer,
+    NetworkRow,
     PendingBanner,
     PendingCard,
     PendingDecisionDialog,
@@ -164,6 +167,236 @@ def _empty_state_card(text: str, hint: str, icon_kind: str = "shield"):
     hint_label.setWordWrap(True)
     layout.addWidget(hint_label)
     return card, label
+
+
+def connection_like_for_view(view: ConnectionView):
+    remote_host = view.remote_host
+    if remote_host in ("*", "0.0.0.0", "::", "?"):
+        remote_host = ""
+    args = view.process_command.split() if view.process_command else []
+    return SimpleNamespace(
+        process_path=view.app_path,
+        process_args=args,
+        process_id=view.process_pid or 0,
+        dst_host=view.dst_host,
+        dst_ip=remote_host,
+        dst_port=view.remote_port or 0,
+        protocol=view.proto or "",
+    )
+
+
+def block_connection_view(controller, view: ConnectionView, scope: str, toast, on_changed=None) -> bool:
+    """Create an Always Block permission for a live socket row (undoable).
+
+    Pending AskRule requests matching the row are resolved with the same deny
+    decision so the frozen prompt disappears with the rule applied.
+    """
+    if view.is_inbound or view.is_listening:
+        _toast_message(
+            toast,
+            "Receiving and listening connections are info only — incoming traffic is governed by the system firewall, not app permissions.",
+            None,
+            7000,
+        )
+        return False
+    if not view.app_path:
+        _toast_message(
+            toast,
+            "This connection belongs to another user or the system, so Gatekeeper cannot create an app permission for it.",
+            None,
+            7000,
+        )
+        return False
+    app_name = view.app_name or friendly_app_name(view.app_path)
+    mask = bool(getattr(controller, "mask", False))
+    dest_text = display_destination(view, mask)
+    connection_like = connection_like_for_view(view)
+    effective_scope = scope
+    if effective_scope == SCOPE_ENDPOINT and not connection_like.dst_ip:
+        effective_scope = SCOPE_APP
+    pending_groups = []
+    fn = getattr(controller, "pending_group_tokens_for_view", None)
+    if callable(fn):
+        try:
+            pending_groups = list(fn(view) or [])
+        except Exception:
+            pending_groups = []
+    if pending_groups:
+        if effective_scope == SCOPE_ENDPOINT:
+            try:
+                tokens = set(int(t) for t in pending_groups[0])
+                for info in getattr(controller, "pending", []) or []:
+                    if int(getattr(info, "token", 0) or 0) in tokens:
+                        if not str(
+                            getattr(info.connection, "dst_ip", "") or ""
+                        ).strip():
+                            effective_scope = SCOPE_APP
+                        break
+            except Exception:
+                pass
+        try:
+            if len(pending_groups) == 1:
+                res = controller.resolve_pending(
+                    pending_groups[0],
+                    "deny",
+                    DURATION_ALWAYS,
+                    scope=effective_scope,
+                    ignore_stale=True,
+                )
+            else:
+                res = controller.resolve_pending_groups(
+                    pending_groups,
+                    "deny",
+                    DURATION_ALWAYS,
+                    scope=effective_scope,
+                    ignore_stale=True,
+                )
+        except TypeError:
+            try:
+                if len(pending_groups) == 1:
+                    res = controller.resolve_pending(
+                        pending_groups[0],
+                        "deny",
+                        DURATION_ALWAYS,
+                        scope=effective_scope,
+                    )
+                else:
+                    res = controller.resolve_pending_groups(
+                        pending_groups,
+                        "deny",
+                        DURATION_ALWAYS,
+                        scope=effective_scope,
+                    )
+            except Exception as exc:
+                _toast_message(toast, f"Couldn't block: {exc}", None, 7000)
+                return False
+        except Exception as exc:
+            _toast_message(toast, f"Couldn't block: {exc}", None, 7000)
+            return False
+        if not getattr(res, "ok", False):
+            _toast_message(
+                toast,
+                f"Couldn't block: {getattr(res, 'error', None) or 'unknown error'}",
+                None,
+                7000,
+            )
+            return False
+        if on_changed:
+            try:
+                on_changed()
+            except Exception:
+                pass
+        return True
+
+    def done(res):
+        if on_changed:
+            try:
+                on_changed()
+            except Exception:
+                pass
+        if not res.ok:
+            _toast_message(
+                toast,
+                f"Couldn't block: {res.error or 'unknown error'}",
+                None,
+                7000,
+            )
+            return
+        rule = res.rule
+        undo = None
+        if rule is not None:
+            rule_name = rule.name
+
+            def undo():
+                def restored(res2):
+                    if on_changed:
+                        try:
+                            on_changed()
+                        except Exception:
+                            pass
+                    _toast_message(
+                        toast,
+                        "Block removed"
+                        if res2.ok
+                        else f"Couldn't undo: {res2.error or 'unknown error'}",
+                        None,
+                        4000 if res2.ok else 7000,
+                    )
+
+                controller.delete_rule_async(rule_name, restored)
+
+        if effective_scope == SCOPE_APP:
+            msg = f"Blocked {app_name} from using the internet"
+        else:
+            msg = f"Blocked {app_name} → {dest_text}"
+        _toast_message(toast, msg, undo, 10000)
+
+    controller.add_rule_from_connection_async(
+        connection_like,
+        "deny",
+        DURATION_ALWAYS,
+        scope=effective_scope,
+        callback=done,
+    )
+    return True
+
+
+def show_connection_context_menu(parent, controller, view: ConnectionView, mask: bool, toast, pos, on_changed=None) -> bool:
+    """Right-click menu for connection lines: quick Block app / destination."""
+    menu = QtWidgets.QMenu(parent)
+    if view.is_inbound or view.is_listening:
+        action = menu.addAction(
+            "Info only — receiving connections cannot be blocked here"
+        )
+        action.setEnabled(False)
+    elif not view.app_path:
+        action = menu.addAction(
+            "System process — shown for information only"
+        )
+        action.setEnabled(False)
+    else:
+        app_name = view.app_name or friendly_app_name(view.app_path)
+        dest = display_destination(view, mask)
+        block_app = menu.addAction(
+            f"Block {app_name} from using the internet"
+        )
+        block_app.setToolTip(
+            "Create an Always Block permission for this app. Undo is available in the toast."
+        )
+        block_dest = None
+        if view.remote_host and view.remote_host not in ("*", "0.0.0.0", "::", "?"):
+            block_dest = menu.addAction(f"Block {app_name} → {dest}")
+            block_dest.setToolTip(
+                "Deny this app to this address, port and protocol. Future connections are blocked; an existing socket may linger until the app closes it. Undo is available in the toast."
+            )
+        menu.addSeparator()
+        info = menu.addAction(
+            "Blocks future connections — existing sockets may linger until closed"
+        )
+        info.setEnabled(False)
+        chosen = menu.exec_(pos)
+        if chosen is block_app:
+            block_connection_view(
+                controller, view, SCOPE_APP, toast, on_changed=on_changed
+            )
+            return True
+        if block_dest is not None and chosen is block_dest:
+            block_connection_view(
+                controller,
+                view,
+                SCOPE_ENDPOINT,
+                toast,
+                on_changed=on_changed,
+            )
+            return True
+        return False
+    menu.addSeparator()
+    info = menu.addAction(
+        "Incoming traffic is governed by the system firewall, not app permissions"
+    )
+    info.setEnabled(False)
+    menu.exec_(pos)
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -953,6 +1186,9 @@ class ActivityPage(QtWidgets.QWidget):
                                     show_app=False,
                                 )
                                 row.clicked.connect(self._on_row_clicked)
+                                row.context_requested.connect(
+                                    self._on_row_context_menu
+                                )
                                 child_layout.addWidget(row)
                                 self._rows_by_key[view.key] = row
                         finally:
@@ -1059,6 +1295,7 @@ class ActivityPage(QtWidgets.QWidget):
                     ),
                 )
                 header.toggled.connect(self._on_tree_toggled)
+                header.context_requested.connect(self._on_row_context_menu)
                 self._headers_by_group[group_key] = header
                 self.conn_layout.addWidget(header)
                 child_holder = QtWidgets.QWidget()
@@ -1077,6 +1314,7 @@ class ActivityPage(QtWidgets.QWidget):
                         show_app=False,
                     )
                     row.clicked.connect(self._on_row_clicked)
+                    row.context_requested.connect(self._on_row_context_menu)
                     child_layout.addWidget(row)
                     self._rows_by_key[view.key] = row
                     if view.key == self._selected_key:
@@ -1129,6 +1367,17 @@ class ActivityPage(QtWidgets.QWidget):
         self.inspector.set_connection(view)
         self._inspector_sig = self._inspector_signature(view)
         self._rebuild_connections()
+
+    def _on_row_context_menu(self, view: ConnectionView, pos) -> None:
+        show_connection_context_menu(
+            self,
+            self.controller,
+            view,
+            self.controller.mask,
+            self.toast,
+            pos,
+            on_changed=lambda: self._rebuild_connections(force_inspector=True),
+        )
 
     def _on_inspector_closed(self) -> None:
         self._selected_key = None
@@ -1254,6 +1503,623 @@ class ActivityPage(QtWidgets.QWidget):
         self.controller.add_rule_from_connection_async(
             connection_like, action, duration, scope, done
         )
+
+
+# ---------------------------------------------------------------------------
+# Network (Netwatch-style live socket dashboard)
+# ---------------------------------------------------------------------------
+
+
+class NetworkPage(QtWidgets.QWidget):
+    """Clean GUI take on the desktop Netwatch TUI.
+
+    Shows interface RX/TX rates and totals, colour-coded socket sections
+    (Inbound, Outbound, UDP / other), WHOIS/owner labels, pause/refresh and
+    privacy mask, plus a read-only socket detail panel.  Right-click a row to
+    block the app or that exact destination.
+    """
+
+    SECTIONS = (
+        ("inbound", "INBOUND"),
+        ("outbound", "OUTBOUND"),
+        ("other", "UDP / OTHER"),
+    )
+    FILTERS = (
+        ("all", "All"),
+        ("inbound", "Inbound"),
+        ("outbound", "Outbound"),
+        ("other", "UDP / other"),
+    )
+    COLUMN_STRETCH = (30, 22, 22, 20, 24, 13)
+
+    def __init__(self, controller, toast: callable, parent=None):
+        super().__init__(parent)
+        self.controller = controller
+        self.toast = toast
+        self._search = ""
+        self._filter = "all"
+        self._paused = False
+        try:
+            self._raw_snapshot = controller.snapshot
+        except Exception:
+            self._raw_snapshot = None
+        self._snapshot = self._raw_snapshot
+        self._rows: dict = {}
+        self._section_row_keys: dict = {key: [] for key, _ in self.SECTIONS}
+        self._selected_key = None
+        self._detail_sig = None
+        self._filter_buttons: dict = {}
+        self._section_frames: dict = {}
+        self._section_titles: dict = {}
+        self._section_meta: dict = {}
+        self._section_rows_layouts: dict = {}
+        self._section_empty: dict = {}
+        self._stat_values: dict = {}
+        self._stat_subs: dict = {}
+        self._service_notes_card = None
+        self._service_notes_label = None
+        self._build_ui()
+        self.controller.snapshot_changed.connect(self._on_snapshot)
+        self.controller.mask_changed.connect(self._on_mask_changed)
+        self._update_view()
+
+    # -- construction ------------------------------------------------------
+
+    def _build_ui(self) -> None:
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(14, 10, 14, 10)
+        root.setSpacing(6)
+        heading = QtWidgets.QHBoxLayout()
+        title = QtWidgets.QLabel("Network")
+        title.setObjectName("PageTitle")
+        heading.addWidget(title)
+        heading.addStretch(1)
+        hint = QtWidgets.QLabel(
+            "Live sockets, interfaces and throughput — right-click a row to block"
+        )
+        hint.setObjectName("MutedLabel")
+        heading.addWidget(hint)
+        root.addLayout(heading)
+
+        stats_row = QtWidgets.QHBoxLayout()
+        stats_row.setSpacing(8)
+        for key, label in (
+            ("iface", "INTERFACE"),
+            ("rx", "DOWNLOAD // RX"),
+            ("tx", "UPLOAD // TX"),
+            ("snapshot", "SNAPSHOT"),
+        ):
+            card = QtWidgets.QFrame()
+            card.setObjectName("NetworkStat")
+            card_layout = QtWidgets.QVBoxLayout(card)
+            card_layout.setContentsMargins(9, 5, 9, 5)
+            card_layout.setSpacing(1)
+            head = QtWidgets.QLabel(label)
+            head.setObjectName("NetworkStatLabel")
+            card_layout.addWidget(head)
+            value = QtWidgets.QLabel("—")
+            value.setObjectName("NetworkStatValue")
+            value.setSizePolicy(
+                QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred
+            )
+            card_layout.addWidget(value)
+            sub = QtWidgets.QLabel("")
+            sub.setObjectName("NetworkStatSub")
+            sub.setSizePolicy(
+                QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred
+            )
+            card_layout.addWidget(sub)
+            stats_row.addWidget(card, 1)
+            self._stat_values[key] = value
+            self._stat_subs[key] = sub
+        root.addLayout(stats_row)
+
+        controls = QtWidgets.QHBoxLayout()
+        controls.setSpacing(6)
+        filter_holder = QtWidgets.QWidget()
+        filter_holder.setSizePolicy(
+            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed
+        )
+        filter_flow = FlowLayout(filter_holder, 6, 5)
+        for key, label in self.FILTERS:
+            btn = QtWidgets.QPushButton(label)
+            btn.setObjectName("FilterChip")
+            btn.setCheckable(True)
+            btn.setAutoDefault(False)
+            btn.setChecked(key == "all")
+            btn.setSizePolicy(
+                QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed
+            )
+            btn.clicked.connect(lambda _checked=False, k=key: self._set_filter(k))
+            filter_flow.addWidget(btn)
+            self._filter_buttons[key] = btn
+        controls.addWidget(filter_holder, 1)
+        self.pause_btn = QtWidgets.QPushButton("Pause")
+        self.pause_btn.setObjectName("GhostButton")
+        self.pause_btn.setCheckable(True)
+        self.pause_btn.setAutoDefault(False)
+        self.pause_btn.setToolTip("Freeze the display without stopping Gatekeeper")
+        self.pause_btn.clicked.connect(self._toggle_pause)
+        controls.addWidget(self.pause_btn)
+        self.refresh_btn = QtWidgets.QPushButton("Refresh")
+        self.refresh_btn.setObjectName("GhostButton")
+        self.refresh_btn.setAutoDefault(False)
+        self.refresh_btn.setToolTip("Force a fresh network sample now")
+        self.refresh_btn.clicked.connect(self._force_refresh)
+        controls.addWidget(self.refresh_btn)
+        root.addLayout(controls)
+
+        content = QtWidgets.QHBoxLayout()
+        content.setSpacing(10)
+        self.scroll = QtWidgets.QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        holder = QtWidgets.QWidget()
+        self.list_layout = QtWidgets.QVBoxLayout(holder)
+        self.list_layout.setContentsMargins(0, 0, 4, 0)
+        self.list_layout.setSpacing(6)
+        for key, title in self.SECTIONS:
+            frame = QtWidgets.QFrame()
+            frame.setObjectName("NetworkSectionCard")
+            frame_layout = QtWidgets.QVBoxLayout(frame)
+            frame_layout.setContentsMargins(10, 7, 10, 7)
+            frame_layout.setSpacing(4)
+            head_row = QtWidgets.QHBoxLayout()
+            head_row.setSpacing(8)
+            title_label = QtWidgets.QLabel(title)
+            title_label.setObjectName("NetworkSectionTitle")
+            head_row.addWidget(title_label)
+            meta_label = QtWidgets.QLabel("")
+            meta_label.setObjectName("NetworkSectionMeta")
+            head_row.addWidget(meta_label)
+            head_row.addStretch(1)
+            frame_layout.addLayout(head_row)
+            col_header = QtWidgets.QHBoxLayout()
+            col_header.setContentsMargins(8, 0, 8, 0)
+            col_header.setSpacing(10)
+            for text, stretch in zip(
+                ("PROCESS", "LOCAL", "REMOTE", "SERVICE", "OWNER / WHOIS", "STATE"),
+                self.COLUMN_STRETCH,
+            ):
+                col_label = QtWidgets.QLabel(text)
+                col_label.setObjectName("NetworkColHeader")
+                col_label.setSizePolicy(
+                    QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred
+                )
+                col_header.addWidget(col_label, stretch)
+            frame_layout.addLayout(col_header)
+            rows_layout = QtWidgets.QVBoxLayout()
+            rows_layout.setContentsMargins(0, 0, 0, 0)
+            rows_layout.setSpacing(0)
+            frame_layout.addLayout(rows_layout)
+            empty = QtWidgets.QLabel("(none)")
+            empty.setObjectName("MutedLabel")
+            frame_layout.addWidget(empty)
+            self.list_layout.addWidget(frame)
+            self._section_frames[key] = frame
+            self._section_titles[key] = title_label
+            self._section_meta[key] = meta_label
+            self._section_rows_layouts[key] = rows_layout
+            self._section_empty[key] = empty
+
+        notes_card = QtWidgets.QFrame()
+        notes_card.setObjectName("NetworkSectionCard")
+        notes_layout = QtWidgets.QVBoxLayout(notes_card)
+        notes_layout.setContentsMargins(10, 7, 10, 7)
+        notes_layout.setSpacing(3)
+        notes_title = QtWidgets.QLabel("SERVICE NOTES")
+        notes_title.setObjectName("NetworkSectionTitle")
+        notes_layout.addWidget(notes_title)
+        notes_label = QtWidgets.QLabel("")
+        notes_label.setObjectName("MutedLabel")
+        notes_label.setWordWrap(True)
+        notes_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        notes_layout.addWidget(notes_label)
+        self.list_layout.addWidget(notes_card)
+        self._service_notes_card = notes_card
+        self._service_notes_label = notes_label
+        self.list_layout.addStretch(1)
+        self.scroll.setWidget(holder)
+        content.addWidget(self.scroll, 1)
+
+        self.detail = NetworkDetailDrawer()
+        self.detail.setVisible(False)
+        self.detail.closed.connect(self._on_detail_closed)
+        content.addWidget(self.detail, 0)
+        root.addLayout(content, 1)
+
+    # -- helpers -----------------------------------------------------------
+
+    @staticmethod
+    def _set_label(label: QtWidgets.QLabel, text: str, tooltip: str = None) -> None:
+        text = str(text or "")
+        if label.text() != text:
+            label.setText(text)
+        if tooltip is not None and label.toolTip() != tooltip:
+            label.setToolTip(tooltip)
+
+    def _section_for_view(self, view: ConnectionView) -> str:
+        category = str(getattr(view, "category", "") or "")
+        if category in ("inbound", "inbound_listen"):
+            return "inbound"
+        if category == "outbound":
+            return "outbound"
+        return "other"
+
+    def _view_haystack(self, view: ConnectionView, mask: bool) -> list:
+        parts = [
+            view.app_name,
+            view.app_path,
+            view.proc_label,
+            str(view.process_pid or ""),
+            str(view.process_user or ""),
+            str(view.proto or ""),
+            str(view.state or ""),
+            view.direction,
+            view.service_label,
+        ]
+        if not mask:
+            parts.extend(
+                [
+                    view.local_host,
+                    str(view.local_port or ""),
+                    view.remote_host,
+                    str(view.remote_port or ""),
+                    view.destination.display_plain,
+                    view.destination.owner,
+                    view.destination.country,
+                    view.destination.asn,
+                    view.destination.ptr_text,
+                    view.destination.category_label,
+                    view.service_purpose,
+                    view.dst_host,
+                ]
+            )
+        return parts
+
+    def _find_view(self, key):
+        snap = self._snapshot
+        if snap is None:
+            return None
+        for view in getattr(snap, "connections", []) or []:
+            if view.key == key:
+                return view
+        return None
+
+    def _detail_signature(self, view: ConnectionView, mask: bool) -> tuple:
+        dest = view.destination
+        return (
+            view.key,
+            bool(mask),
+            view.app_name,
+            view.app_description,
+            view.app_path,
+            view.process_command,
+            view.process_user,
+            view.direction,
+            view.proto,
+            view.state,
+            view.is_loopback,
+            view.is_remote_access,
+            view.service_label,
+            view.service_purpose,
+            dest.display_plain,
+            dest.owner,
+            dest.country,
+            dest.asn,
+            dest.ptr_state,
+            dest.ptr_text,
+            dest.whois_state,
+            dest.category_label,
+        )
+
+    # -- public controls ---------------------------------------------------
+
+    def set_search(self, text: str) -> None:
+        self._search = (text or "").strip()
+        self.scroll.verticalScrollBar().setValue(0)
+        self._update_view()
+
+    def _set_filter(self, key: str) -> None:
+        self._filter = key
+        for k, btn in self._filter_buttons.items():
+            if btn.isChecked() != (k == key):
+                btn.setChecked(k == key)
+        self.scroll.verticalScrollBar().setValue(0)
+        self._update_view()
+
+    def refresh_now(self) -> None:
+        """Pick up the controller's latest snapshot (when unhidden/resumed)."""
+        try:
+            latest = self.controller.snapshot
+        except Exception:
+            latest = None
+        if latest is not None:
+            self._raw_snapshot = latest
+            if not self._paused:
+                self._snapshot = latest
+        self._update_view()
+
+    def _toggle_pause(self) -> None:
+        self._paused = not self._paused
+        self.pause_btn.setText("Resume" if self._paused else "Pause")
+        self.pause_btn.setChecked(self._paused)
+        if not self._paused:
+            if self._raw_snapshot is not None:
+                self._snapshot = self._raw_snapshot
+            try:
+                self.controller.worker.request_refresh()
+            except Exception:
+                pass
+        self._update_view()
+
+    def _force_refresh(self) -> None:
+        self._paused = False
+        self.pause_btn.setChecked(False)
+        self.pause_btn.setText("Pause")
+        if self._raw_snapshot is not None:
+            self._snapshot = self._raw_snapshot
+        try:
+            self.controller.worker.request_refresh()
+        except Exception:
+            pass
+        self._update_view()
+
+    # -- signals -----------------------------------------------------------
+
+    def _on_snapshot(self, snap) -> None:
+        self._raw_snapshot = snap
+        if self._paused:
+            return
+        self._snapshot = snap
+        self._update_view()
+
+    def _on_mask_changed(self, _mask: bool) -> None:
+        self._update_view()
+
+    def _on_row_clicked(self, key) -> None:
+        self._selected_key = key
+        for row_key, row in self._rows.items():
+            row.set_selected(row_key == key)
+        view = self._find_view(key)
+        if view is None:
+            return
+        mask = bool(self.controller.mask)
+        self._detail_sig = self._detail_signature(view, mask)
+        self.detail.set_view(view, mask)
+
+    def _on_detail_closed(self) -> None:
+        self._selected_key = None
+        self._detail_sig = None
+        for row in self._rows.values():
+            row.set_selected(False)
+
+    def _on_row_context_menu(self, key, pos) -> None:
+        view = self._find_view(key)
+        if view is None:
+            return
+        show_connection_context_menu(
+            self,
+            self.controller,
+            view,
+            self.controller.mask,
+            self.toast,
+            pos,
+            on_changed=self._on_block_changed,
+        )
+
+    def _on_block_changed(self) -> None:
+        if self._selected_key is not None:
+            view = self._find_view(self._selected_key)
+            if view is not None:
+                self._detail_sig = None
+                self._update_detail(view)
+
+    # -- rendering ---------------------------------------------------------
+
+    def _update_stats(self, snap, mask: bool) -> None:
+        if snap is None:
+            values = {
+                "iface": "—",
+                "rx": "—",
+                "tx": "—",
+                "snapshot": "LOADING",
+            }
+            subs = {
+                "iface": "waiting for first sample",
+                "rx": "RX total —",
+                "tx": "TX total —",
+                "snapshot": "OpenSnitch: checking…",
+            }
+        else:
+            ifaces = ", ".join(str(i) for i in (getattr(snap, "ifaces", []) or [])) or "?"
+            host = str(getattr(snap, "hostname", "") or "?")
+            host_text = "host hidden" if mask else f"host {host}"
+            try:
+                stamp = time.strftime(
+                    "%H:%M:%S", time.localtime(float(getattr(snap, "timestamp", 0) or 0))
+                )
+            except (OSError, OverflowError, ValueError, TypeError):
+                stamp = "—"
+            state = "PAUSED" if self._paused else "LIVE"
+            pending = int(getattr(snap, "pending_lookups", 0) or 0)
+            osn = str(getattr(snap, "osn_status", "") or "Unknown")
+            sub_snap = f"OpenSnitch: {osn}"
+            if pending:
+                sub_snap += f" · whois {pending} pending"
+            if mask:
+                sub_snap += " · mask on"
+            values = {
+                "iface": ifaces,
+                "rx": netcommon.fmt_rate(float(getattr(snap, "rx_bps", 0.0) or 0.0)),
+                "tx": netcommon.fmt_rate(float(getattr(snap, "tx_bps", 0.0) or 0.0)),
+                "snapshot": f"{state} · {stamp}",
+            }
+            subs = {
+                "iface": host_text,
+                "rx": f"RX total {netcommon.fmt_bytes(int(getattr(snap, 'rx_total', 0) or 0))}",
+                "tx": f"TX total {netcommon.fmt_bytes(int(getattr(snap, 'tx_total', 0) or 0))}",
+                "snapshot": sub_snap,
+            }
+        for key in ("iface", "rx", "tx", "snapshot"):
+            self._set_label(
+                self._stat_values[key],
+                values[key],
+                values[key] + (" — " + subs[key] if subs.get(key) else ""),
+            )
+            self._set_label(self._stat_subs[key], subs.get(key, ""))
+
+    def _sync_section(self, section_key: str, views: list, mask: bool) -> None:
+        rows_layout = self._section_rows_layouts[section_key]
+        desired = [view.key for view in views]
+        desired_set = set(desired)
+        for row_key in list(self._section_row_keys.get(section_key, [])):
+            if row_key not in desired_set:
+                row = self._rows.pop(row_key, None)
+                if row is not None:
+                    rows_layout.removeWidget(row)
+                    row.setParent(None)
+                    row.deleteLater()
+        for index, view in enumerate(views):
+            row = self._rows.get(view.key)
+            if row is None:
+                row = NetworkRow(
+                    view,
+                    mask=mask,
+                    selected=(view.key == self._selected_key),
+                )
+                row.clicked.connect(self._on_row_clicked)
+                row.context_requested.connect(self._on_row_context_menu)
+                self._rows[view.key] = row
+                rows_layout.insertWidget(index, row)
+            else:
+                row.update_view(view, mask)
+                row.set_selected(view.key == self._selected_key)
+                current_index = rows_layout.indexOf(row)
+                if current_index != index:
+                    rows_layout.removeWidget(row)
+                    rows_layout.insertWidget(index, row)
+        self._section_row_keys[section_key] = desired
+
+        count = len(views)
+        base_title = dict(self.SECTIONS).get(section_key, section_key.upper())
+        self._set_label(
+            self._section_titles[section_key], f"{base_title} ({count})"
+        )
+        if section_key == "inbound":
+            listening = sum(1 for v in views if v.is_listening)
+            established = count - listening
+            meta = f"{listening} listening · {established} established"
+        elif section_key == "outbound":
+            meta = f"{count} outbound connection{'s' if count != 1 else ''}"
+        else:
+            meta = f"{count} UDP / other socket{'s' if count != 1 else ''}"
+        self._set_label(self._section_meta[section_key], meta)
+        empty = self._section_empty[section_key]
+        want_empty = count == 0
+        if empty.isHidden() == want_empty:
+            empty.setVisible(want_empty)
+
+    def _update_detail(self, view: ConnectionView) -> None:
+        mask = bool(self.controller.mask)
+        sig = self._detail_signature(view, mask)
+        if sig != self._detail_sig or self.detail.view is None:
+            self._detail_sig = sig
+            self.detail.set_view(view, mask)
+        else:
+            self.detail.update_live(view, mask)
+
+    def _update_view(self) -> None:
+        snap = self._snapshot
+        mask = bool(self.controller.mask)
+        self._update_stats(snap, mask)
+        all_views = list(getattr(snap, "connections", []) or []) if snap is not None else []
+        counts = {"all": len(all_views), "inbound": 0, "outbound": 0, "other": 0}
+        for view in all_views:
+            counts[self._section_for_view(view)] += 1
+        labels = {"all": "All", "inbound": "Inbound", "outbound": "Outbound", "other": "UDP / other"}
+        for key, btn in self._filter_buttons.items():
+            label = f"{labels[key]} ({counts[key]})"
+            if btn.text() != label:
+                btn.setText(label)
+            if btn.isChecked() != (key == self._filter):
+                btn.setChecked(key == self._filter)
+
+        sections = {key: [] for key, _ in self.SECTIONS}
+        for view in all_views:
+            if not _match_search(self._view_haystack(view, mask), self._search):
+                continue
+            sections[self._section_for_view(view)].append(view)
+        sections["inbound"].sort(
+            key=lambda v: (
+                0 if v.is_listening else 1,
+                (v.app_name or "").lower(),
+                v.local_port or 0,
+                v.remote_port or 0,
+            )
+        )
+        sections["outbound"].sort(
+            key=lambda v: (
+                (v.app_name or "").lower(),
+                v.remote_host or "",
+                v.remote_port or 0,
+                v.local_port or 0,
+            )
+        )
+        sections["other"].sort(
+            key=lambda v: (
+                (v.app_name or "").lower(),
+                v.local_host or "",
+                v.local_port or 0,
+                v.remote_host or "",
+                v.remote_port or 0,
+            )
+        )
+        for key, _title in self.SECTIONS:
+            frame = self._section_frames[key]
+            want_visible = self._filter in ("all", key)
+            if frame.isHidden() == want_visible:
+                frame.setVisible(want_visible)
+            self._sync_section(key, sections[key], mask)
+
+        visible_views = [v for key, _ in self.SECTIONS for v in sections[key]]
+        visible_keys = {v.key for v in visible_views}
+        if self._selected_key is not None and self._selected_key not in visible_keys:
+            self._selected_key = None
+            self._detail_sig = None
+            self.detail.setVisible(False)
+            self.detail.view = None
+        if self._selected_key is not None:
+            selected = next(
+                (v for v in visible_views if v.key == self._selected_key), None
+            )
+            if selected is not None:
+                self._update_detail(selected)
+        for row_key, row in self._rows.items():
+            row.set_selected(row_key == self._selected_key)
+
+        if self._service_notes_card is not None:
+            notes = {}
+            if not mask:
+                for view in all_views:
+                    label = (view.service_label or "").strip() or "Connection"
+                    purpose = (view.service_purpose or "").strip()
+                    notes.setdefault(label, purpose)
+            if notes:
+                text = "\n".join(
+                    f"{service}: {purpose}" if purpose and purpose != service else service
+                    for service, purpose in sorted(
+                        notes.items(), key=lambda item: item[0].lower()
+                    )
+                )
+                self._set_label(self._service_notes_label, text)
+                if self._service_notes_card.isHidden():
+                    self._service_notes_card.setVisible(True)
+            else:
+                self._set_label(self._service_notes_label, "")
+                if not self._service_notes_card.isHidden():
+                    self._service_notes_card.setVisible(False)
 
 
 # ---------------------------------------------------------------------------

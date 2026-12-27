@@ -457,8 +457,11 @@ class ElidedLabel(QtWidgets.QLabel):
         return self._full_text
 
     def set_full_text(self, text: str) -> None:
-        self._full_text = text or ""
-        self.setToolTip(self._full_text)
+        text = text or ""
+        self._full_text = text
+        if self.text() != text:
+            self.setText(text)
+        self.setToolTip(text)
         self.update()
 
     def sizeHint(self):
@@ -1266,6 +1269,7 @@ class AppTreeHeader(QtWidgets.QFrame):
     """Collapsible parent row grouping all live connections of one app."""
 
     toggled = pyqtSignal(str)
+    context_requested = pyqtSignal(object, object)
 
     def __init__(
         self,
@@ -1454,6 +1458,11 @@ class AppTreeHeader(QtWidgets.QFrame):
             self.toggled.emit(self.group_key)
         super().mousePressEvent(event)
 
+    def contextMenuEvent(self, event):
+        if self.views:
+            self.context_requested.emit(self.views[0], event.globalPos())
+        event.accept()
+
 
 class TreeSectionHeader(QtWidgets.QFrame):
     """Simple collapsible section header used to tuck system rows away."""
@@ -1490,6 +1499,7 @@ class TreeSectionHeader(QtWidgets.QFrame):
 
 class ConnectionRow(QtWidgets.QFrame):
     clicked = pyqtSignal(object)
+    context_requested = pyqtSignal(object, object)
 
     def __init__(
         self,
@@ -1644,6 +1654,404 @@ class ConnectionRow(QtWidgets.QFrame):
         if event.button() == Qt.LeftButton:
             self.clicked.emit(self.view)
         super().mousePressEvent(event)
+
+    def contextMenuEvent(self, event):
+        self.context_requested.emit(self.view, event.globalPos())
+        event.accept()
+
+
+def _network_endpoint(host, port, mask: bool) -> str:
+    if mask:
+        return "Hidden destination"
+    text = str(host or "?").strip() or "?"
+    port_value = port if port not in (None, 0, "0", "") else "*"
+    return display_endpoint(text, port_value, False)
+
+
+def _network_owner_text(view: ConnectionView, mask: bool) -> str:
+    if mask:
+        return "Hidden destination"
+    dest = view.destination
+    label = str(getattr(dest, "category_label", "") or "").strip()
+    plain = str(getattr(dest, "plain", "") or "").strip()
+    if str(getattr(dest, "category", "") or "") == "public":
+        return plain or label or "Unknown destination"
+    return label or plain or "Unknown destination"
+
+
+class NetworkRow(QtWidgets.QFrame):
+    """Compact netstat-style socket row for the Network page."""
+
+    clicked = pyqtSignal(object)
+    context_requested = pyqtSignal(object, object)
+
+    def __init__(
+        self,
+        view: ConnectionView,
+        mask: bool = False,
+        selected: bool = False,
+        parent=None,
+    ):
+        super().__init__(parent)
+        self.view = view
+        self.key = view.key
+        self.mask = bool(mask)
+        self.setObjectName("NetworkRow")
+        self.setCursor(Qt.PointingHandCursor)
+        self.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.setProperty("selected", bool(selected))
+        self.setContextMenuPolicy(Qt.DefaultContextMenu)
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setSpacing(10)
+
+        proc_wrap = QtWidgets.QWidget()
+        proc_wrap.setSizePolicy(
+            QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred
+        )
+        proc_layout = QtWidgets.QHBoxLayout(proc_wrap)
+        proc_layout.setContentsMargins(0, 0, 0, 0)
+        proc_layout.setSpacing(6)
+        self._icon_label = QtWidgets.QLabel()
+        self._icon_label.setFixedSize(20, 20)
+        proc_layout.addWidget(self._icon_label, 0, Qt.AlignVCenter)
+        proc_text = QtWidgets.QVBoxLayout()
+        proc_text.setContentsMargins(0, 0, 0, 0)
+        proc_text.setSpacing(0)
+        self._name_label = ElidedLabel("")
+        self._name_label.setObjectName("NetworkProcess")
+        proc_text.addWidget(self._name_label)
+        self._pid_label = QtWidgets.QLabel("")
+        self._pid_label.setObjectName("NetworkPid")
+        self._pid_label.setSizePolicy(
+            QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred
+        )
+        proc_text.addWidget(self._pid_label)
+        proc_layout.addLayout(proc_text, 1)
+        layout.addWidget(proc_wrap, 30)
+
+        self._local_label = self._make_column_label("NetworkEndpoint")
+        self._remote_label = self._make_column_label("NetworkEndpoint")
+        self._service_label = self._make_column_label("NetworkService")
+        self._owner_label = self._make_column_label("NetworkOwner")
+        self._state_label = self._make_column_label("NetworkState")
+        layout.addWidget(self._local_label, 22)
+        layout.addWidget(self._remote_label, 22)
+        layout.addWidget(self._service_label, 20)
+        layout.addWidget(self._owner_label, 24)
+        layout.addWidget(self._state_label, 13)
+        self.update_view(view, mask)
+
+    @staticmethod
+    def _make_column_label(object_name: str) -> ElidedLabel:
+        label = ElidedLabel("")
+        label.setObjectName(object_name)
+        return label
+
+    @staticmethod
+    def _set_text(label: QtWidgets.QLabel, text: str, tooltip: str = "") -> None:
+        text = str(text or "")
+        if isinstance(label, ElidedLabel):
+            if label.full_text() != text:
+                label.set_full_text(text)
+        elif label.text() != text:
+            label.setText(text)
+        if label.toolTip() != tooltip:
+            label.setToolTip(tooltip)
+
+    def update_view(self, view: ConnectionView, mask: bool | None = None) -> None:
+        self.view = view
+        self.key = view.key
+        if mask is not None:
+            self.mask = bool(mask)
+        mask = self.mask
+        args = view.process_command.split() if view.process_command else []
+        try:
+            pix = app_icon(
+                view.app_path or view.app_name or "application-x-executable",
+                args,
+                20,
+            ).pixmap(20, 20)
+            if pix is not None and not pix.isNull():
+                self._icon_label.setPixmap(pix)
+        except Exception:
+            pass
+        app_name = view.app_name or "Background process"
+        self._set_text(
+            self._name_label,
+            app_name,
+            view.app_path or view.process_command or app_name,
+        )
+        pid_text = f"pid {view.process_pid}" if view.process_pid else "pid ?"
+        if view.process_user and not mask:
+            pid_text += f" · {view.process_user}"
+        self._set_text(self._pid_label, pid_text, pid_text)
+        self._set_text(
+            self._local_label,
+            _network_endpoint(view.local_host, view.local_port, mask),
+            f"Local {view.local_host}:{view.local_port}",
+        )
+        self._set_text(
+            self._remote_label,
+            _network_endpoint(view.remote_host, view.remote_port, mask),
+            f"Remote {view.remote_host}:{view.remote_port}",
+        )
+        service_text = "Hidden details" if mask else (view.service_label or "—")
+        self._set_text(
+            self._service_label,
+            service_text,
+            "Hidden details" if mask else (view.service_purpose or view.service_label or ""),
+        )
+        owner_text = _network_owner_text(view, mask)
+        dest = view.destination
+        owner_tip = "Hidden destination" if mask else " · ".join(
+            part
+            for part in (
+                dest.display_plain,
+                dest.owner,
+                dest.country,
+                dest.asn,
+                dest.ptr_text if dest.ptr_state == "ok" else "",
+            )
+            if part
+        )
+        self._set_text(self._owner_label, owner_text, owner_tip)
+        proto = str(view.proto or "?").strip()
+        state = str(view.state or "?").strip()
+        self._set_text(self._state_label, f"{proto} {state}", f"{proto} {state}")
+
+    def set_selected(self, selected: bool) -> None:
+        selected = bool(selected)
+        try:
+            if bool(self.property("selected")) == selected:
+                return
+            self.setProperty("selected", selected)
+            style = self.style()
+            if style is not None:
+                style.unpolish(self)
+                style.polish(self)
+        except Exception:
+            pass
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.clicked.emit(self.key)
+        super().mousePressEvent(event)
+
+    def contextMenuEvent(self, event):
+        self.context_requested.emit(self.key, event.globalPos())
+        event.accept()
+
+
+class NetworkDetailDrawer(QtWidgets.QFrame):
+    """Read-only socket detail panel modelled on Netwatch's TUI detail view."""
+
+    closed = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setObjectName("InspectorDrawer")
+        self.setMinimumWidth(360)
+        self.setMaximumWidth(430)
+        self.view: ConnectionView | None = None
+        self.mask = False
+        self._live_labels: dict = {}
+        root = QtWidgets.QVBoxLayout(self)
+        root.setContentsMargins(14, 10, 14, 10)
+        root.setSpacing(6)
+        header = QtWidgets.QHBoxLayout()
+        title = QtWidgets.QLabel("Socket details")
+        title.setObjectName("SectionTitle")
+        header.addWidget(title)
+        header.addStretch(1)
+        close = QtWidgets.QToolButton()
+        close.setText("✕")
+        close.setToolTip("Close socket details")
+        close.setAutoRaise(True)
+        close.clicked.connect(self._on_close)
+        header.addWidget(close)
+        root.addLayout(header)
+        scroll = QtWidgets.QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._scroll = scroll
+        holder = QtWidgets.QWidget()
+        self._content = QtWidgets.QVBoxLayout(holder)
+        self._content.setContentsMargins(0, 0, 0, 0)
+        self._content.setSpacing(5)
+        scroll.setWidget(holder)
+        root.addWidget(scroll, 1)
+
+    def _on_close(self) -> None:
+        self.setVisible(False)
+        self.view = None
+        self.closed.emit()
+
+    @staticmethod
+    def _detail_row(label: str, value: str) -> tuple:
+        row = QtWidgets.QHBoxLayout()
+        row.setSpacing(6)
+        key = QtWidgets.QLabel(f"{label}:")
+        key.setObjectName("MutedLabel")
+        key.setMinimumWidth(110)
+        key.setMaximumWidth(135)
+        key.setWordWrap(True)
+        val = QtWidgets.QLabel(value)
+        val.setWordWrap(True)
+        val.setMinimumWidth(0)
+        val.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        row.addWidget(key, 0, Qt.AlignTop)
+        row.addWidget(val, 1)
+        return row, val
+
+    def set_view(self, view: ConnectionView, mask: bool) -> None:
+        previous_key = self.view.key if self.view is not None else None
+        scroll_pos = (
+            self._scroll.verticalScrollBar().value()
+            if previous_key == view.key
+            else 0
+        )
+        self.view = view
+        self.mask = bool(mask)
+        mask = bool(mask)
+        clear_layout(self._content)
+        self._live_labels = {}
+        args = view.process_command.split() if view.process_command else []
+        top = QtWidgets.QHBoxLayout()
+        top.setSpacing(8)
+        icon = QtWidgets.QLabel()
+        try:
+            base = app_icon(
+                view.app_path or view.app_name or "application-x-executable",
+                args,
+                36,
+            )
+            icon.setPixmap(favicons.app_badge_pixmap(base, view, 36, mask))
+        except Exception:
+            pass
+        top.addWidget(icon, 0, Qt.AlignTop)
+        col = QtWidgets.QVBoxLayout()
+        col.setSpacing(2)
+        name = QtWidgets.QLabel(view.app_name or "Background process")
+        name.setObjectName("DrawerTitle")
+        name.setWordWrap(True)
+        col.addWidget(name)
+        if view.app_description:
+            desc = QtWidgets.QLabel(view.app_description)
+            desc.setObjectName("MutedLabel")
+            desc.setWordWrap(True)
+            col.addWidget(desc)
+        direction = view.direction
+        if view.is_listening:
+            direction = "Listening · info only"
+        elif view.is_inbound and not direction.startswith("Info only"):
+            direction = f"{direction} · info only"
+        badge_row = QtWidgets.QHBoxLayout()
+        badge_row.setSpacing(6)
+        badge_row.addWidget(
+            make_badge(
+                direction,
+                "waiting" if (view.is_inbound and not view.is_listening) else "neutral",
+            )
+        )
+        if view.is_loopback:
+            badge_row.addWidget(make_badge("Loopback", "allowed"))
+        if view.is_remote_access:
+            badge_row.addWidget(make_badge("Remote access", "blocked"))
+        badge_row.addStretch(1)
+        col.addLayout(badge_row)
+        top.addLayout(col, 1)
+        self._content.addLayout(top)
+
+        speed_text = (
+            f"{connection_speed_texts(view)[0]}  {connection_speed_texts(view)[1]}"
+            if view.has_traffic_counters
+            else "Not available for this connection type"
+        )
+        transferred_text = (
+            f"Sent {netcommon.fmt_bytes(view.tx_total)} · Received {netcommon.fmt_bytes(view.rx_total)}"
+            if view.has_traffic_counters
+            else "Not available"
+        )
+        rows = [
+            ("Process", f"{view.app_name or 'Background process'} · pid {view.process_pid or '?'}"),
+            ("User", view.process_user or "Unknown"),
+            ("Process path", view.app_path or "Not visible (owned by another user)"),
+            (
+                "Command",
+                "Hidden details" if mask else (view.process_command or "Not available"),
+            ),
+            ("Direction", direction),
+            (
+                "Protocol / state",
+                f"{str(view.proto or '?').upper()} {str(view.state or '?')}",
+            ),
+            (
+                "Local endpoint",
+                display_endpoint(
+                    view.local_host,
+                    view.local_port if view.local_port else "*",
+                    mask,
+                ),
+            ),
+            (
+                "Remote endpoint",
+                display_endpoint(
+                    view.remote_host,
+                    view.remote_port if view.remote_port else "*",
+                    mask,
+                ),
+            ),
+            ("Service", display_service(view, mask)),
+            ("Destination", display_destination(view, mask)),
+            ("Network / owner", _network_owner_text(view, mask)),
+            (
+                "ASN",
+                (view.destination.asn or "Not available")
+                if not mask
+                else "Hidden destination",
+            ),
+            ("PTR", display_ptr(view.destination, mask)),
+            ("Live speed", speed_text),
+            ("Transferred", transferred_text),
+        ]
+        for label, value in rows:
+            row_layout, val_label = self._detail_row(label, value)
+            self._content.addLayout(row_layout)
+            if label in ("Live speed", "Transferred"):
+                self._live_labels[label] = val_label
+        note = QtWidgets.QLabel(
+            "Live socket view from Gatekeeper's connection monitor. "
+            "Right-click a row to block the app or that destination."
+        )
+        note.setObjectName("InfoBox")
+        note.setWordWrap(True)
+        self._content.addWidget(note)
+        self.setVisible(True)
+        preserve_scroll(self._scroll, scroll_pos)
+
+    def update_live(self, view: ConnectionView, mask: bool) -> None:
+        self.view = view
+        labels = getattr(self, "_live_labels", {})
+        if "Live speed" in labels:
+            if view.has_traffic_counters:
+                up, down, _tip = connection_speed_texts(view)
+                text = f"{up}  {down}"
+            else:
+                text = "Not available for this connection type"
+            if labels["Live speed"].text() != text:
+                labels["Live speed"].setText(text)
+        if "Transferred" in labels:
+            if view.has_traffic_counters:
+                text = (
+                    f"Sent {netcommon.fmt_bytes(view.tx_total)} · "
+                    f"Received {netcommon.fmt_bytes(view.rx_total)}"
+                )
+            else:
+                text = "Not available"
+            if labels["Transferred"].text() != text:
+                labels["Transferred"].setText(text)
 
 
 class InspectorDrawer(QtWidgets.QFrame):

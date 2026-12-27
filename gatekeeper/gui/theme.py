@@ -2085,6 +2085,97 @@ QLineEdit:focus, QListWidget:focus {
     selection-background-color: ${highlight};
     selection-color: ${selected_text};
 }
+
+/* Network / Netwatch-style live sockets page */
+#NetworkStat {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 ${card_top}, stop:1 ${card_bottom});
+    border: 1px solid ${border};
+    border-top: 1px solid ${card_border_hi};
+    border-radius: 8px;
+}
+#NetworkStatLabel {
+    color: ${accent};
+    font-family: "${mono_font}";
+    font-size: 6.5pt;
+    font-weight: bold;
+}
+#NetworkStatValue {
+    color: ${window_text};
+    font-family: "${mono_font}";
+    font-size: 11pt;
+    font-weight: bold;
+}
+#NetworkStatSub {
+    color: ${muted_text};
+    font-size: 7.5pt;
+}
+#NetworkSectionCard {
+    background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
+        stop:0 ${card_top}, stop:1 ${card_bottom});
+    border: 1px solid ${border};
+    border-top: 1px solid ${card_border_hi};
+    border-radius: 9px;
+}
+#NetworkSectionTitle {
+    color: ${accent};
+    font-family: "${mono_font}";
+    font-size: ${section_pt}pt;
+    font-weight: bold;
+}
+#NetworkSectionMeta {
+    color: ${muted_text};
+    font-family: "${mono_font}";
+    font-size: 7.5pt;
+}
+#NetworkColHeader {
+    color: ${muted_text};
+    font-family: "${mono_font}";
+    font-size: 6.5pt;
+    font-weight: bold;
+}
+#NetworkRow {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-bottom: 1px solid ${border_subtle};
+    border-radius: 5px;
+}
+#NetworkRow:hover {
+    background-color: ${card_hover_bg};
+    border: 1px solid ${accent_line};
+}
+#NetworkRow[selected="true"] {
+    background-color: ${checked_bg};
+    border: 1px solid ${checked_border};
+}
+#NetworkProcess {
+    color: ${window_text};
+    font-weight: bold;
+}
+#NetworkPid {
+    color: ${muted_text};
+    font-family: "${mono_font}";
+    font-size: 7pt;
+}
+#NetworkEndpoint {
+    color: ${window_text};
+    font-family: "${mono_font}";
+    font-size: 8pt;
+}
+#NetworkService {
+    color: ${accent};
+    font-size: 8pt;
+    font-weight: bold;
+}
+#NetworkOwner {
+    color: ${muted_text};
+    font-size: 8pt;
+}
+#NetworkState {
+    color: ${window_text};
+    font-family: "${mono_font}";
+    font-size: 7.5pt;
+}
 """
 )
 

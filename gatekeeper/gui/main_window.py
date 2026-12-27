@@ -18,7 +18,7 @@ from ..proto_bridge import DURATION_ONCE
 from . import favicons, icons, theme
 from .appinfo import app_info
 from .controller import GatekeeperController, group_pending
-from .pages import ActivityPage, AppsPage, PermissionsPage, SettingsPage
+from .pages import ActivityPage, AppsPage, NetworkPage, PermissionsPage, SettingsPage
 from .widgets import (
     AdvancedDialog,
     ToastBar,
@@ -157,7 +157,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.search = QtWidgets.QLineEdit()
         self.search.setObjectName("SearchBox")
-        self.search.setPlaceholderText("Search apps, sites")
+        self.search.setPlaceholderText("Search apps, sites, sockets")
         self.search.setClearButtonEnabled(True)
         self.search.setFixedWidth(220)
         self._search_icon_action = self.search.addAction(
@@ -219,13 +219,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self.nav_buttons = []
         nav_specs = (
             ("Activity", "activity"),
+            ("Network", "network"),
             ("Apps", "apps"),
             ("Permissions", "permissions"),
             ("Settings", "settings"),
         )
+        # Page indices stay stable for existing shortcuts/tests; the sidebar
+        # places Network right under Activity.
+        nav_pages = (0, 4, 1, 2, 3)
         self._nav_specs = nav_specs
+        self._nav_pages = nav_pages
         nav_color = self._chrome_color("icon")
-        for idx, (label, icon_name) in enumerate(nav_specs):
+        for idx, ((label, icon_name), page_index) in enumerate(
+            zip(nav_specs, nav_pages)
+        ):
             btn = QtWidgets.QPushButton(label)
             btn.setObjectName("NavButton")
             btn.setCheckable(True)
@@ -233,8 +240,10 @@ class MainWindow(QtWidgets.QMainWindow):
             btn.setCursor(Qt.PointingHandCursor)
             btn.setIcon(icons.nav_icon(icon_name, nav_color, 16))
             btn.setIconSize(QtCore.QSize(16, 16))
-            btn.clicked.connect(lambda _checked=False, i=idx: self._select_page(i))
-            self.nav_group.addButton(btn, idx)
+            btn.clicked.connect(
+                lambda _checked=False, i=page_index: self._select_page(i)
+            )
+            self.nav_group.addButton(btn, page_index)
             self.nav_buttons.append(btn)
             sl.addWidget(btn)
         sl.addStretch(1)
@@ -271,11 +280,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.apps_page = AppsPage(self.controller, toast_cb)
         self.permissions_page = PermissionsPage(self.controller, toast_cb)
         self.settings_page = SettingsPage(self.controller, toast_cb)
+        self.network_page = NetworkPage(self.controller, toast_cb)
         self.pages = [
             self.activity_page,
             self.apps_page,
             self.permissions_page,
             self.settings_page,
+            self.network_page,
         ]
         for page in self.pages:
             self.stack.addWidget(page)
@@ -341,6 +352,10 @@ class MainWindow(QtWidgets.QMainWindow):
         try:
             self.activity_page._rebuild_pending()
             self.activity_page._rebuild_connections(force_inspector=True)
+        except Exception:
+            pass
+        try:
+            self.network_page._update_view()
         except Exception:
             pass
         try:
@@ -528,8 +543,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _select_page(self, index: int, focus: bool = True) -> None:
         index = max(0, min(len(self.pages) - 1, index))
         self.stack.setCurrentIndex(index)
-        for i, btn in enumerate(self.nav_buttons):
-            btn.setChecked(i == index)
+        for btn, page_index in zip(self.nav_buttons, self._nav_pages):
+            btn.setChecked(page_index == index)
         if index == 0:
             try:
                 self.activity_page._update_auto_box()
@@ -538,6 +553,11 @@ class MainWindow(QtWidgets.QMainWindow):
         elif index == 3:
             try:
                 self.settings_page._sync_auto_ui()
+            except Exception:
+                pass
+        elif index == 4:
+            try:
+                self.network_page.refresh_now()
             except Exception:
                 pass
         if focus:
@@ -549,7 +569,12 @@ class MainWindow(QtWidgets.QMainWindow):
             self.activity_page.open_decision_dialog()
 
     def _on_search_changed(self, text: str) -> None:
-        for page in (self.activity_page, self.apps_page, self.permissions_page):
+        for page in (
+            self.activity_page,
+            self.network_page,
+            self.apps_page,
+            self.permissions_page,
+        ):
             page.set_search(text)
 
     # -- toast -------------------------------------------------------------

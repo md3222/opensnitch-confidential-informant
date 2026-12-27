@@ -7,6 +7,7 @@ import os
 import tempfile
 import time
 import unittest
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
 
@@ -23,9 +24,11 @@ from gatekeeper.gui.theme import apply_theme
 from gatekeeper.gui.widgets import AdvancedDialog, AppCard, WelcomeDialog
 from gatekeeper.proto_bridge import (
     ACTION_ALLOW,
+    ACTION_DENY,
     DURATION_ALWAYS,
     DURATION_ONCE,
     DURATION_UNTIL_RESTART,
+    OPERAND_DEST_IP,
     OPERAND_PROCESS_PATH,
     clone,
     ui_pb2,
@@ -2878,6 +2881,464 @@ class AutoDecisionIntegrationTests(_GuiTestBase):
             self.controller.resolve_pending(tokens, "deny", DURATION_ONCE).ok
         )
         self._wait_future(fut5)
+
+
+class NetworkPageTests(_GuiTestBase):
+    def _net_snapshot(self, now, views):
+        return nm.Snapshot(
+            timestamp=now,
+            hostname="mx",
+            ifaces=["eth0"],
+            rx_bps=2_880_000.0,
+            tx_bps=640_000.0,
+            rx_total=415_326_000,
+            tx_total=118_800_000,
+            osn_status="ON (daemon+UI)",
+            connections=list(views),
+            last_activity=now,
+            pending_lookups=0,
+        )
+
+    @staticmethod
+    def _net_view(
+        suffix,
+        *,
+        category,
+        proto="tcp",
+        state="ESTAB",
+        local_host="10.77.0.1",
+        local_port=50000,
+        remote_host="93.184.216.34",
+        remote_port=443,
+        app_path="/opt/firefox/firefox-bin",
+        app_name="Firefox",
+        owner="GitHub, Inc.",
+        plain=None,
+        category_label="",
+        service_label="HTTPS",
+        purpose="TLS-encrypted web/API traffic",
+        inbound=False,
+        listening=False,
+        direction="Sending",
+        tx=0.0,
+        rx=0.0,
+        now=None,
+    ):
+        now = time.time() if now is None else now
+        if category in ("loopback",) or remote_host in ("127.0.0.1", "::1"):
+            dest_category = "loopback"
+        elif owner:
+            dest_category = "public"
+        else:
+            dest_category = "private"
+        dest = nm.DestinationInfo(
+            host=remote_host,
+            category=dest_category,
+            category_label=category_label
+            or ("loopback (this machine)" if dest_category == "loopback" else ""),
+            whois_state="ok",
+            owner=owner or "",
+            country_code="US" if owner else "",
+            country="United States" if owner else "",
+            asn="AS36459" if owner else "",
+            plain=plain
+            or (f"{owner} — United States" if owner else "This computer"),
+        )
+        base = _make_view(
+            key_suffix=f"net-{suffix}",
+            app_path=app_path,
+            app_name=app_name,
+            remote_host=remote_host,
+            remote_port=remote_port,
+            local_port=local_port,
+            destination=dest,
+            service_label=service_label,
+            service_purpose=purpose,
+            direction=direction,
+            inbound=inbound,
+            listening=listening,
+            now=now,
+            tx_bps=tx,
+            rx_bps=rx,
+        )
+        fields = {
+            "protocol": proto,
+            "src_ip": local_host,
+            "src_port": local_port,
+            "dst_ip": remote_host,
+            "dst_host": "",
+            "dst_port": remote_port,
+            "user_id": 1000,
+            "process_id": base.process_pid,
+            "process_path": app_path,
+            "process_command": app_path,
+        }
+        return replace(
+            base,
+            key=(
+                proto,
+                state,
+                local_host,
+                str(local_port),
+                remote_host,
+                str(remote_port),
+                f"net-{suffix}",
+            ),
+            proto=proto,
+            state=state,
+            local_host=local_host,
+            local_port=local_port,
+            remote_host=remote_host,
+            remote_port=remote_port,
+            category=category,
+            direction=direction,
+            is_inbound=inbound,
+            is_listening=listening,
+            is_loopback=bool(
+                local_host in ("127.0.0.1", "::1")
+                and remote_host in ("127.0.0.1", "::1")
+            ),
+            fields=fields,
+        )
+
+    @staticmethod
+    def _menu_chooser(prefix):
+        def fake_exec(menu, _pos):
+            for action in menu.actions():
+                if action.isEnabled() and action.text().startswith(prefix):
+                    return action
+            return None
+
+        return fake_exec
+
+    def _sample_views(self, now=None):
+        now = time.time() if now is None else now
+        inbound_listen = self._net_view(
+            "adb",
+            category="inbound_listen",
+            state="LISTEN",
+            local_host="127.0.0.1",
+            local_port=5037,
+            remote_host="0.0.0.0",
+            remote_port=0,
+            app_path="/usr/bin/adb",
+            app_name="ADB",
+            owner=None,
+            category_label="loopback (this machine)",
+            plain="loopback (this machine)",
+            service_label="ADB",
+            purpose="Android Debug Bridge",
+            inbound=True,
+            listening=True,
+            direction="Info only",
+            now=now,
+        )
+        inbound_est = self._net_view(
+            "inloop",
+            category="inbound",
+            state="ESTAB",
+            local_host="127.0.0.1",
+            local_port=49374,
+            remote_host="127.0.0.1",
+            remote_port=33452,
+            app_path="/home/matt/.opencode/bin/opencode",
+            app_name="OpenCode",
+            owner=None,
+            plain="loopback (this machine)",
+            service_label="loopback IPC",
+            purpose="local process-to-process connection on loopback",
+            inbound=True,
+            direction="Receiving",
+            now=now,
+        )
+        outbound = self._net_view(
+            "firefox",
+            category="outbound",
+            local_host="10.77.0.1",
+            local_port=49238,
+            remote_host="140.82.112.3",
+            remote_port=443,
+            app_path="/opt/firefox/firefox-bin",
+            app_name="Firefox",
+            owner="GitHub, Inc.",
+            plain="GitHub, Inc. — United States",
+            tx=12000.0,
+            rx=820000.0,
+            now=now,
+        )
+        other = self._net_view(
+            "udp",
+            category="other",
+            proto="udp",
+            state="UNCONN",
+            local_host="127.0.0.1",
+            local_port=323,
+            remote_host="0.0.0.0",
+            remote_port=0,
+            app_path="/usr/bin/chronyd",
+            app_name="chronyd",
+            owner=None,
+            plain="loopback (this machine)",
+            service_label="port 323",
+            purpose="unregistered low/system port",
+            inbound=True,
+            listening=True,
+            direction="Info only",
+            now=now,
+        )
+        return inbound_listen, inbound_est, outbound, other
+
+    def test_network_page_sections_stats_filter_search_pause_and_mask(self):
+        daemon = self.connect_daemon()
+        self.window.controller.worker.stop()
+        _pump(self.app, 80)
+        # Sidebar shows Network right under Activity while page indices stay stable.
+        self.assertEqual(
+            [b.text() for b in self.window.nav_buttons],
+            ["Activity", "Network", "Apps", "Permissions", "Settings"],
+        )
+        self.window.nav_buttons[1].click()
+        _pump(self.app, 80)
+        self.assertEqual(self.window.stack.currentIndex(), 4)
+        npage = self.window.network_page
+        self.assertIs(self.window.stack.currentWidget(), npage)
+
+        now = time.time()
+        views = self._sample_views(now)
+        self.controller._on_snapshot(self._net_snapshot(now, views))
+        _pump(self.app, 160)
+        self.assertEqual(npage._stat_values["iface"].text(), "eth0")
+        self.assertIn("host mx", npage._stat_subs["iface"].text())
+        self.assertEqual(npage._stat_values["rx"].text(), "2.88 Mb/s")
+        self.assertEqual(npage._stat_values["tx"].text(), "640.00 kb/s")
+        self.assertIn("396.09 MiB", npage._stat_subs["rx"].text())
+        self.assertIn("LIVE", npage._stat_values["snapshot"].text())
+        self.assertIn("ON (daemon+UI)", npage._stat_subs["snapshot"].text())
+        self.assertEqual(npage._section_titles["inbound"].text(), "INBOUND (2)")
+        self.assertEqual(npage._section_titles["outbound"].text(), "OUTBOUND (1)")
+        self.assertIn("1 listening · 1 established", npage._section_meta["inbound"].text())
+        self.assertEqual(npage._section_titles["other"].text(), "UDP / OTHER (1)")
+        self.assertEqual(len(npage._rows), 4)
+        self.assertEqual(len(npage._section_row_keys["inbound"]), 2)
+        self.assertEqual(len(npage._section_row_keys["outbound"]), 1)
+        self.assertIn("(4)", npage._filter_buttons["all"].text())
+        self.assertIn("(2)", npage._filter_buttons["inbound"].text())
+        self.assertTrue(npage._service_notes_card.isVisibleTo(npage))
+        self.assertIn("ADB: Android Debug Bridge", npage._service_notes_label.text())
+
+        # Filter chips hide other sections and show the chosen one.
+        npage._filter_buttons["outbound"].click()
+        _pump(self.app, 100)
+        self.assertTrue(npage._section_frames["outbound"].isHidden() is False)
+        self.assertTrue(npage._section_frames["inbound"].isHidden())
+        self.assertTrue(npage._section_frames["other"].isHidden())
+        npage._filter_buttons["all"].click()
+        _pump(self.app, 100)
+
+        # Global search text reaches the Network page too.
+        self.window.search.setText("github")
+        _pump(self.app, 120)
+        self.assertEqual(len(npage._rows), 1)
+        self.assertIn(views[2].key, npage._rows)
+        self.window.search.setText("")
+        _pump(self.app, 120)
+        self.assertEqual(len(npage._rows), 4)
+
+        # Pause freezes the live display; Resume catches up to the latest sample.
+        npage.pause_btn.click()
+        _pump(self.app, 80)
+        self.assertEqual(npage.pause_btn.text(), "Resume")
+        self.assertIn("PAUSED", npage._stat_values["snapshot"].text())
+        newer = self._net_snapshot(now + 2, views)
+        newer.rx_bps = 9_000_000.0
+        self.controller._on_snapshot(newer)
+        _pump(self.app, 120)
+        self.assertEqual(npage._stat_values["rx"].text(), "2.88 Mb/s")
+        npage.pause_btn.click()
+        _pump(self.app, 140)
+        self.assertEqual(npage.pause_btn.text(), "Pause")
+        self.assertEqual(npage._stat_values["rx"].text(), "9.00 Mb/s")
+
+        with mock.patch.object(
+            self.controller.worker, "request_refresh"
+        ) as request_refresh:
+            npage.refresh_btn.click()
+            _pump(self.app, 80)
+            self.assertTrue(request_refresh.called)
+
+        # Privacy mask hides endpoints, services and owner labels everywhere.
+        self.controller.set_mask(True)
+        _pump(self.app, 120)
+        self.assertEqual(npage._stat_subs["iface"].text(), "host hidden")
+        self.assertIn("mask on", npage._stat_subs["snapshot"].text())
+        self.assertTrue(npage._service_notes_card.isHidden())
+        out_row = npage._rows[views[2].key]
+        self.assertEqual(out_row._local_label.text(), "Hidden destination")
+        self.assertEqual(out_row._remote_label.text(), "Hidden destination")
+        self.assertEqual(out_row._service_label.text(), "Hidden details")
+        self.assertEqual(out_row._owner_label.text(), "Hidden destination")
+        self.controller.set_mask(False)
+        _pump(self.app, 120)
+        self.assertIn("GitHub", out_row._owner_label.text())
+
+        # Detail drawer opens on click and shows netstat/netwatch details.
+        npage._on_row_clicked(views[2].key)
+        _pump(self.app, 120)
+        self.assertTrue(npage.detail.isVisibleTo(npage))
+        self.assertEqual(npage.detail.view.key, views[2].key)
+
+    def test_network_right_click_blocks_app_destination_and_resolves_pending(self):
+        daemon = self.connect_daemon()
+        self.window.controller.worker.stop()
+        _pump(self.app, 80)
+        now = time.time()
+        views = self._sample_views(now)
+        self.controller._on_snapshot(self._net_snapshot(now, views))
+        self.window._select_page(4)
+        _pump(self.app, 120)
+        npage = self.window.network_page
+        outbound = views[2]
+        row = npage._rows[outbound.key]
+
+        # Right-click -> Block app → this destination.
+        with mock.patch.object(
+            QtWidgets.QMenu,
+            "exec_",
+            new=self._menu_chooser("Block Firefox →"),
+        ):
+            row.context_requested.emit(
+                outbound.key, QtCore.QPoint(10, 10)
+            )
+            _wait_until(
+                self.app,
+                lambda: any(
+                    r.action == ACTION_DENY
+                    and any(
+                        op.operand == OPERAND_DEST_IP and op.data == "140.82.112.3"
+                        for op in flatten_operators(r.operator)
+                    )
+                    for r in self.controller.rules
+                ),
+                message="destination block rule was not created",
+            )
+        rule = next(
+            r
+            for r in self.controller.rules
+            if r.action == ACTION_DENY
+            and any(
+                op.operand == OPERAND_DEST_IP and op.data == "140.82.112.3"
+                for op in flatten_operators(r.operator)
+            )
+        )
+        self.assertEqual(rule.duration, DURATION_ALWAYS)
+        _wait_until(
+            self.app,
+            lambda: "Blocked Firefox" in self.window.toast.label.text(),
+            message="block toast not shown",
+        )
+        self.assertTrue(self.window.toast.undo_button.isVisible())
+        self.window.toast.undo_button.click()
+        _wait_until(
+            self.app,
+            lambda: all(r.name != rule.name for r in self.controller.rules),
+            message="block undo did not remove the rule",
+        )
+
+        # Right-click on an Activity connection row blocks the whole app.
+        self.window._select_page(0)
+        _pump(self.app, 100)
+        activity_row = self.window.activity_page._rows_by_key[outbound.key]
+        with mock.patch.object(
+            QtWidgets.QMenu,
+            "exec_",
+            new=self._menu_chooser("Block Firefox from using the internet"),
+        ):
+            activity_row.context_requested.emit(
+                outbound, QtCore.QPoint(10, 10)
+            )
+            _wait_until(
+                self.app,
+                lambda: any(
+                    r.action == ACTION_DENY
+                    and any(
+                        op.operand == OPERAND_PROCESS_PATH
+                        and op.data == "/opt/firefox/firefox-bin"
+                        for op in flatten_operators(r.operator)
+                    )
+                    for r in self.controller.rules
+                ),
+                message="app block rule was not created from Activity row",
+            )
+        _wait_until(
+            self.app,
+            lambda: "Blocked Firefox from using the internet"
+            in self.window.toast.label.text(),
+            message="app block toast not shown",
+        )
+
+        # Right-click on a row matching a pending AskRule resolves the prompt
+        # with the same Block decision instead of creating an unrelated rule.
+        pending_future = daemon.send_askrule(
+            make_connection("/opt/firefox/firefox-bin", "example.com")
+        )
+        _wait_until(self.app, lambda: len(self.controller.pending) == 1)
+        _pump(self.app, 100)
+        pending_conn = self.controller.pending[0].connection
+        pending_view = self._net_view(
+            "pending-match",
+            category="outbound",
+            local_host="10.77.0.1",
+            local_port=49999,
+            remote_host=pending_conn.dst_ip,
+            remote_port=pending_conn.dst_port,
+            app_path=pending_conn.process_path,
+            app_name="Firefox",
+            owner="Example Corp",
+            plain="Example Corp — United States",
+            now=time.time(),
+        )
+        self.controller._on_snapshot(
+            self._net_snapshot(time.time(), list(views) + [pending_view])
+        )
+        self.window._select_page(4)
+        _pump(self.app, 120)
+        npage = self.window.network_page
+        from gatekeeper.gui.pages import block_connection_view, SCOPE_APP
+
+        toasts = []
+        self.assertTrue(
+            block_connection_view(
+                self.controller,
+                pending_view,
+                SCOPE_APP,
+                lambda text, undo=None, duration=1000: toasts.append(text),
+            )
+        )
+        _wait_until(
+            self.app,
+            pending_future.done,
+            message="pending AskRule was not resolved by right-click block",
+        )
+        resolved_rule = pending_future.result(timeout=1)
+        self.assertEqual(resolved_rule.action, ACTION_DENY)
+        self.assertEqual(resolved_rule.duration, DURATION_ALWAYS)
+        _pump(self.app, 120)
+        self.assertEqual(self.controller.pending, [])
+
+        # Inbound/system rows are read-only and explain why.
+        inbound = views[0]
+        messages = []
+        from gatekeeper.gui.pages import block_connection_view as block_fn
+
+        self.assertFalse(
+            block_fn(
+                self.controller,
+                inbound,
+                SCOPE_APP,
+                lambda text, undo=None, duration=1000: messages.append(text),
+            )
+        )
+        self.assertTrue(any("info only" in m.lower() for m in messages))
 
 
 if __name__ == "__main__":

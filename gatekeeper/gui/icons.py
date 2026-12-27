@@ -594,6 +594,13 @@ def _line_icon_pixmap(name: str, color: QColor, size: int) -> QPixmap:
             # small check mark inside the shield
             painter.drawLine(QPointF(8.5 * scale, 12.0 * scale), QPointF(11.0 * scale, 14.6 * scale))
             painter.drawLine(QPointF(11.0 * scale, 14.6 * scale), QPointF(15.8 * scale, 9.4 * scale))
+        elif name == "network":
+            # Globe with latitude/longitude lines for the live sockets page.
+            painter.drawEllipse(QPointF(12.0 * scale, 12.0 * scale), 8.2 * scale, 8.2 * scale)
+            painter.drawLine(QPointF(3.8 * scale, 12.0 * scale), QPointF(20.2 * scale, 12.0 * scale))
+            painter.drawEllipse(QPointF(12.0 * scale, 12.0 * scale), 3.4 * scale, 8.2 * scale)
+            painter.drawLine(QPointF(5.1 * scale, 8.4 * scale), QPointF(18.9 * scale, 8.4 * scale))
+            painter.drawLine(QPointF(5.1 * scale, 15.6 * scale), QPointF(18.9 * scale, 15.6 * scale))
         elif name == "settings":
             for y, knob in ((7.0, 9.0), (12.0, 15.5), (17.0, 7.5)):
                 painter.drawLine(QPointF(3.5 * scale, y * scale), QPointF(20.5 * scale, y * scale))

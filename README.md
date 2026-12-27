@@ -6,7 +6,7 @@
 
 ![Gatekeeper Activity view](docs/screenshots/activity.png)
 
-> **249 automated tests passing** · Python 3 · PyQt5 · gRPC · OpenSnitch 1.6.9 protocol
+> **251 automated tests passing** · Python 3 · PyQt5 · gRPC · OpenSnitch 1.6.9 protocol
 > Built to run on KDE/X11 today, with a TUI companion (`netwatch`) and staged cutover/rollback tooling.
 
 ---
@@ -64,6 +64,7 @@ The result is a firewall that feels less like a packet inspector and more like a
 ## What it does
 
 - **Activity** — live sending/receiving connections with app identity, crisp app icons plus per-connection destination favicons/service badges, plain-English destinations (async WHOIS + PTR + port purpose), live per-connection **↑/↓ TX/RX speeds**, search/filter, and a pinned **Waiting for you** queue. Gatekeeper's own `whois`/`getent` lookup helpers are auto-enabled through ordinary visible **Always allow** permissions, so enrichment never interrupts you with prompts.
+- **Network (Netwatch-style sockets page)** — a clean GUI version of the desktop Netwatch TUI: interface RX/TX rates and totals, OpenSnitch/view snapshot status, three socket sections (**Inbound**, **Outbound**, **UDP / other**) with process, local/remote endpoints, service, owner/WHOIS and protocol/state columns, filter chips, global search, **Pause/Resume**, **Refresh**, privacy mask support, service notes, and a read-only socket detail drawer. Rows update in place without rebuilding the page. **Right-click any connection row** (here or on Activity) to **Block** the whole app or only that destination (address + port + protocol) with an Undo toast; matching frozen prompts resolve with the same Block decision. Inbound/listening/system rows remain clearly read-only.
 - **App & website icons** — Gatekeeper resolves real app icons straight from installed icon themes (Papirus, Breeze, hicolor, pixmaps) even when Qt has no icon theme configured, adds built-ins for common tools (GitHub CLI, OpenCode, Git, curl, …), and overlays real destination favicons read locally from Firefox `favicons.sqlite` / Chromium-family `Favicons` databases. Services without a cached favicon (Google, Cloudflare, GitHub, Fastly, Hetzner, OpenAI, …) get distinct brand/service badges, and unknown destinations get deterministic monogram/globe badges. No network requests are made for icons; the privacy mask swaps every destination badge for a neutral padlock.
 - **Built-in themes** — **Follow desktop** (palette-aware light/dark), **Obsidian Neon**, **Midnight Blue**, **Ultraviolet**, **Phosphor Terminal** (monospace HUD), **Amber HUD** and **Arctic Glass**. Switch live from Settings → Appearance; the choice is persisted in Gatekeeper's settings. Themes only change colors/typography — pending decisions always stay unmistakably red, and permissions are untouched.
 - **Header telemetry** — a compact live throughput HUD (upload/download rates) and sidebar counters for live links and waiting decisions, hidden gracefully on narrow windows so the 1024×640 layout stays usable.
@@ -86,8 +87,8 @@ The result is a firewall that feels less like a packet inspector and more like a
 | Apps | Permissions |
 | --- | --- |
 | ![Apps view](docs/screenshots/apps.png) | ![Permissions view](docs/screenshots/permissions.png) |
-| **Settings** | |
-| ![Settings view with Linux service port blocks](docs/screenshots/settings.png) | |
+| **Settings** | **Network** |
+| ![Settings view with Linux service port blocks](docs/screenshots/settings.png) | ![Network live sockets page](docs/screenshots/network.png) |
 
 ---
 
@@ -137,7 +138,7 @@ cd gatekeeper
 
 The wrapper sets `PYTHONPATH` to the repository root, `QT_QPA_PLATFORM=offscreen` and `PYTHONDONTWRITEBYTECODE=1` before running `python3 -m unittest discover -s tests`.
 
-Current suite: **249 tests**, covering:
+Current suite: **251 tests**, covering:
 
 - shared netwatch parsing/grouping/WHOIS/PTR/`/proc` helpers (`test_netcommon`)
 - automatic allow policy: loopback detection, standard-process trust checks, explicit-block precedence, exact learning keys (`test_autopolicy`)
@@ -145,7 +146,7 @@ Current suite: **249 tests**, covering:
 - real gRPC server over temporary Unix sockets: all five RPCs, byte-for-byte `Subscribe` passthrough, reply correlation, OK-only state updates, frozen `AskRule`, cancellation/missed requests, reconnect/resync, socket security (`test_protocol`)
 - GUI support modules, built-in themes, palette-aware theme and previews (`test_gui_support`, `test_themes`)
 - local favicon databases (Firefox/Chromium), provider/service badges, privacy-masked badges, app icon theme lookup and absolute desktop icons (`test_favicons`)
-- offscreen GUI integration: pending groups, explicit decisions/undo, filters, scope selector, privacy mask, permission toggle/remove/undo, apps master controls, protection pause/restore, live speed rows, scroll preservation, in-place pending/Apps row updates without flicker, theme picker persistence/live apply, header/sidebar telemetry, auto-allow/learning persistence and privacy-masked auto logs, hidden system processes read-only (`test_gui`)
+- offscreen GUI integration: pending groups, explicit decisions/undo, filters, scope selector, privacy mask, permission toggle/remove/undo, apps master controls, protection pause/restore, live speed rows, scroll preservation, in-place pending/Apps row updates without flicker, Network page sections/stats/filter/search/pause/mask/detail and right-click Block app/destination/pending resolution, theme picker persistence/live apply, header/sidebar telemetry, auto-allow/learning persistence and privacy-masked auto logs, hidden system processes read-only (`test_gui`)
 - review regressions: early cancellation races, destination-list rules, masked details/Advanced mode, canonical app target selection, speed parsing/rates (`test_regressions`)
 - interpreter app identity, PTR/hostname separation and reciprocal loopback dedupe (`test_appident`)
 - rule resolution aligned with OpenSnitch, matcher dispatch, domain suffix hardening, pending/live matching and duplicate presets (`test_core_fixes`)
@@ -207,8 +208,8 @@ gatekeeper/
     application.py    entry point / signal + socket lifecycle
     controller.py     Qt bridge between gRPC daemon events and netwatch snapshots
     netwatch_model.py background sampler, per-connection speed calc, destinations
-    widgets.py        pending cards, connection rows, inspector, permission rows
-    pages.py          Activity / Apps / Permissions / Settings
+    widgets.py        pending cards, network socket rows/detail, connection rows, inspector, permission rows
+    pages.py          Activity / Network / Apps / Permissions / Settings
     main_window.py    header, sidebar, tray, red ! indicators, notifications
     appinfo.py        .desktop app names/icons with fallbacks
     iconfiles.py      freedesktop icon-theme/pixmap file lookup
