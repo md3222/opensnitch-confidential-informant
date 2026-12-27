@@ -15,6 +15,7 @@ from ..proto_bridge import (
     DURATION_ONCE,
     DURATION_UNTIL_RESTART,
     clone,
+    serialize,
 )
 from ..appident import app_identity_key
 from ..services import (
@@ -279,7 +280,12 @@ class ActivityPage(QtWidgets.QWidget):
         auto_layout.setContentsMargins(10, 5, 10, 5)
         self.auto_label = QtWidgets.QLabel("")
         self.auto_label.setObjectName("MutedLabel")
-        self.auto_label.setWordWrap(True)
+        # One clipped line with a full-text tooltip: auto-allow log updates
+        # must never reflow the connection list while Gatekeeper is in use.
+        self.auto_label.setWordWrap(False)
+        self.auto_label.setSizePolicy(
+            QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed
+        )
         auto_layout.addWidget(self.auto_label)
         self.auto_box.setVisible(False)
         left.addWidget(self.auto_box)
@@ -373,8 +379,10 @@ class ActivityPage(QtWidgets.QWidget):
         state = state_fn() if callable(state_fn) else {}
         decisions = list((state or {}).get("decisions") or [])
         if not decisions:
-            box.setVisible(False)
-            self.auto_label.setText("")
+            if self.auto_label.text():
+                self.auto_label.setText("")
+            if box.isVisible():
+                box.setVisible(False)
             return
         last = decisions[-1]
         total = sum(
@@ -409,8 +417,12 @@ class ActivityPage(QtWidgets.QWidget):
         if reason:
             text += f" · {reason}"
         text += ". Review or clear in Settings → Automatic decisions."
-        self.auto_label.setText(text)
-        box.setVisible(True)
+        if self.auto_label.toolTip() != text:
+            self.auto_label.setToolTip(text)
+        if self.auto_label.text() != text:
+            self.auto_label.setText(text)
+        if not box.isVisible():
+            box.setVisible(True)
 
     def _on_rules_changed(self, _rules) -> None:
         self._inspector_sig = None
@@ -434,7 +446,7 @@ class ActivityPage(QtWidgets.QWidget):
                 except Exception:
                     pass
         self._rebuild_pending()
-        self._rebuild_connections(force_inspector=True)
+        self._rebuild_connections()
 
     def _on_snapshot(self, snap: Snapshot) -> None:
         self._snapshot = snap
@@ -481,8 +493,8 @@ class ActivityPage(QtWidgets.QWidget):
         groups = self.controller.pending_groups()
         total_frozen = sum(g.count for g in groups)
         visible_groups = [g for g in groups if _match_search(self._pending_haystack(g), self._search)]
-        self.pending_banner.setVisible(bool(groups))
         if groups:
+            self.pending_banner.setVisible(True)
             unique_apps = len(
                 {
                     (g.representative.process_path or "hidden")
@@ -490,20 +502,51 @@ class ActivityPage(QtWidgets.QWidget):
                 }
             )
             self.pending_banner.set_summary(len(groups), max(1, unique_apps), total_frozen)
+        else:
+            self.pending_banner.setVisible(False)
+        if not groups and not self._pending_cards and self.pending_layout.count() == 0:
+            # Auto-allowed traffic often resolves before it ever needs a card;
+            # keep this a true no-op so the Activity page never flashes.
+            if self.pending_scroll.isVisible():
+                self.pending_scroll.setVisible(False)
+            self._update_missed()
+            return
+        current_keys = {g.group_key for g in groups}
+        self._parked_keys &= current_keys
+        mask = bool(self.controller.mask)
+        visible_keys = [g.group_key for g in visible_groups]
+        existing = list(self._pending_cards)
+        if (
+            visible_groups
+            and len(existing) == len(visible_groups)
+            and [getattr(card, "group", None).group_key for card in existing]
+            == visible_keys
+            and all(bool(getattr(card, "mask", False)) == mask for card in existing)
+            and all(
+                bool(getattr(card, "collapsed", False))
+                == (group.group_key in self._parked_keys)
+                for card, group in zip(existing, visible_groups)
+            )
+        ):
+            # Retry counts / token lists changed for the same waiting groups:
+            # update each card in place instead of destroying and recreating it.
+            for card, group in zip(existing, visible_groups):
+                card.update_group(group)
+            self.pending_scroll.setVisible(True)
+            self._update_missed()
+            return
         pending_scroll_pos = self.pending_scroll.verticalScrollBar().value()
         self.pending_holder.setUpdatesEnabled(False)
         try:
             clear_layout(self.pending_layout)
             self._pending_cards = []
-            current_keys = {g.group_key for g in groups}
-            self._parked_keys &= current_keys
             if visible_groups:
                 for group in visible_groups:
                     card = PendingCard(
                         self.controller,
                         group,
                         collapsed=group.group_key in self._parked_keys,
-                        mask=self.controller.mask,
+                        mask=mask,
                     )
                     card.decided.connect(self._on_pending_decided)
                     card.park_toggled.connect(self._on_park_toggled)
@@ -745,8 +788,11 @@ class ActivityPage(QtWidgets.QWidget):
             "blocked": "Blocked",
         }
         for key, btn in self._filter_buttons.items():
-            btn.setText(f"{labels[key]} ({counts[key]})")
-            btn.setChecked(key == self._filter)
+            label = f"{labels[key]} ({counts[key]})"
+            if btn.text() != label:
+                btn.setText(label)
+            if btn.isChecked() != (key == self._filter):
+                btn.setChecked(key == self._filter)
 
         filtered = []
         for view in conns:
@@ -1225,6 +1271,8 @@ class AppsPage(QtWidgets.QWidget):
         self._selected_identifier = None
         self._apps_by_id: dict = {}
         self._cards: dict = {}
+        self._children_by_key: dict = {}
+        self._children_sig_by_key: dict = {}
         self._last_apps_sig = None
         self._drawer_sig = None
         self._expanded_apps: set[str] = set()
@@ -1280,21 +1328,31 @@ class AppsPage(QtWidgets.QWidget):
         self.scroll.verticalScrollBar().setValue(0)
         self._rebuild()
 
-    def _on_snapshot(self, snap: Snapshot) -> None:
-        self._snapshot = snap
-        # Rebuild cards only when the app set/summary changed; if only live
-        # speeds changed, refresh just the open detail drawer. This keeps
-        # clicks/focus stable during once-per-second updates.
+    def _refresh_apps(self, force_render: bool = False) -> None:
+        """Reconcile app cards with the current model.
+
+        Frequent events (snapshot speed updates, pending count changes, rules
+        changes) update existing cards/expanded child rows in place.  A full
+        list rebuild only happens when apps are added/removed/reordered or the
+        search/mask changes.
+        """
         apps = self._build_apps()
         self._apps_by_id = {a["key"]: a for a in apps}
         sig = self._apps_signature(apps)
-        if sig != self._last_apps_sig:
-            if self._can_update_apps_in_place(apps):
-                self._update_apps_in_place(apps, sig)
-            else:
-                self._render_apps(apps, sig)
-        else:
+        if not force_render and sig == self._last_apps_sig:
             self._refresh_open_drawer()
+            return
+        if not force_render and self._can_update_apps_in_place(apps):
+            self._update_apps_in_place(apps, sig)
+        else:
+            self._render_apps(apps, sig)
+
+    def _on_snapshot(self, snap: Snapshot) -> None:
+        self._snapshot = snap
+        # Update cards only when the app set/summary changed; if only live
+        # speeds changed, refresh just the open detail drawer. This keeps
+        # clicks/focus stable during once-per-second updates.
+        self._refresh_apps()
 
     @staticmethod
     def _app_meta(data: dict) -> tuple:
@@ -1307,7 +1365,7 @@ class AppsPage(QtWidgets.QWidget):
         )
 
     def _can_update_apps_in_place(self, apps: list) -> bool:
-        """True when existing cards can be refreshed without touching layout."""
+        """True when existing cards/child holders can be refreshed in place."""
         if self._last_apps_sig is None:
             return False
         # _render_apps displays normal app cards first and system/background
@@ -1323,32 +1381,36 @@ class AppsPage(QtWidgets.QWidget):
         for data in apps:
             if rendered_meta.get(data["key"]) != self._app_meta(data):
                 return False
-        # Collapsed child rows are rebuilt fresh when expanded (`_rebuild`),
-        # so only visible expanded children need a full rebuild when their
-        # content changed. Compare old/new app signatures per expanded key.
-        old_sig_by_key = {
-            row[0]: row for row in (self._last_apps_sig or ())
-        }
-        new_sig_by_key = {row[0]: row for row in self._apps_signature(apps)}
-        for key in self._expanded_apps:
-            if old_sig_by_key.get(key) != new_sig_by_key.get(key):
+            has_children = bool(
+                data.get("live")
+                or data.get("rules")
+                or data.get("pending_count")
+            )
+            if has_children != (data["key"] in self._children_by_key):
                 return False
-        if self._system_expanded:
-            for data in apps:
-                if not data.get("identifier"):
-                    if old_sig_by_key.get(data["key"]) != new_sig_by_key.get(data["key"]):
-                        return False
         return True
 
     def _update_apps_in_place(self, apps: list, sig: tuple) -> None:
+        old_sig_by_key = {
+            row[0]: row for row in (self._last_apps_sig or ())
+        }
+        new_sig_by_key = {row[0]: row for row in sig}
         self._last_apps_sig = sig
         for data in apps:
-            card = self._cards.get(data["key"])
+            key = data["key"]
+            card = self._cards.get(key)
             if card is None:
                 continue
             card.update_data(data)
             if data.get("identifier") in self._busy_apps:
                 card.set_busy(True)
+            if key in self._expanded_apps and key in self._children_by_key:
+                if (
+                    old_sig_by_key.get(key) != new_sig_by_key.get(key)
+                    or self._children_sig_by_key.get(key)
+                    != new_sig_by_key.get(key)
+                ):
+                    self._refresh_app_children(data, new_sig_by_key.get(key))
         self._refresh_open_drawer()
 
     def _apps_signature(self, apps: list) -> tuple:
@@ -1414,13 +1476,13 @@ class AppsPage(QtWidgets.QWidget):
             self.drawer.update_live(data, self.controller.mask)
 
     def _on_pending(self, _p, _m) -> None:
-        self._rebuild()
+        self._refresh_apps()
 
     def _on_rules(self, _r) -> None:
-        self._rebuild()
+        self._refresh_apps()
 
     def _on_mask(self, _mask) -> None:
-        self._rebuild()
+        self._refresh_apps(force_render=True)
 
     def _build_apps(self) -> list:
         controller = self.controller
@@ -1528,6 +1590,7 @@ class AppsPage(QtWidgets.QWidget):
         self._render_apps(apps, self._apps_signature(apps))
 
     def _render_apps(self, apps: list, sig: tuple) -> None:
+        sig_by_key = {row[0]: row for row in sig}
         self._last_apps_sig = sig
         self._rendered_app_meta = {a["key"]: self._app_meta(a) for a in apps}
         scroll_pos = self.scroll.verticalScrollBar().value()
@@ -1537,6 +1600,8 @@ class AppsPage(QtWidgets.QWidget):
         try:
             clear_layout(self.list_layout)
             self._cards = {}
+            self._children_by_key = {}
+            self._children_sig_by_key = {}
             if not apps:
                 if not self._search:
                     card, _empty = _empty_state_card(
@@ -1570,6 +1635,8 @@ class AppsPage(QtWidgets.QWidget):
                         children = self._build_app_children(data)
                         children.setVisible(expanded)
                         target_layout.addWidget(children)
+                        self._children_by_key[key] = children
+                        self._children_sig_by_key[key] = sig_by_key.get(key)
 
                 for data in normal_apps:
                     add_app(data, self.list_layout)
@@ -1629,13 +1696,37 @@ class AppsPage(QtWidgets.QWidget):
             protocol=view.proto or "",
         )
 
-    def _build_app_children(self, data: dict) -> QtWidgets.QWidget:
+    def _refresh_app_children(self, data: dict, sig=None) -> None:
+        key = data.get("key")
+        holder = self._children_by_key.get(key)
+        if holder is None:
+            return
+        self._build_app_children(data, holder=holder)
+        self._children_sig_by_key[key] = sig
+
+    def _build_app_children(self, data: dict, holder=None) -> QtWidgets.QWidget:
         mask = self.controller.mask
-        holder = QtWidgets.QWidget()
-        holder.setObjectName("AppTreeChildren")
-        layout = QtWidgets.QVBoxLayout(holder)
-        layout.setContentsMargins(32, 0, 8, 3)
-        layout.setSpacing(1)
+        if holder is None:
+            holder = QtWidgets.QWidget()
+            holder.setObjectName("AppTreeChildren")
+            layout = QtWidgets.QVBoxLayout(holder)
+            layout.setContentsMargins(32, 0, 8, 3)
+            layout.setSpacing(1)
+        else:
+            layout = holder.layout()
+            if layout is None:
+                layout = QtWidgets.QVBoxLayout(holder)
+                layout.setContentsMargins(32, 0, 8, 3)
+                layout.setSpacing(1)
+        holder.setUpdatesEnabled(False)
+        try:
+            clear_layout(layout)
+            self._populate_app_children(layout, data, mask)
+        finally:
+            holder.setUpdatesEnabled(True)
+        return holder
+
+    def _populate_app_children(self, layout, data: dict, mask: bool) -> None:
         limit = 10
         shown = 0
         total = 0
@@ -1722,7 +1813,6 @@ class AppsPage(QtWidgets.QWidget):
                 layout,
                 f"• … and {total - limit} more (open the app for details)",
             )
-        return holder
 
     def _on_child_permission_toggled(self, rule, enabled: bool, check) -> None:
         check.setEnabled(False)
@@ -1985,6 +2075,7 @@ class PermissionsPage(QtWidgets.QWidget):
         self.controller = controller
         self.toast = toast
         self._search = ""
+        self._last_render_sig = None
         self._build_ui()
         self.controller.rules_changed.connect(self._rebuild)
         self.controller.mask_changed.connect(self._rebuild)
@@ -2036,7 +2127,11 @@ class PermissionsPage(QtWidgets.QWidget):
 
     def _rebuild(self, *_args) -> None:
         rules = list(self.controller.rules)
-        mask = self.controller.mask
+        mask = bool(self.controller.mask)
+        sig = (mask, self._search, tuple(serialize(r) for r in rules))
+        if sig == self._last_render_sig:
+            return
+        self._last_render_sig = sig
         filtered = [r for r in rules if _match_search(self._rule_search_parts(r), self._search)]
         groups = [
             (
@@ -2065,6 +2160,9 @@ class PermissionsPage(QtWidgets.QWidget):
             ),
         ]
         scroll_pos = self.scroll.verticalScrollBar().value()
+        holder = self.list_layout.parentWidget()
+        if holder is not None:
+            holder.setUpdatesEnabled(False)
         clear_layout(self.list_layout)
         if not rules:
             card, _empty = _empty_state_card(
@@ -2104,6 +2202,8 @@ class PermissionsPage(QtWidgets.QWidget):
                     card_layout.addWidget(row)
                 self.list_layout.addWidget(card)
         self.list_layout.addStretch(1)
+        if holder is not None:
+            holder.setUpdatesEnabled(True)
         preserve_scroll(self.scroll, scroll_pos)
 
     def _on_toggle(self, rule, enabled: bool) -> None:
@@ -2517,20 +2617,26 @@ class SettingsPage(QtWidgets.QWidget):
             (self.auto_learn_check, bool(getattr(config, "learn", False))),
         )
         for check, value in checks:
-            check.blockSignals(True)
-            check.setChecked(value)
-            check.blockSignals(False)
+            if check.isChecked() != value:
+                check.blockSignals(True)
+                check.setChecked(value)
+                check.blockSignals(False)
         for check in (
             self.auto_loopback_check,
             self.auto_standard_check,
             self.auto_learn_check,
         ):
-            check.setEnabled(enabled)
-        self.auto_clear_log_btn.setEnabled(bool(decisions))
-        self.auto_forget_btn.setEnabled(bool(learned))
-        self.auto_forget_btn.setText(
+            if check.isEnabled() != enabled:
+                check.setEnabled(enabled)
+        if self.auto_clear_log_btn.isEnabled() != bool(decisions):
+            self.auto_clear_log_btn.setEnabled(bool(decisions))
+        if self.auto_forget_btn.isEnabled() != bool(learned):
+            self.auto_forget_btn.setEnabled(bool(learned))
+        forget_label = (
             f"Forget learned ({len(learned)})" if learned else "Forget learned"
         )
+        if self.auto_forget_btn.text() != forget_label:
+            self.auto_forget_btn.setText(forget_label)
         total = sum(
             max(1, int(getattr(rec, "count", 1) or 1)) for rec in decisions
         )
@@ -2601,7 +2707,9 @@ class SettingsPage(QtWidgets.QWidget):
                 "Learning is on — your next Allow once choices will be "
                 "remembered here."
             )
-        self.auto_summary.setText("\n".join(lines))
+        summary_text = "\n".join(lines)
+        if self.auto_summary.text() != summary_text:
+            self.auto_summary.setText(summary_text)
 
     def _on_auto_state_changed(self, state=None) -> None:
         self._sync_auto_ui(state)

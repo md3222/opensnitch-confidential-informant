@@ -1585,6 +1585,178 @@ class NoFlickerTests(_GuiTestBase):
         )
         self.assertEqual(inspector_speed_before.text(), "↑ 1.00 Mb/s  ↓ 500.00 kb/s")
 
+    def test_pending_retry_card_updates_in_place(self):
+        daemon = self.connect_daemon()
+        self.window.controller.worker.stop()
+        fut1 = daemon.send_askrule(make_connection("firefox", "example.com"))
+        _wait_until(self.app, lambda: len(self.controller.pending) == 1)
+        _pump(self.app, 150)
+        page = self.window.activity_page
+        card = page._pending_cards[0]
+        self.assertIn("wants to connect", card._title_label.text())
+
+        fut2 = daemon.send_askrule(make_connection("firefox", "example.com"))
+        _wait_until(self.app, lambda: len(self.controller.pending) == 2)
+        _pump(self.app, 150)
+        self.assertEqual(len(page._pending_cards), 1)
+        self.assertIs(page._pending_cards[0], card)
+        self.assertEqual(card.group.count, 2)
+        self.assertIn("has tried 2 times", card._title_label.text())
+        self.assertIn("still waiting", card._title_label.text())
+
+        tokens = self.controller.pending_groups()[0].tokens
+        self.assertTrue(
+            self.controller.resolve_pending(tokens, "deny", DURATION_ONCE).ok
+        )
+        _wait_until(self.app, lambda: fut1.done() and fut2.done())
+        fut1.result(timeout=1)
+        fut2.result(timeout=1)
+
+    def test_apps_page_reuses_cards_and_expanded_children_without_full_render(self):
+        daemon = self.connect_daemon()
+        self.window.controller.worker.stop()
+        _pump(self.app, 100)
+        now = time.time()
+        view1 = _make_view(
+            key_suffix="apps-flicker-a",
+            app_path="/opt/firefox/firefox-bin",
+            app_name="Firefox",
+            remote_host="93.184.216.34",
+            remote_port=443,
+            local_port=53001,
+            now=now,
+        )
+        snap1 = nm.Snapshot(
+            timestamp=now,
+            hostname="testhost",
+            ifaces=["eth0"],
+            rx_bps=0.0,
+            tx_bps=0.0,
+            rx_total=0,
+            tx_total=0,
+            osn_status="ON (daemon+UI)",
+            connections=[view1],
+            last_activity=now,
+            pending_lookups=0,
+        )
+        self.controller._on_snapshot(snap1)
+        _pump(self.app, 160)
+        apps_page = self.window.apps_page
+        key = next(
+            k
+            for k, d in apps_page._apps_by_id.items()
+            if d.get("identifier") == "/opt/firefox/firefox-bin"
+        )
+        apps_page._on_app_expanded(key)
+        _pump(self.app, 120)
+        card = apps_page._cards[key]
+        children = apps_page._children_by_key.get(key)
+        self.assertIsNotNone(children)
+        self.assertIn(key, apps_page._expanded_apps)
+
+        github_dest = nm.DestinationInfo(
+            host="github.com",
+            category="public",
+            category_label="",
+            whois_state="ok",
+            owner="GitHub, Inc.",
+            country_code="US",
+            country="United States",
+            asn="AS36459",
+            plain="GitHub, Inc. — United States",
+        )
+        view2 = _make_view(
+            key_suffix="apps-flicker-b",
+            app_path="/opt/firefox/firefox-bin",
+            app_name="Firefox",
+            remote_host="140.82.112.3",
+            remote_port=443,
+            local_port=53002,
+            destination=github_dest,
+            tx_bps=1000.0,
+            rx_bps=2000.0,
+            now=now + 1,
+        )
+        snap2 = nm.Snapshot(
+            timestamp=now + 1,
+            hostname="testhost",
+            ifaces=["eth0"],
+            rx_bps=0.0,
+            tx_bps=0.0,
+            rx_total=0,
+            tx_total=0,
+            osn_status="ON (daemon+UI)",
+            connections=[view2],
+            last_activity=now + 1,
+            pending_lookups=0,
+        )
+        with mock.patch.object(
+            apps_page, "_render_apps", wraps=apps_page._render_apps
+        ) as render:
+            self.controller._on_snapshot(snap2)
+            _pump(self.app, 180)
+            self.assertFalse(render.called)
+        self.assertIs(apps_page._cards[key], card)
+        self.assertIs(apps_page._children_by_key.get(key), children)
+        labels = [lbl.text() for lbl in children.findChildren(QtWidgets.QLabel)]
+        self.assertTrue(any("GitHub" in text for text in labels), labels)
+
+    def test_auto_resolved_request_quietly_updates_without_pending_changed(self):
+        daemon = self.connect_daemon()
+        self.window.controller.worker.stop()
+        self.controller.set_auto_config(enabled=True)
+        _pump(self.app, 100)
+        emissions = []
+        self.controller.pending_changed.connect(lambda *_args: emissions.append(1))
+        fut = daemon.send_askrule(
+            make_connection("/usr/bin/curl", "127.0.0.1")
+        )
+        _wait_until(
+            self.app,
+            fut.done,
+            message="loopback request was not auto-allowed",
+        )
+        rule = fut.result(timeout=1)
+        self.assertEqual(rule.action, ACTION_ALLOW)
+        self.assertEqual(rule.duration, DURATION_ONCE)
+        _pump(self.app, 200)
+        self.assertEqual(emissions, [])
+        self.assertEqual(self.controller.auto_decisions()[-1].code, "loopback")
+
+    def test_transient_pending_request_does_not_flash_notification_popup(self):
+        daemon = self.connect_daemon()
+        self.window.controller.worker.stop()
+        with mock.patch.object(
+            self.window, "_notify_pending_groups"
+        ) as notify:
+            fut = daemon.send_askrule(
+                make_connection("firefox", "example.com")
+            )
+            _wait_until(self.app, lambda: len(self.controller.pending) == 1)
+            _pump(self.app, 80)
+            fut.cancel()
+            _wait_until(self.app, lambda: len(self.controller.pending) == 0)
+            _pump(self.app, 360)
+            self.assertFalse(notify.called)
+
+        with mock.patch.object(
+            self.window, "_notify_pending_groups"
+        ) as notify:
+            fut2 = daemon.send_askrule(
+                make_connection("firefox", "example.com")
+            )
+            _wait_until(self.app, lambda: len(self.controller.pending) == 1)
+            _pump(self.app, 420)
+            self.assertTrue(notify.called)
+            tokens = self.controller.pending_groups()[0].tokens
+            self.assertTrue(
+                self.controller.resolve_pending(
+                    tokens, "deny", DURATION_ONCE
+                ).ok
+            )
+            _wait_until(self.app, fut2.done)
+            fut2.result(timeout=1)
+
 
 class PagePolishTests(_GuiTestBase):
     def _inject(self, conns, when=None):

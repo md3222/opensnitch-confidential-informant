@@ -280,10 +280,47 @@ class GatekeeperController(QObject):
         self._status = self.service.primary_status()
         self.status_changed.emit(self._status)
 
-    def _refresh_pending(self) -> None:
-        self._pending = self.service.pending_snapshot()
-        self._missed = self.service.get_missed()
+    @staticmethod
+    def _pending_state_signature(pending, missed) -> tuple:
+        """Stable signature for UI-visible pending/missed state.
+
+        Token ids change only when an AskRule request actually enters or leaves
+        the queue.  This lets automatic decisions resolve silently without
+        broadcasting a no-op pending_changed event (which used to make every
+        screen rebuild while normal traffic was auto-allowed).
+        """
+        pending_sig = tuple(
+            (
+                int(getattr(info, "token", 0) or 0),
+                getattr(info, "group_key", None),
+                float(getattr(info, "created", 0.0) or 0.0),
+            )
+            for info in pending
+        )
+        missed_sig = tuple(
+            (
+                int(getattr(item, "token", 0) or 0),
+                float(getattr(item, "missed_at", 0.0) or 0.0),
+                str(getattr(item, "reason", "") or ""),
+                getattr(item, "group_key", None),
+            )
+            for item in missed
+        )
+        return (pending_sig, missed_sig)
+
+    def _refresh_pending(self, force: bool = False) -> bool:
+        pending = self.service.pending_snapshot()
+        missed = self.service.get_missed()
+        if (
+            not force
+            and self._pending_state_signature(pending, missed)
+            == self._pending_state_signature(self._pending, self._missed)
+        ):
+            return False
+        self._pending = pending
+        self._missed = missed
         self.pending_changed.emit(self.pending, self.missed)
+        return True
 
     def _schedule_pending_refresh(self) -> None:
         """Coalesce bursts of pending events (one per duplicate token) into a

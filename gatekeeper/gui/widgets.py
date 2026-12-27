@@ -615,7 +615,8 @@ class PendingBanner(QtWidgets.QFrame):
             title = f"{apps} apps are waiting for your answer"
         if frozen > decisions:
             title += f" ({frozen} paused connections)"
-        self.title.setText(title)
+        if self.title.text() != title:
+            self.title.setText(title)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -699,19 +700,37 @@ class PendingCard(QtWidgets.QFrame):
         now = time.time() if now is None else now
         if hasattr(self, "_waiting_label"):
             since = time.strftime("%H:%M:%S", time.localtime(self.group.created))
-            self._waiting_label.setText(
-                f"Waiting since {since} · {format_elapsed(now - self.group.created)}"
-            )
+            text = f"Waiting since {since} · {format_elapsed(now - self.group.created)}"
+            if self._waiting_label.text() != text:
+                self._waiting_label.setText(text)
         if hasattr(self, "_dest_label") and self._dest_label is not None:
             text = f"To: {self._destination_text()}"
             if self._dest_label.text() != text:
                 self._dest_label.setText(text)
 
+    def _title_text(self) -> str:
+        if self.collapsed:
+            return f"{self._app_name} — parked, still waiting"
+        if self.group.count > 1:
+            return f"{self._app_name} has tried {self.group.count} times — still waiting"
+        return f"{self._app_name} wants to connect"
+
+    def update_group(self, group) -> None:
+        """Refresh a pending card in place when retries/tokens change."""
+        if group is None:
+            return
+        self.group = group
+        title = self._title_text()
+        if getattr(self, "_title_label", None) is not None:
+            if self._title_label.text() != title:
+                self._title_label.setText(title)
+        self.update_elapsed()
+
     def _build(self) -> None:
         path, args, info = self._app_details()
         app_name = info.name if path else "An app"
+        self._app_name = app_name
         conn = self.connection
-        count = self.group.count
         dest = self._destination_text()
         service = self._service_text()
         remote_tool = is_remote_access_identifier(path)
@@ -738,15 +757,10 @@ class PendingCard(QtWidgets.QFrame):
         header.addWidget(app_icon_label, 0, Qt.AlignTop)
         text_col = QtWidgets.QVBoxLayout()
         text_col.setSpacing(2)
-        if self.collapsed:
-            title_text = f"{app_name} — parked, still waiting"
-        elif count > 1:
-            title_text = f"{app_name} has tried {count} times — still waiting"
-        else:
-            title_text = f"{app_name} wants to connect"
-        title = QtWidgets.QLabel(title_text)
+        title = QtWidgets.QLabel(self._title_text())
         title.setObjectName("PendingTitle")
         title.setWordWrap(True)
+        self._title_label = title
         text_col.addWidget(title)
         dest_label = QtWidgets.QLabel(f"To: {dest}")
         dest_label.setObjectName("PendingDestination")

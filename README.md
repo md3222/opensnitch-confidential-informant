@@ -6,7 +6,7 @@
 
 ![Gatekeeper Activity view](docs/screenshots/activity.png)
 
-> **243 automated tests passing** · Python 3 · PyQt5 · gRPC · OpenSnitch 1.6.9 protocol
+> **249 automated tests passing** · Python 3 · PyQt5 · gRPC · OpenSnitch 1.6.9 protocol
 > Built to run on KDE/X11 today, with a TUI companion (`netwatch`) and staged cutover/rollback tooling.
 
 ---
@@ -137,7 +137,7 @@ cd gatekeeper
 
 The wrapper sets `PYTHONPATH` to the repository root, `QT_QPA_PLATFORM=offscreen` and `PYTHONDONTWRITEBYTECODE=1` before running `python3 -m unittest discover -s tests`.
 
-Current suite: **243 tests**, covering:
+Current suite: **249 tests**, covering:
 
 - shared netwatch parsing/grouping/WHOIS/PTR/`/proc` helpers (`test_netcommon`)
 - automatic allow policy: loopback detection, standard-process trust checks, explicit-block precedence, exact learning keys (`test_autopolicy`)
@@ -145,11 +145,11 @@ Current suite: **243 tests**, covering:
 - real gRPC server over temporary Unix sockets: all five RPCs, byte-for-byte `Subscribe` passthrough, reply correlation, OK-only state updates, frozen `AskRule`, cancellation/missed requests, reconnect/resync, socket security (`test_protocol`)
 - GUI support modules, built-in themes, palette-aware theme and previews (`test_gui_support`, `test_themes`)
 - local favicon databases (Firefox/Chromium), provider/service badges, privacy-masked badges, app icon theme lookup and absolute desktop icons (`test_favicons`)
-- offscreen GUI integration: pending groups, explicit decisions/undo, filters, scope selector, privacy mask, permission toggle/remove/undo, apps master controls, protection pause/restore, live speed rows, scroll preservation, theme picker persistence/live apply, header/sidebar telemetry, auto-allow/learning persistence and privacy-masked auto logs, hidden system processes read-only (`test_gui`)
+- offscreen GUI integration: pending groups, explicit decisions/undo, filters, scope selector, privacy mask, permission toggle/remove/undo, apps master controls, protection pause/restore, live speed rows, scroll preservation, in-place pending/Apps row updates without flicker, theme picker persistence/live apply, header/sidebar telemetry, auto-allow/learning persistence and privacy-masked auto logs, hidden system processes read-only (`test_gui`)
 - review regressions: early cancellation races, destination-list rules, masked details/Advanced mode, canonical app target selection, speed parsing/rates (`test_regressions`)
 - interpreter app identity, PTR/hostname separation and reciprocal loopback dedupe (`test_appident`)
 - rule resolution aligned with OpenSnitch, matcher dispatch, domain suffix hardening, pending/live matching and duplicate presets (`test_core_fixes`)
-- notification lifecycle, stale/summary clicks, tray fallback and bypass ordering/state (`test_notifications`)
+- notification lifecycle, debounced/coalesced popups, replace-in-place updates, stale/summary clicks, tray fallback and bypass ordering/state (`test_notifications`)
 
 Manual GUI testing without touching the real firewall:
 

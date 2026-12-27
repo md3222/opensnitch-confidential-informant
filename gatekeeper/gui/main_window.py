@@ -55,6 +55,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self._notification_generations: dict = {}
         self._notification_seq = 0
         self._summary_group_keys: set = set()
+        self._notifications_dirty = False
+        self._pending_notification_timer = QtCore.QTimer(self)
+        self._pending_notification_timer.setSingleShot(True)
+        self._pending_notification_timer.setInterval(250)
+        self._pending_notification_timer.timeout.connect(
+            self._flush_pending_notifications
+        )
         self._mask_state = bool(controller.mask)
         self._bypass_in_flight = False
         self._telemetry_active = 0
@@ -462,7 +469,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     "Every new connection waits for you. Configure automatic "
                     "decisions in Settings."
                 )
-            self.brand_sub.setToolTip(tip)
+            if self.brand_sub.toolTip() != tip:
+                self.brand_sub.setToolTip(tip)
         try:
             self._update_telemetry_labels()
         except Exception:
@@ -522,6 +530,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.stack.setCurrentIndex(index)
         for i, btn in enumerate(self.nav_buttons):
             btn.setChecked(i == index)
+        if index == 0:
+            try:
+                self.activity_page._update_auto_box()
+            except Exception:
+                pass
+        elif index == 3:
+            try:
+                self.settings_page._sync_auto_ui()
+            except Exception:
+                pass
         if focus:
             self.pages[index].setFocus()
 
@@ -1083,19 +1101,60 @@ class MainWindow(QtWidgets.QMainWindow):
 
     # -- pending / tray / title / alerts ----------------------------------
 
+    def _notification_active(self, key) -> bool:
+        with self._notification_lock:
+            return (
+                key in self._notification_generations
+                or key in self._active_notifications
+            )
+
     def _on_pending_changed(self, pending, missed) -> None:
         groups = group_pending(pending)
         self._pending_groups_count = len(groups)
         current_keys = {g.group_key for g in groups}
+        # Close notifications for requests that are no longer waiting right
+        # away; new notifications are debounced below so bursty/transient
+        # requests produce one calm popup instead of a series of flashes.
+        self._close_stale_notifications(current_keys)
+        self._notified_groups.intersection_update(current_keys)
+        self._refresh_tray_and_title()
+        if groups:
+            self._notifications_dirty = True
+            self._pending_notification_timer.start()
+        else:
+            self._pending_notification_timer.stop()
+            self._notifications_dirty = False
+        self._update_telemetry_labels()
+
+    def _flush_pending_notifications(self) -> None:
+        self._notifications_dirty = False
+        try:
+            pending = list(self.controller.pending)
+            groups = group_pending(pending)
+        except Exception:
+            return
+        if not groups:
+            return
+        current_keys = {g.group_key for g in groups}
         self._close_stale_notifications(current_keys)
         new_groups = [g for g in groups if g.group_key not in self._notified_groups]
         self._notified_groups = current_keys
-        self._refresh_tray_and_title()
-        if new_groups:
-            if not self.isActiveWindow():
-                QApplication.alert(self, 0)
-            self._notify_pending_groups(new_groups, len(groups), len(pending))
-        self._update_telemetry_labels()
+        summary_active = self._notification_active(_SUMMARY_NOTIFICATION_KEY)
+        if len(groups) > 1:
+            summary_stale = summary_active and self._summary_group_keys != current_keys
+            if not summary_active or summary_stale or new_groups:
+                if not self.isActiveWindow():
+                    QApplication.alert(self, 0)
+                self._notify_pending_groups(groups, len(groups), len(pending))
+        elif len(groups) == 1:
+            group = groups[0]
+            new_keys = {g.group_key for g in new_groups}
+            if group.group_key in new_keys or not self._notification_active(
+                group.group_key
+            ):
+                if not self.isActiveWindow():
+                    QApplication.alert(self, 0)
+                self._notify_pending_groups([group], 1, len(pending))
 
     def _refresh_tray_and_title(self) -> None:
         groups = self._pending_groups_count
@@ -1174,16 +1233,16 @@ class MainWindow(QtWidgets.QMainWindow):
     def _notify_pending_groups(self, new_groups: list, total_groups: int, frozen: int) -> None:
         if QApplication.platformName() == "offscreen":
             return
-        is_summary = len(new_groups) != 1
+        is_summary = total_groups > 1
         if is_summary:
-            try:
-                current_keys = {
-                    g.group_key for g in self.controller.pending_groups()
-                }
-            except Exception:
-                current_keys = set()
+            current_keys = {g.group_key for g in new_groups}
             if not current_keys:
-                current_keys = {g.group_key for g in new_groups}
+                try:
+                    current_keys = {
+                        g.group_key for g in self.controller.pending_groups()
+                    }
+                except Exception:
+                    current_keys = set()
             close_ids: list[int] = []
             with self._notification_lock:
                 self._summary_group_keys = set(current_keys)
@@ -1249,23 +1308,39 @@ class MainWindow(QtWidgets.QMainWindow):
                 LOG.debug("notification spawn failed, using tray: %s", exc)
         self.tray.showMessage(title, body, icons.tray_icon(1, True), 0)
 
+    @staticmethod
+    def _args_with_replace_id(args: list, replace_id: int) -> list | None:
+        """Add notify-send --replace-id so existing popups update in place."""
+        try:
+            index = args.index("notify-send") + 1
+        except ValueError:
+            return None
+        if "-r" in args or "--replace-id" in args:
+            return list(args)
+        return list(args[:index]) + ["-r", str(int(replace_id))] + list(args[index:])
+
     def _spawn_notification(self, args: list, group_key, fallback=None) -> None:
         """Run notify-send, remember its id, and take action clicks off-thread."""
         title, body = self._fallback_notification_text(args, fallback)
+        spawn_args = list(args)
         with self._notification_lock:
             self._notification_seq += 1
             generation = self._notification_seq
             self._notification_generations[group_key] = generation
             old_nid = self._active_notifications.pop(group_key, None)
         if old_nid is not None:
-            self._close_notification_async(old_nid)
+            replaced_args = self._args_with_replace_id(spawn_args, old_nid)
+            if replaced_args is not None:
+                spawn_args = replaced_args
+            else:
+                self._close_notification_async(old_nid)
 
         def worker():
             proc = None
             try:
                 try:
                     proc = subprocess.Popen(
-                        args,
+                        spawn_args,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.DEVNULL,
                         text=True,
@@ -1489,11 +1564,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 _SUMMARY_NOTIFICATION_KEY in self._notification_generations
                 or _SUMMARY_NOTIFICATION_KEY in self._active_notifications
             )
-            summary_valid = bool(
-                has_summary
-                and len(current_keys) > 1
-                and self._summary_group_keys == current_keys
-            )
+            # While multiple groups remain waiting, keep the single summary
+            # notification alive and update it in place via --replace-id.
+            summary_valid = bool(has_summary and len(current_keys) > 1)
             if has_summary and not summary_valid:
                 self._notification_generations.pop(
                     _SUMMARY_NOTIFICATION_KEY, None
@@ -1666,6 +1739,10 @@ class MainWindow(QtWidgets.QMainWindow):
             if clicked is not quit_btn:
                 return
         self._force_quit = True
+        try:
+            self._pending_notification_timer.stop()
+        except Exception:
+            pass
         self._close_all_notifications()
         self.tray.hide()
         self.controller.shutdown()
@@ -1673,6 +1750,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def shutdown(self) -> None:
         self._force_quit = True
+        try:
+            self._pending_notification_timer.stop()
+        except Exception:
+            pass
         self._close_all_notifications()
         try:
             self.tray.hide()

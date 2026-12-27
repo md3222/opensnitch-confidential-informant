@@ -232,6 +232,64 @@ class NotificationAndBypassTests(unittest.TestCase):
             _pump(self.app, 30)
         self.assertFalse(self.window._active_notifications.get(("group",)))
 
+    def test_existing_notification_is_replaced_in_place(self):
+        id_event = threading.Event()
+        id_event.set()
+        finish_event = threading.Event()
+        proc = _FakeProcess("555\n", id_event, finish_event)
+        key = ("same-group",)
+        self.window._active_notifications[key] = 123
+        closed = []
+        with mock.patch(
+            "gatekeeper.gui.main_window.subprocess.Popen", return_value=proc
+        ) as popen, mock.patch.object(
+            self.window, "_close_notification_id", side_effect=closed.append
+        ):
+            self.window._spawn_notification(
+                ["notify-send", "--", "title", "body"], key
+            )
+            _wait_until(
+                self.app,
+                lambda: self.window._active_notifications.get(key) == 555,
+                message="replacement notification id was not recorded",
+            )
+            called = popen.call_args[0][0]
+            self.assertEqual(called[:3], ["notify-send", "-r", "123"])
+            self.assertIn("--", called)
+            self.assertNotIn(123, closed)
+            finish_event.set()
+            _pump(self.app, 40)
+            self.assertNotIn(key, self.window._active_notifications)
+
+    def test_multiple_groups_use_one_summary_notification(self):
+        groups = [
+            SimpleNamespace(
+                group_key=("a",), tokens=[1], count=1,
+                representative=SimpleNamespace(connection=None),
+            ),
+            SimpleNamespace(
+                group_key=("b",), tokens=[2], count=1,
+                representative=SimpleNamespace(connection=None),
+            ),
+        ]
+        with mock.patch(
+            "gatekeeper.gui.main_window.QApplication.platformName",
+            return_value="xcb",
+        ), mock.patch(
+            "gatekeeper.gui.main_window.shutil.which",
+            side_effect=lambda name: (
+                f"/usr/bin/{name}"
+                if name in ("notify-send", "stdbuf")
+                else None
+            ),
+        ), mock.patch.object(self.window, "_spawn_notification") as spawn:
+            self.window._notify_pending_groups(groups, 2, 2)
+            spawn.assert_called_once()
+            args, key = spawn.call_args[0][:2]
+            self.assertEqual(key, _SUMMARY_NOTIFICATION_KEY)
+            self.assertIn("2 decisions are waiting", args[-1])
+            self.assertTrue(str(args[-2]).startswith("Gatekeeper"))
+
     def test_old_worker_cannot_overwrite_newer_id_for_same_group(self):
         first_id = threading.Event()
         first_finish = threading.Event()
