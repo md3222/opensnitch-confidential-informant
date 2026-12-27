@@ -22,6 +22,9 @@ from ..proto_bridge import (
     OPERAND_PROCESS_ID,
     OPERAND_PROCESS_PATH,
     OPERAND_PROTOCOL,
+    OPERAND_SOURCE_IP,
+    OPERAND_SOURCE_NETWORK,
+    OPERAND_SOURCE_PORT,
     OPERAND_USER_ID,
     RULE_TYPE_LIST,
     RULE_TYPE_REGEXP,
@@ -63,8 +66,257 @@ from .netwatch_model import (
 )
 
 # ---------------------------------------------------------------------------
+# Shared helpers
+# ---------------------------------------------------------------------------
+
+
+def connection_identity(view) -> tuple:
+    """Stable identity for a live connection across TCP state transitions.
+
+    ``ConnectionView.key`` includes the TCP state, so ESTABLISHED -> FIN_WAIT
+    produces a new key for the same socket.  Selection matching uses the
+    endpoints plus process identity instead.
+    """
+    try:
+        local_port = int(getattr(view, "local_port", 0) or 0)
+    except (TypeError, ValueError):
+        local_port = 0
+    try:
+        remote_port = int(getattr(view, "remote_port", 0) or 0)
+    except (TypeError, ValueError):
+        remote_port = 0
+    return (
+        str(getattr(view, "proto", "") or "").lower(),
+        str(getattr(view, "local_host", "") or ""),
+        local_port,
+        str(getattr(view, "remote_host", "") or ""),
+        remote_port,
+        str(getattr(view, "app_path", "") or getattr(view, "proc_label", "") or ""),
+    )
+
+
+def preferred_context_view(views):
+    """Pick a blockable outbound view for a group context menu.
+
+    Group headers can contain inbound/listening rows as well as outbound ones.
+    Context menus must pick a row that can actually be blocked rather than the
+    arbitrary first row in the group.
+    """
+    items = list(views or [])
+    if not items:
+        return None
+    predicates = (
+        lambda v: (
+            bool(getattr(v, "app_path", ""))
+            and not getattr(v, "is_inbound", False)
+            and not getattr(v, "is_listening", False)
+            and str(getattr(v, "category", "") or "") == "outbound"
+        ),
+        lambda v: (
+            bool(getattr(v, "app_path", ""))
+            and not getattr(v, "is_inbound", False)
+            and not getattr(v, "is_listening", False)
+        ),
+        lambda v: bool(getattr(v, "app_path", "")),
+    )
+    for predicate in predicates:
+        for view in items:
+            try:
+                if predicate(view):
+                    return view
+            except Exception:
+                continue
+    return items[0]
+
+
+def _is_activation_key(event) -> bool:
+    return event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space)
+
+
+def _is_context_menu_key(event) -> bool:
+    if event.key() == Qt.Key_Menu:
+        return True
+    try:
+        return event.key() == Qt.Key_F10 and bool(
+            event.modifiers() & Qt.ShiftModifier
+        )
+    except Exception:
+        return False
+
+
+_APP_ICON_PIXMAP_CACHE: dict = {}
+
+
+def cached_app_icon_pixmap(ident: str, args, size: int = 20):
+    """Return a cached app icon pixmap keyed by identity + args + size."""
+    ident = str(ident or "application-x-executable")
+    arg_key = tuple(str(arg) for arg in (args or ()) if str(arg))
+    size = int(size or 20)
+    key = (ident, arg_key, size)
+    pix = _APP_ICON_PIXMAP_CACHE.get(key)
+    if pix is not None and not pix.isNull():
+        return pix
+    try:
+        pix = app_icon(ident, list(arg_key), size).pixmap(size, size)
+    except Exception:
+        return None
+    if pix is not None and not pix.isNull():
+        if len(_APP_ICON_PIXMAP_CACHE) >= 512:
+            _APP_ICON_PIXMAP_CACHE.clear()
+        _APP_ICON_PIXMAP_CACHE[key] = pix
+    return pix
+
+
+# ---------------------------------------------------------------------------
 # Formatting / masking helpers
 # ---------------------------------------------------------------------------
+
+
+def clear_icon_caches() -> None:
+    """Drop cached app/theme/favicon pixmaps so refresh hooks repaint icons."""
+    try:
+        _APP_ICON_PIXMAP_CACHE.clear()
+    except Exception:
+        pass
+    try:
+        for attr in (
+            "clear_cache",
+            "clear_caches",
+            "clear_pixmap_cache",
+            "clear_pixmap_caches",
+            "invalidate_cache",
+        ):
+            fn = getattr(favicons, attr, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    pass
+        for attr in ("_PIXMAP_CACHE", "_BADGE_CACHE"):
+            cache = getattr(favicons, attr, None)
+            if isinstance(cache, dict):
+                try:
+                    cache.clear()
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+_SAFE_APP_FAMILIES = {
+    "python": "Python",
+    "java": "Java",
+    "node": "Node",
+    "electron": "Electron",
+    "shell": "Shell",
+}
+_SCRIPT_EXT_RE = (
+    ".py",
+    ".pyw",
+    ".jar",
+    ".class",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".sh",
+    ".bash",
+    ".zsh",
+    ".rb",
+    ".pl",
+    ".lua",
+    ".exe",
+)
+_SAFE_SHELL_NAMES = frozenset(
+    {"bash", "sh", "dash", "zsh", "ksh", "mksh", "ash", "fish", "yash"}
+)
+
+
+def _interpreter_family_for_path(path: str) -> str:
+    base = str(path or "").replace("\\", "/").rstrip("/").rsplit("/", 1)[-1].lower()
+    if not base:
+        return ""
+    if base.startswith("python"):
+        return "Python"
+    if base.startswith("java"):
+        return "Java"
+    if base.startswith("electron"):
+        return "Electron"
+    if base.startswith("node"):
+        return "Node"
+    if base in _SAFE_SHELL_NAMES:
+        return "Shell"
+    return ""
+
+
+def masked_app_label(
+    name,
+    description: str = "",
+    path: str = "",
+    mask: bool = False,
+) -> str:
+    """Return a privacy-mask-safe app label.
+
+    Interpreter identities such as ``Python — secret.py`` or descriptions like
+    ``Python script: /home/user/secret.py`` contain script/JAR paths and
+    basenames.  Under the mask keep only a safe runtime family (``Python``) or
+    fall back to a generic hidden label, never the raw path/basename.
+    """
+    text = str(name or "").strip()
+    if not mask:
+        return text
+    desc = str(description or "").strip()
+    desc_low = desc.lower()
+    family = _interpreter_family_for_path(path)
+    if not family and " — " in text:
+        head = text.split(" — ", 1)[0].strip()
+        if head in _SAFE_APP_FAMILIES.values():
+            family = head
+    if not family:
+        for key, value in _SAFE_APP_FAMILIES.items():
+            if desc_low.startswith(key) or text.lower() == key:
+                family = value
+                break
+    if not text:
+        return family or "Hidden app"
+    if "/" in text or "\\" in text:
+        return family or "Hidden app"
+    if " — " in text:
+        head = text.split(" — ", 1)[0].strip()
+        if head in _SAFE_APP_FAMILIES.values():
+            return head
+        return family or "Hidden app"
+    if family and text.lower() != family.lower():
+        # Under an interpreter runtime, any extra script/module/class name is
+        # treated as potentially identifying; keep only the safe family.
+        return family
+    leaky_desc = (
+        "/" in desc
+        or "\\" in desc
+        or desc_low.startswith(
+            (
+                "python script:",
+                "python module:",
+                "java archive application:",
+                "java source file:",
+                "java main class:",
+                "node.js script:",
+                "electron application:",
+            )
+        )
+    )
+    if leaky_desc:
+        return family or "Hidden app"
+    low = text.lower()
+    if low.endswith(_SCRIPT_EXT_RE):
+        return family or "Hidden app"
+    return text
+
+
+def masked_app_description(description: str, mask: bool) -> str:
+    text = str(description or "")
+    if not mask or not text:
+        return text
+    return "Hidden details"
 
 
 def format_elapsed(seconds: float) -> str:
@@ -81,7 +333,21 @@ def format_elapsed(seconds: float) -> str:
 
 
 def _advanced_operand_hidden(operand: str) -> bool:
-    return operand in DESTINATION_OPERANDS or operand == OPERAND_PROCESS_COMMAND
+    """True when an operand value can identify the process/user/endpoint."""
+    op = str(operand or "")
+    if op in DESTINATION_OPERANDS:
+        return True
+    if op in (
+        OPERAND_PROCESS_COMMAND,
+        OPERAND_PROCESS_PATH,
+        OPERAND_PROCESS_ID,
+        OPERAND_USER_ID,
+        OPERAND_SOURCE_IP,
+        OPERAND_SOURCE_PORT,
+        OPERAND_SOURCE_NETWORK,
+    ):
+        return True
+    return op.startswith("process.")
 
 
 def format_rule_created(value) -> str:
@@ -105,7 +371,11 @@ def masked_rule_sentence(rule, mask: bool) -> str:
         return rule_sentence(rule)
     ident = app_identifier_for_rule(rule)
     is_global = not ident
-    app = "All apps" if is_global else friendly_app_name(ident)
+    app = (
+        "All apps"
+        if is_global
+        else masked_app_label(friendly_app_name(ident), "", ident, True)
+    )
     has_dest = rule_has_dest_constraint(rule)
     if rule.action == ACTION_ALLOW:
         verb = "can reach a hidden destination" if has_dest else "can use the internet"
@@ -184,20 +454,36 @@ def _technical_details_for_proto(connection, controller, mask: bool) -> list[tup
     proc_args = list(getattr(connection, "process_args", []) or [])
     local_ep = f"{getattr(connection, 'src_ip', '') or '?'}:{getattr(connection, 'src_port', 0) or 0}"
     remote_ep = f"{dst_host + ' ' if dst_host else ''}{dst_ip or '?'}:{dst_port}"
+    if mask:
+        rows = [
+            ("App", "Hidden app"),
+            ("Process path", "Hidden details"),
+            ("Command", "Hidden details"),
+            ("User", "Hidden details"),
+            ("Direction", "Sending (outbound)"),
+            ("Protocol", protocol.upper() or "Unknown"),
+            ("Local endpoint", "Hidden destination"),
+            ("Remote endpoint", "Hidden destination"),
+            ("Website / host name", "Hidden destination"),
+            ("Owner / location", display_whois(info, True)),
+            ("ASN", "Hidden destination"),
+            ("Connection purpose", "Hidden details"),
+        ]
+        return rows
     return [
         ("App", friendly_app_name(proc_path) if proc_path else "Background process"),
         ("Process path", proc_path or "Not available"),
-        ("Command", "Hidden details" if mask else (" ".join(proc_args) or "Not available")),
+        ("Command", " ".join(proc_args) or "Not available"),
         ("Process ID", str(getattr(connection, "process_id", 0) or "Unknown")),
         ("User", f"uid {getattr(connection, 'user_id', '')}"),
         ("Direction", "Sending (outbound)"),
         ("Protocol", protocol.upper() or "Unknown"),
-        ("Local endpoint", local_ep if not mask else "Hidden destination"),
-        ("Remote endpoint", remote_ep if not mask else "Hidden destination"),
-        ("Website / host name", display_ptr(info, mask) if dst_ip else (dst_host if not mask else "Hidden destination")),
-        ("Owner / location", display_whois(info, mask)),
-        ("ASN", (info.asn or "Not available") if not mask else "Hidden destination"),
-        ("Connection purpose", "Hidden details" if mask else f"{label} — {purpose}"),
+        ("Local endpoint", local_ep),
+        ("Remote endpoint", remote_ep),
+        ("Website / host name", display_ptr(info, False) if dst_ip else dst_host),
+        ("Owner / location", display_whois(info, False)),
+        ("ASN", info.asn or "Not available"),
+        ("Connection purpose", f"{label} — {purpose}"),
     ]
 
 
@@ -205,10 +491,40 @@ def _technical_details_for_view(view: ConnectionView, mask: bool) -> list[tuple[
     direction = view.direction
     if view.is_inbound and not direction.startswith("Info only"):
         direction = direction + " (info only)"
+    if mask:
+        return [
+            (
+                "App",
+                masked_app_label(
+                    view.app_name, view.app_description, view.app_path, True
+                ),
+            ),
+            ("Process path", "Hidden details"),
+            ("Command", "Hidden details"),
+            ("User", "Hidden details"),
+            ("Direction", direction),
+            ("Live speed", (
+                f"{connection_speed_texts(view)[0]}  {connection_speed_texts(view)[1]}"
+                if view.has_traffic_counters
+                else "Not available for this connection type"
+            )),
+            ("Transferred", (
+                f"Sent {netcommon.fmt_bytes(view.tx_total)} · Received {netcommon.fmt_bytes(view.rx_total)}"
+                if view.has_traffic_counters
+                else "Not available"
+            )),
+            ("Protocol / state", f"{view.proto.upper()} {view.state}"),
+            ("Local endpoint", "Hidden destination"),
+            ("Remote endpoint", "Hidden destination"),
+            ("Website / host name", "Hidden destination"),
+            ("Owner / location", "Hidden destination"),
+            ("ASN", "Hidden destination"),
+            ("Connection purpose", "Hidden details"),
+        ]
     return [
         ("App", view.app_name),
         ("Process path", view.app_path or "Not visible (owned by another user)"),
-        ("Command", "Hidden details" if mask else (view.process_command or "Not available")),
+        ("Command", view.process_command or "Not available"),
         ("Process ID", str(view.process_pid or "Unknown")),
         ("User", view.process_user or "Unknown"),
         ("Direction", direction),
@@ -223,12 +539,12 @@ def _technical_details_for_view(view: ConnectionView, mask: bool) -> list[tuple[
             else "Not available"
         )),
         ("Protocol / state", f"{view.proto.upper()} {view.state}"),
-        ("Local endpoint", display_endpoint(view.local_host, view.local_port, mask)),
-        ("Remote endpoint", display_endpoint(view.remote_host, view.remote_port, mask)),
-        ("Website / host name", display_ptr(view.destination, mask)),
-        ("Owner / location", display_whois(view.destination, mask)),
-        ("ASN", (view.destination.asn or "Not available") if not mask else "Hidden destination"),
-        ("Connection purpose", display_service(view, mask)),
+        ("Local endpoint", display_endpoint(view.local_host, view.local_port, False)),
+        ("Remote endpoint", display_endpoint(view.remote_host, view.remote_port, False)),
+        ("Website / host name", display_ptr(view.destination, False)),
+        ("Owner / location", display_whois(view.destination, False)),
+        ("ASN", view.destination.asn or "Not available"),
+        ("Connection purpose", display_service(view, False)),
     ]
 
 
@@ -241,7 +557,7 @@ def _scope_choices_for_proto(connection, mask: bool) -> list[tuple[str, str]]:
     if dst_host:
         choices.append(("Only this exact site", SCOPE_HOST))
         choices.append(("This site + subdomains", SCOPE_DOMAIN))
-    if dst_ip or dst_port:
+    if dst_ip:
         choices.append(("Only this address + port", SCOPE_ENDPOINT))
     return choices
 
@@ -260,6 +576,10 @@ def _scope_choices_for_view(view: ConnectionView, mask: bool) -> list[tuple[str,
 def _scope_detail_for_proto(scope: str, connection, mask: bool) -> str:
     app_path = str(getattr(connection, "process_path", "") or "")
     app_name = friendly_app_name(app_path) if app_path else "this app"
+    if mask:
+        app_name = (
+            masked_app_label(app_name, "", app_path, True) if app_path else "this app"
+        )
     dst_host = normalize_domain(str(getattr(connection, "dst_host", "") or ""))
     dst_ip = str(getattr(connection, "dst_ip", "") or "")
     dst_port = int(getattr(connection, "dst_port", 0) or 0)
@@ -289,7 +609,14 @@ def _scope_detail_for_proto(scope: str, connection, mask: bool) -> str:
 
 def _scope_detail_for_view(scope: str, view: ConnectionView, mask: bool) -> str:
     if scope == SCOPE_APP:
-        return f"Any internet connection from {view.app_name}."
+        app_name = (
+            masked_app_label(
+                view.app_name, view.app_description, view.app_path, True
+            )
+            if mask
+            else view.app_name
+        )
+        return f"Any internet connection from {app_name}."
     if scope == SCOPE_HOST:
         if mask:
             return "Only this exact hidden site (subdomains are not included)."
@@ -575,6 +902,30 @@ class ToastBar(QtWidgets.QFrame):
             except Exception:
                 pass
 
+    def hide(self) -> None:
+        """Hide the toast and drop its text/callback so nothing stale leaks."""
+        try:
+            self._timer.stop()
+        except Exception:
+            pass
+        self._undo_callback = None
+        try:
+            self.undo_button.setVisible(False)
+            self.undo_button.setText("Undo")
+        except Exception:
+            pass
+        try:
+            self.label.setText("")
+        except Exception:
+            pass
+        super().hide()
+
+    def clear(self) -> None:
+        self.hide()
+
+    def sanitize(self) -> None:
+        self.hide()
+
 
 # ---------------------------------------------------------------------------
 # Pending prompt widgets
@@ -608,6 +959,9 @@ class PendingBanner(QtWidgets.QFrame):
         text_layout.addWidget(self.title)
         text_layout.addWidget(self.subtitle)
         layout.addLayout(text_layout, 1)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setAccessibleName("Waiting decisions — open Allow / Block")
+        self.setProperty("keyboardFocusable", True)
 
     def set_summary(self, decisions: int, apps: int, frozen: int) -> None:
         if apps <= 1 and decisions <= 1:
@@ -620,11 +974,19 @@ class PendingBanner(QtWidgets.QFrame):
             title += f" ({frozen} paused connections)"
         if self.title.text() != title:
             self.title.setText(title)
+        self.setAccessibleName(f"{title} — open Allow / Block")
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self.clicked.emit()
         super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        if _is_activation_key(event):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class PendingCard(QtWidgets.QFrame):
@@ -674,22 +1036,86 @@ class PendingCard(QtWidgets.QFrame):
         info = app_info(path, args) if path else app_info("", [])
         return path, args, info
 
-    def _destination_text(self) -> str:
-        if self.mask:
+    def _destination_text(self, group=None, mask=None) -> str:
+        group = self.group if group is None else group
+        mask = self.mask if mask is None else mask
+        conn = group.representative.connection
+        if mask:
             return "Hidden destination"
         try:
-            return self.controller.resolver.describe_connection(self.connection, False)
+            return self.controller.resolver.describe_connection(conn, False)
         except Exception:
-            return str(getattr(self.connection, "dst_host", "") or getattr(self.connection, "dst_ip", "") or "Unknown destination")
+            return str(getattr(conn, "dst_host", "") or getattr(conn, "dst_ip", "") or "Unknown destination")
 
-    def _service_text(self) -> str:
-        if self.mask:
+    def _service_text(self, group=None, mask=None) -> str:
+        group = self.group if group is None else group
+        mask = self.mask if mask is None else mask
+        if mask:
             return "Hidden details"
-        conn = self.connection
+        conn = group.representative.connection
         proto = str(getattr(conn, "protocol", "") or "").lower()
         port = str(getattr(conn, "dst_port", 0) or "")
         _kind, label, purpose = netcommon.port_service(proto, port)
         return f"{label} — {purpose}" if purpose else label
+
+    def detail_signature(self, group=None, mask=None) -> tuple:
+        """Signature of data rendered into the card besides live counts."""
+        group = self.group if group is None else group
+        mask = self.mask if mask is None else mask
+        conn = group.representative.connection
+        path = str(getattr(conn, "process_path", "") or "")
+        args = tuple(str(a) for a in (getattr(conn, "process_args", []) or []))
+        if not path and args:
+            path = args[0]
+        info = app_info(path, list(args)) if path else app_info("", [])
+        dest_fields = ()
+        if not mask:
+            resolver = getattr(self.controller, "resolver", None)
+            dst_ip = str(getattr(conn, "dst_ip", "") or "")
+            if resolver is not None and dst_ip:
+                try:
+                    entry = resolver.lookup(dst_ip)
+                    dest_fields = (
+                        str(getattr(entry, "owner", "") or ""),
+                        str(getattr(entry, "country", "") or ""),
+                        str(getattr(entry, "asn", "") or ""),
+                        str(getattr(entry, "ptr_state", "") or ""),
+                        str(getattr(entry, "ptr_text", "") or ""),
+                        str(getattr(entry, "whois_state", "") or ""),
+                        str(getattr(entry, "category", "") or ""),
+                        str(getattr(entry, "category_label", "") or ""),
+                        str(getattr(entry, "plain", "") or ""),
+                    )
+                except Exception:
+                    dest_fields = ()
+        try:
+            details = tuple(
+                _technical_details_for_proto(conn, self.controller, mask)
+            )
+        except Exception:
+            details = ()
+        return (
+            getattr(group, "group_key", None),
+            int(getattr(group.representative, "token", 0) or 0),
+            float(getattr(group, "created", 0.0) or 0.0),
+            bool(mask),
+            path,
+            args,
+            info.name,
+            info.description,
+            int(getattr(conn, "process_id", 0) or 0),
+            getattr(conn, "user_id", None),
+            str(getattr(conn, "protocol", "") or ""),
+            str(getattr(conn, "src_ip", "") or ""),
+            getattr(conn, "src_port", 0),
+            str(getattr(conn, "dst_ip", "") or ""),
+            str(getattr(conn, "dst_host", "") or ""),
+            getattr(conn, "dst_port", 0),
+            dest_fields,
+            self._destination_text(group, mask),
+            self._service_text(group, mask),
+            details,
+        )
 
     def _on_scope_changed(self, _index: int) -> None:
         if not hasattr(self, "_scope_detail"):
@@ -698,6 +1124,53 @@ class PendingCard(QtWidgets.QFrame):
         self._scope_detail.setText(
             _scope_detail_for_proto(scope, self.connection, self.mask)
         )
+
+    def _display_app_name(self, info, path) -> str:
+        raw = info.name if path else "An app"
+        if not path:
+            return "An app"
+        return masked_app_label(
+            raw, getattr(info, "description", ""), path, self.mask
+        )
+
+    def _refresh_detail_labels(self) -> None:
+        values = getattr(self, "_detail_values", None)
+        if not values:
+            return
+        try:
+            details = _technical_details_for_proto(
+                self.connection, self.controller, self.mask
+            )
+        except Exception:
+            return
+        for label, value in details:
+            widget = values.get(label)
+            if widget is not None:
+                try:
+                    if widget.text() != value:
+                        widget.setText(value)
+                except RuntimeError:
+                    pass
+
+    def refresh_icons(self) -> None:
+        """Recompute the app + destination badge pixmap (theme/favicon refresh)."""
+        label = getattr(self, "_app_icon_label", None)
+        if label is None:
+            return
+        path, args, _info = self._app_details()
+        try:
+            pix = favicons.app_badge_pixmap(
+                app_icon(path, args, 34),
+                size=34,
+                mask=self.mask,
+                badge=favicons.destination_pixmap_for_connection(
+                    self.connection, self.controller, 19, self.mask
+                ),
+            )
+            if pix is not None and not pix.isNull():
+                label.setPixmap(pix)
+        except Exception:
+            pass
 
     def update_elapsed(self, now: float | None = None) -> None:
         now = time.time() if now is None else now
@@ -710,28 +1183,55 @@ class PendingCard(QtWidgets.QFrame):
             text = f"To: {self._destination_text()}"
             if self._dest_label.text() != text:
                 self._dest_label.setText(text)
+        if hasattr(self, "_service_label") and self._service_label is not None:
+            service = self._service_text()
+            if self._service_label.text() != service:
+                self._service_label.setText(service)
+        self._refresh_detail_labels()
+
+    def update_details(self, group=None, mask=None, now: float | None = None) -> None:
+        """Refresh enrichment/app identity in place without rebuilding the card."""
+        if group is not None:
+            self.group = group
+        if mask is not None:
+            self.mask = bool(mask)
+        path, args, info = self._app_details()
+        self._app_name = self._display_app_name(info, path)
+        if getattr(self, "_title_label", None) is not None:
+            title = self._title_text()
+            if self._title_label.text() != title:
+                self._title_label.setText(title)
+            self._title_label.setAccessibleName(title)
+        self.setAccessibleName(self._title_text())
+        self.update_elapsed(now)
+        if hasattr(self, "_scope_detail"):
+            try:
+                self._on_scope_changed(self._scope_combo.currentIndex())
+            except Exception:
+                pass
+        self.refresh_icons()
 
     def _title_text(self) -> str:
+        return self._title_text_for(self.group, self._app_name)
+
+    def _title_text_for(self, group, app_name) -> str:
         if self.collapsed:
-            return f"{self._app_name} — parked, still waiting"
-        if self.group.count > 1:
-            return f"{self._app_name} has tried {self.group.count} times — still waiting"
-        return f"{self._app_name} wants to connect"
+            return f"{app_name} — parked, still waiting"
+        if group.count > 1:
+            return f"{app_name} has tried {group.count} times — still waiting"
+        return f"{app_name} wants to connect"
 
     def update_group(self, group) -> None:
         """Refresh a pending card in place when retries/tokens change."""
         if group is None:
             return
-        self.group = group
-        title = self._title_text()
-        if getattr(self, "_title_label", None) is not None:
-            if self._title_label.text() != title:
-                self._title_label.setText(title)
-        self.update_elapsed()
+        self.update_details(group)
 
     def _build(self) -> None:
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setProperty("keyboardFocusable", True)
         path, args, info = self._app_details()
-        app_name = info.name if path else "An app"
+        app_name = self._display_app_name(info, path)
         self._app_name = app_name
         conn = self.connection
         dest = self._destination_text()
@@ -747,6 +1247,7 @@ class PendingCard(QtWidgets.QFrame):
         alert_icon.setPixmap(icons.exclamation_pixmap(26))
         header.addWidget(alert_icon, 0, Qt.AlignTop)
         app_icon_label = QtWidgets.QLabel()
+        self._app_icon_label = app_icon_label
         app_icon_label.setPixmap(
             favicons.app_badge_pixmap(
                 app_icon(path, args, 34),
@@ -764,6 +1265,7 @@ class PendingCard(QtWidgets.QFrame):
         title.setObjectName("PendingTitle")
         title.setWordWrap(True)
         self._title_label = title
+        self.setAccessibleName(self._title_text())
         text_col.addWidget(title)
         dest_label = QtWidgets.QLabel(f"To: {dest}")
         dest_label.setObjectName("PendingDestination")
@@ -773,6 +1275,7 @@ class PendingCard(QtWidgets.QFrame):
         service_label = QtWidgets.QLabel(service)
         service_label.setObjectName("MutedLabel")
         service_label.setWordWrap(True)
+        self._service_label = service_label
         text_col.addWidget(service_label)
         meta_row = QtWidgets.QHBoxLayout()
         self._waiting_label = QtWidgets.QLabel("")
@@ -892,7 +1395,6 @@ class PendingCard(QtWidgets.QFrame):
 
         # Keyboard shortcuts only while focus is inside this card, to avoid
         # accidental global decisions.
-        self.setFocusPolicy(Qt.StrongFocus)
         shortcuts = [
             ("A", allow_once.click),
             ("Shift+A", always_allow.click),
@@ -925,6 +1427,7 @@ class PendingCard(QtWidgets.QFrame):
         details_layout = QtWidgets.QVBoxLayout(self._details_widget)
         details_layout.setContentsMargins(0, 4, 0, 0)
         details_layout.setSpacing(2)
+        self._detail_values = {}
         for label, value in _technical_details_for_proto(conn, self.controller, self.mask):
             row = QtWidgets.QHBoxLayout()
             row.setSpacing(6)
@@ -940,6 +1443,7 @@ class PendingCard(QtWidgets.QFrame):
             row.addWidget(lbl, 0, Qt.AlignTop)
             row.addWidget(val, 1)
             details_layout.addLayout(row)
+            self._detail_values[label] = val
         explanation = QtWidgets.QLabel(
             "Allow once lets just this connection through. Always allow remembers "
             "a permission you can remove in Permissions. Block stops this app and "
@@ -958,6 +1462,13 @@ class PendingCard(QtWidgets.QFrame):
             self.activated.emit()
         super().mousePressEvent(event)
 
+    def keyPressEvent(self, event):
+        if _is_activation_key(event):
+            self.activated.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
 
 class PendingDecisionDialog(QtWidgets.QDialog):
     """Compact modal Allow / Block prompt opened by clicking an alert."""
@@ -974,13 +1485,7 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         self.setWindowTitle("Allow or block this connection?")
         self.setModal(True)
         self.setMinimumWidth(560)
-        conn = group.representative.connection
-        path = str(getattr(conn, "process_path", "") or "")
-        args = list(getattr(conn, "process_args", []) or [])
-        if not path and args:
-            path = args[0]
-        info = app_info(path, args) if path else app_info("", [])
-        app_name = info.name if path else "Background process"
+        self.setAccessibleName("Allow or block this connection")
 
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(16, 14, 16, 14)
@@ -991,30 +1496,31 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         alert_icon = QtWidgets.QLabel()
         alert_icon.setPixmap(icons.exclamation_pixmap(28))
         header.addWidget(alert_icon, 0, Qt.AlignTop)
-        app_icon_label = QtWidgets.QLabel()
-        app_icon_label.setPixmap(
-            favicons.app_badge_pixmap(
-                app_icon(path, args, 40),
-                size=40,
-                mask=self.mask,
-                badge=favicons.destination_pixmap_for_connection(
-                    conn, controller, 22, self.mask
-                ),
-            )
-        )
-        header.addWidget(app_icon_label, 0, Qt.AlignTop)
+        self._app_icon_label = QtWidgets.QLabel()
+        header.addWidget(self._app_icon_label, 0, Qt.AlignTop)
         text_col = QtWidgets.QVBoxLayout()
         text_col.setSpacing(2)
-        self._app_name = app_name
-        title = QtWidgets.QLabel(self._title_text(group.count))
-        title.setObjectName("DecisionTitle")
-        title.setWordWrap(True)
-        self._title_label = title
-        text_col.addWidget(title)
+        self._title_label = QtWidgets.QLabel("")
+        self._title_label.setObjectName("DecisionTitle")
+        self._title_label.setWordWrap(True)
+        text_col.addWidget(self._title_label)
         subtitle = QtWidgets.QLabel("A connection is paused until you choose.")
         subtitle.setObjectName("MutedLabel")
         subtitle.setWordWrap(True)
         text_col.addWidget(subtitle)
+        self._remote_badge = make_badge(
+            "Remote access tool — choose carefully", "blocked"
+        )
+        self._remote_badge.setToolTip(
+            "This app can provide remote access to this computer or tether "
+            "connectivity. Gatekeeper will never approve it automatically."
+        )
+        self._remote_badge.setVisible(False)
+        warning_row = QtWidgets.QHBoxLayout()
+        warning_row.setSpacing(6)
+        warning_row.addWidget(self._remote_badge, 0, Qt.AlignLeft)
+        warning_row.addStretch(1)
+        text_col.addLayout(warning_row)
         header.addLayout(text_col, 1)
         outer.addLayout(header)
 
@@ -1023,49 +1529,27 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         summary_layout = QtWidgets.QVBoxLayout(summary)
         summary_layout.setContentsMargins(10, 8, 10, 8)
         summary_layout.setSpacing(3)
-        if self.mask:
-            dest_text = "Hidden destination"
-        else:
-            try:
-                dest_text = controller.resolver.describe_connection(conn, False)
-            except Exception:
-                dest_text = (
-                    str(getattr(conn, "dst_host", "") or "")
-                    or str(getattr(conn, "dst_ip", "") or "")
-                    or "Unknown destination"
-                )
-        dest = QtWidgets.QLabel(f"To: {dest_text}")
-        dest.setObjectName("DecisionDestination")
-        dest.setWordWrap(True)
-        dest.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self._dest_label = QtWidgets.QLabel("")
+        self._dest_label.setObjectName("DecisionDestination")
+        self._dest_label.setWordWrap(True)
+        self._dest_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         dest_row = QtWidgets.QHBoxLayout()
         dest_row.setSpacing(8)
-        dest_icon = QtWidgets.QLabel()
-        dest_icon.setPixmap(
-            favicons.destination_pixmap_for_connection(
-                conn, controller, 24, self.mask
-            )
-        )
-        dest_icon.setFixedSize(24, 24)
-        dest_row.addWidget(dest_icon, 0, Qt.AlignTop)
-        dest_row.addWidget(dest, 1)
+        self._dest_icon_label = QtWidgets.QLabel()
+        self._dest_icon_label.setFixedSize(24, 24)
+        dest_row.addWidget(self._dest_icon_label, 0, Qt.AlignTop)
+        dest_row.addWidget(self._dest_label, 1)
         summary_layout.addLayout(dest_row)
-        proto = str(getattr(conn, "protocol", "") or "").lower()
-        port = str(getattr(conn, "dst_port", 0) or "")
-        _kind, label, purpose = netcommon.port_service(proto, port)
-        service_text = "Hidden details" if self.mask else (f"{label} — {purpose}" if purpose else label)
-        service = QtWidgets.QLabel(service_text)
-        service.setObjectName("MutedLabel")
-        service.setWordWrap(True)
-        summary_layout.addWidget(service)
-        waiting = QtWidgets.QLabel(self._waiting_text(group.created))
-        waiting.setObjectName("MutedLabel")
-        waiting.setWordWrap(True)
-        self._waiting_label = waiting
-        summary_layout.addWidget(waiting)
+        self._service_label = QtWidgets.QLabel("")
+        self._service_label.setObjectName("MutedLabel")
+        self._service_label.setWordWrap(True)
+        summary_layout.addWidget(self._service_label)
+        self._waiting_label = QtWidgets.QLabel("")
+        self._waiting_label.setObjectName("MutedLabel")
+        self._waiting_label.setWordWrap(True)
+        summary_layout.addWidget(self._waiting_label)
         outer.addWidget(summary)
 
-        choices = _scope_choices_for_proto(conn, self.mask)
         scope_label = QtWidgets.QLabel("Applies to")
         scope_label.setObjectName("MutedLabel")
         scope_label.setWordWrap(False)
@@ -1080,17 +1564,27 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         self._scope_combo.setSizePolicy(
             QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed
         )
-        for choice_label, scope in choices:
-            self._scope_combo.addItem(choice_label, scope)
         scope_row.addWidget(self._scope_combo, 1)
         outer.addLayout(scope_row)
-        self._scope_detail = QtWidgets.QLabel(
-            _scope_detail_for_proto(SCOPE_APP, conn, self.mask)
-        )
+        self._scope_detail = QtWidgets.QLabel("")
         self._scope_detail.setObjectName("MutedLabel")
         self._scope_detail.setWordWrap(True)
         outer.addWidget(self._scope_detail)
         self._scope_combo.currentIndexChanged.connect(self._on_scope_changed)
+
+        block_row = QtWidgets.QHBoxLayout()
+        block_row.setSpacing(8)
+        block_label = QtWidgets.QLabel("Block for:")
+        block_label.setObjectName("MutedLabel")
+        block_row.addWidget(block_label)
+        self._block_duration_combo = QtWidgets.QComboBox()
+        self._block_duration_combo.addItem("Always (undoable)", DURATION_ALWAYS)
+        self._block_duration_combo.addItem("While app is open", DURATION_UNTIL_RESTART)
+        self._block_duration_combo.setSizePolicy(
+            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed
+        )
+        block_row.addWidget(self._block_duration_combo, 1)
+        outer.addLayout(block_row)
 
         button_row = QtWidgets.QHBoxLayout()
         button_row.setSpacing(8)
@@ -1108,6 +1602,7 @@ class PendingDecisionDialog(QtWidgets.QDialog):
             btn.setAutoDefault(False)
             btn.setDefault(False)
             btn.setMinimumHeight(40)
+            btn.setAccessibleName(btn.text())
             btn.setSizePolicy(
                 QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed
             )
@@ -1124,6 +1619,7 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         later = QtWidgets.QPushButton("Keep waiting")
         later.setObjectName("GhostButton")
         later.setAutoDefault(False)
+        later.setAccessibleName("Keep waiting")
         later.setToolTip("Close this alert; the request stays paused and waiting")
         later.clicked.connect(self.reject)
         bottom.addWidget(later)
@@ -1136,10 +1632,131 @@ class PendingDecisionDialog(QtWidgets.QDialog):
             lambda: self._choose("allow", DURATION_ALWAYS)
         )
         self._block.clicked.connect(
-            lambda: self._choose("deny", DURATION_ALWAYS)
+            lambda: self._choose(
+                "deny",
+                self._block_duration_combo.currentData() or DURATION_ALWAYS,
+            )
         )
+        for sequence, handler in (
+            ("A", self._allow_once.click),
+            ("Shift+A", self._always_allow.click),
+            ("B", self._block.click),
+        ):
+            shortcut = QtWidgets.QShortcut(QtGui.QKeySequence(sequence), self)
+            shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(handler)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self._refresh_dynamic(group, self.mask, initial=True)
         self.setMinimumWidth(580)
         self.adjustSize()
+
+    def _connection_parts(self, group):
+        conn = group.representative.connection
+        path = str(getattr(conn, "process_path", "") or "")
+        args = list(getattr(conn, "process_args", []) or [])
+        if not path and args:
+            path = str(args[0])
+        info = app_info(path, args) if path else app_info("", [])
+        app_name = info.name if path else "Background process"
+        return conn, path, args, info, app_name
+
+    def _destination_text(self, conn, mask: bool) -> str:
+        if mask:
+            return "Hidden destination"
+        try:
+            return self.controller.resolver.describe_connection(conn, False)
+        except Exception:
+            return (
+                str(getattr(conn, "dst_host", "") or "")
+                or str(getattr(conn, "dst_ip", "") or "")
+                or "Unknown destination"
+            )
+
+    def _service_text(self, conn, mask: bool) -> str:
+        if mask:
+            return "Hidden details"
+        proto = str(getattr(conn, "protocol", "") or "").lower()
+        port = str(getattr(conn, "dst_port", 0) or "")
+        _kind, label, purpose = netcommon.port_service(proto, port)
+        return f"{label} — {purpose}" if purpose else label
+
+    def _refresh_dynamic(self, group=None, mask=None, initial: bool = False) -> None:
+        if group is not None:
+            self.group = group
+        if mask is not None:
+            self.mask = bool(mask)
+        group = self.group
+        conn, path, args, info, app_name = self._connection_parts(group)
+        self._app_name = masked_app_label(
+            app_name if path else "Background process",
+            getattr(info, "description", ""),
+            path,
+            self.mask,
+        ) if path else "Background process"
+        title = self._title_text(group.count)
+        if self._title_label.text() != title:
+            self._title_label.setText(title)
+        self._title_label.setAccessibleName(title)
+        dest_text = self._destination_text(conn, self.mask)
+        dest_label = f"To: {dest_text}"
+        if self._dest_label.text() != dest_label:
+            self._dest_label.setText(dest_label)
+        service_text = self._service_text(conn, self.mask)
+        if self._service_label.text() != service_text:
+            self._service_label.setText(service_text)
+        waiting_text = self._waiting_text(group.created)
+        if self._waiting_label.text() != waiting_text:
+            self._waiting_label.setText(waiting_text)
+        try:
+            base_icon = app_icon(
+                path or "application-x-executable",
+                args,
+                40,
+            )
+            self._app_icon_label.setPixmap(
+                favicons.app_badge_pixmap(
+                    base_icon,
+                    size=40,
+                    mask=self.mask,
+                    badge=favicons.destination_pixmap_for_connection(
+                        conn, self.controller, 22, self.mask
+                    ),
+                )
+            )
+        except Exception:
+            pass
+        try:
+            self._dest_icon_label.setPixmap(
+                favicons.destination_pixmap_for_connection(
+                    conn, self.controller, 24, self.mask
+                )
+            )
+        except Exception:
+            pass
+        remote_tool = is_remote_access_identifier(path)
+        if self._remote_badge.isHidden() != (not remote_tool):
+            self._remote_badge.setVisible(bool(remote_tool))
+        choices = _scope_choices_for_proto(conn, self.mask)
+        current_choices = [
+            (self._scope_combo.itemText(i), self._scope_combo.itemData(i))
+            for i in range(self._scope_combo.count())
+        ]
+        if initial or current_choices != choices:
+            previous_scope = (
+                self._scope_combo.currentData()
+                if self._scope_combo.count()
+                else None
+            )
+            self._scope_combo.blockSignals(True)
+            self._scope_combo.clear()
+            for choice_label, scope in choices:
+                self._scope_combo.addItem(choice_label, scope)
+            if previous_scope is not None:
+                index = self._scope_combo.findData(previous_scope)
+                if index >= 0:
+                    self._scope_combo.setCurrentIndex(index)
+            self._scope_combo.blockSignals(False)
+        self._on_scope_changed(self._scope_combo.currentIndex())
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -1169,25 +1786,76 @@ class PendingDecisionDialog(QtWidgets.QDialog):
             since = "earlier"
         return f"Waiting since {since} · paused until you answer"
 
-    def set_group(self, group) -> None:
-        """Refresh live tokens/count while the dialog stays open.
+    def detail_signature(self, group=None, mask=None) -> tuple:
+        group = self.group if group is None else group
+        mask = self.mask if mask is None else bool(mask)
+        conn, path, args, info, app_name = self._connection_parts(group)
+        destination = getattr(conn, "dst_ip", "") or ""
+        resolved = None
+        if not mask and destination:
+            try:
+                entry = self.controller.resolver.lookup(destination)
+                resolved = (
+                    str(getattr(entry, "owner", "") or ""),
+                    str(getattr(entry, "country", "") or ""),
+                    str(getattr(entry, "asn", "") or ""),
+                    str(getattr(entry, "ptr_state", "") or ""),
+                    str(getattr(entry, "ptr_text", "") or ""),
+                    str(getattr(entry, "whois_state", "") or ""),
+                    str(getattr(entry, "plain", "") or ""),
+                )
+            except Exception:
+                resolved = None
+        return (
+            getattr(group, "group_key", None),
+            int(getattr(getattr(group, "representative", None), "token", 0) or 0),
+            int(getattr(group, "count", 0) or 0),
+            float(getattr(group, "created", 0.0) or 0.0),
+            bool(mask),
+            masked_app_label(
+                app_name if path else "Background process",
+                getattr(info, "description", ""),
+                path,
+                mask,
+            ) if path else "Background process",
+            self._destination_text(conn, mask),
+            self._service_text(conn, mask),
+            resolved,
+        )
+
+    def update_current(self, group=None, mask=None) -> None:
+        """Refresh labels/icons/enrichment in place for the open dialog."""
+        if group is not None:
+            self.group = group
+        if mask is not None:
+            self.mask = bool(mask)
+        self._refresh_dynamic(self.group, self.mask)
+        if not self._busy:
+            self._sync_buttons_for_group()
+        if self.isVisible():
+            self._fit_content()
+
+    def refresh(self, group=None, mask=None) -> None:
+        self.update_current(group, mask)
+
+    def set_group(self, group, mask=None) -> None:
+        """Refresh live tokens/count/representative/waiting time while open.
 
         A duplicate AskRule can be cancelled while another token with the same
         group_key remains; keeping the old token list made every button click
-        fail with 'That request is no longer waiting'.
+        fail with 'That request is no longer waiting'.  The representative can
+        also change, and its WHOIS/PTR enrichment or mask state may update.
         """
         if group is None:
             return
-        old = self.group
-        self.group = group
-        if old is None or group.count != getattr(old, "count", None):
-            try:
-                self._title_label.setText(self._title_text(group.count))
-                self._waiting_label.setText(self._waiting_text(group.created))
-            except Exception:
-                pass
+        self._refresh_dynamic(group, self.mask if mask is None else bool(mask))
         if not self._busy:
             self._sync_buttons_for_group()
+
+    def set_mask(self, mask: bool) -> None:
+        self._refresh_dynamic(self.group, bool(mask))
+        if self.isVisible():
+            self._fit_content()
 
     def _sync_buttons_for_group(self) -> None:
         # Nothing to select: the token list is read from self.group on click.
@@ -1227,9 +1895,9 @@ class ProtectionBanner(QtWidgets.QFrame):
         layout = QtWidgets.QHBoxLayout(self)
         layout.setContentsMargins(12, 7, 12, 7)
         layout.setSpacing(8)
-        title = QtWidgets.QLabel("Protection is off")
-        title.setObjectName("DangerLabel")
-        layout.addWidget(title)
+        self.title = QtWidgets.QLabel("Protection is off")
+        self.title.setObjectName("DangerLabel")
+        layout.addWidget(self.title)
         self.body = QtWidgets.QLabel(
             "Gatekeeper is not connected to OpenSnitch's protection service. "
             "Apps are not being checked right now."
@@ -1249,14 +1917,22 @@ class ProtectionBanner(QtWidgets.QFrame):
 
     def set_state(self, connected: bool, firewall_running: bool) -> None:
         if not connected:
+            self.title.setText("Protection is off")
             self.body.setText(
                 "Gatekeeper is not connected to OpenSnitch's protection service. "
                 "Apps are not being checked right now."
             )
         elif not firewall_running:
+            self.title.setText("Protection is bypassed — not checking")
             self.body.setText(
                 "OpenSnitch's protection service is connected, but interception is paused. "
                 "Apps are not being checked right now."
+            )
+        else:
+            self.title.setText("Protection is on")
+            self.body.setText(
+                "OpenSnitch's protection service is connected and checking "
+                "outgoing connections."
             )
 
 
@@ -1291,34 +1967,32 @@ class AppTreeHeader(QtWidgets.QFrame):
         self.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip("Click to show or hide this app's connections")
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setProperty("keyboardFocusable", True)
         layout = QtWidgets.QHBoxLayout(self)
         layout.setContentsMargins(10, 5, 10, 5)
         layout.setSpacing(7)
         first = self.views[0]
+        self._first_icon_ident = first.app_path or first.app_name
+        self._first_args = (
+            first.process_command.split() if first.process_command else []
+        )
+        self._first_icon_size = 28
+        self._icon_label = QtWidgets.QLabel()
+        layout.addWidget(self._icon_label, 0, Qt.AlignVCenter)
+        self._refresh_icon()
+        first_name = self._display_app_name(first, title, mask)
+        self.setAccessibleName(f"{first_name} connections")
         chevron = QtWidgets.QLabel("▾" if expanded else "▸")
         chevron.setObjectName("TreeChevron")
         chevron.setFixedWidth(14)
         self._chevron_label = chevron
         layout.addWidget(chevron, 0, Qt.AlignVCenter)
-        icon_label = QtWidgets.QLabel()
-        icon_label.setPixmap(
-            favicons.app_badge_pixmap(
-                app_icon(
-                    first.app_path or first.app_name,
-                    first.process_command.split() if first.process_command else [],
-                    28,
-                ),
-                first,
-                28,
-                mask,
-            )
-        )
-        layout.addWidget(icon_label, 0, Qt.AlignVCenter)
         text_col = QtWidgets.QVBoxLayout()
         text_col.setSpacing(1)
         top = QtWidgets.QHBoxLayout()
         top.setSpacing(6)
-        app_label = QtWidgets.QLabel(title or first.app_name)
+        app_label = QtWidgets.QLabel(first_name)
         app_label.setObjectName("RowTitle")
         self._app_label = app_label
         top.addWidget(app_label)
@@ -1401,8 +2075,50 @@ class AppTreeHeader(QtWidgets.QFrame):
         down_total = sum(max(0.0, float(v.rx_bps or 0.0)) for v in with_counters)
         return f"↑ {netcommon.fmt_rate(up_total)}", f"↓ {netcommon.fmt_rate(down_total)}"
 
+    @staticmethod
+    def _display_app_name(view, title: str, mask: bool) -> str:
+        if title:
+            return str(title)
+        return masked_app_label(
+            getattr(view, "app_name", "") or "Background process",
+            getattr(view, "app_description", ""),
+            getattr(view, "app_path", ""),
+            mask,
+        )
+
+    def _refresh_icon(self) -> None:
+        if not self.views:
+            return
+        first = self.views[0]
+        ident = first.app_path or first.app_name or "application-x-executable"
+        args = first.process_command.split() if first.process_command else []
+        self._first_icon_ident = ident
+        self._first_args = args
+        try:
+            pix = favicons.app_badge_pixmap(
+                app_icon(ident, args, 28),
+                first,
+                28,
+                self.mask,
+            )
+        except Exception:
+            return
+        if pix is None or pix.isNull():
+            return
+        label = getattr(self, "_icon_label", None)
+        if label is None:
+            return
+        try:
+            current = label.pixmap()
+            if current is not None and not current.isNull() and current.cacheKey() == pix.cacheKey():
+                return
+            label.setPixmap(pix)
+        except Exception:
+            pass
+
     def update_live(self, views) -> None:
         self.views = list(views)
+        self._refresh_icon()
         summary = self._summary_text(self.views, self.mask)
         if self.summary_label.full_text() != summary:
             self.summary_label.set_full_text(summary)
@@ -1422,9 +2138,10 @@ class AppTreeHeader(QtWidgets.QFrame):
             self._chevron_label.setText(chevron)
         if views:
             first = views[0]
-            name = title or first.app_name
+            name = self._display_app_name(first, title, self.mask)
             if self._app_label.text() != name:
                 self._app_label.setText(name)
+            self.setAccessibleName(f"{name} connections")
         active_n = sum(1 for v in self.views if not v.is_listening)
         listening_n = len(self.views) - active_n
         count_bits = []
@@ -1451,6 +2168,7 @@ class AppTreeHeader(QtWidgets.QFrame):
         # explicit hidden state so a badge cannot go stale while on another tab.
         if self._remote_badge.isHidden() != (not remote):
             self._remote_badge.setVisible(remote)
+        self._refresh_icon()
         self.update_live(self.views)
 
     def mousePressEvent(self, event):
@@ -1459,9 +2177,25 @@ class AppTreeHeader(QtWidgets.QFrame):
         super().mousePressEvent(event)
 
     def contextMenuEvent(self, event):
-        if self.views:
-            self.context_requested.emit(self.views[0], event.globalPos())
+        view = preferred_context_view(self.views)
+        if view is not None:
+            self.context_requested.emit(view, event.globalPos())
         event.accept()
+
+    def keyPressEvent(self, event):
+        if _is_context_menu_key(event):
+            view = preferred_context_view(self.views)
+            if view is not None:
+                self.context_requested.emit(
+                    view, self.mapToGlobal(self.rect().center())
+                )
+            event.accept()
+            return
+        if _is_activation_key(event):
+            self.toggled.emit(self.group_key)
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class TreeSectionHeader(QtWidgets.QFrame):
@@ -1472,17 +2206,21 @@ class TreeSectionHeader(QtWidgets.QFrame):
     def __init__(self, title: str, count: int, expanded: bool = False, parent=None):
         super().__init__(parent)
         self.expanded = bool(expanded)
+        self._title = str(title or "")
         self.setObjectName("AppTreeHeader")
         self.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip("Click to show or hide this section")
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setProperty("keyboardFocusable", True)
+        self.setAccessibleName(f"{self._title} — show or hide section")
         layout = QtWidgets.QHBoxLayout(self)
         layout.setContentsMargins(10, 5, 10, 5)
         layout.setSpacing(7)
-        chevron = QtWidgets.QLabel("▾" if self.expanded else "▸")
-        chevron.setObjectName("TreeChevron")
-        chevron.setFixedWidth(14)
-        layout.addWidget(chevron, 0, Qt.AlignVCenter)
+        self._chevron_label = QtWidgets.QLabel("▾" if self.expanded else "▸")
+        self._chevron_label.setObjectName("TreeChevron")
+        self._chevron_label.setFixedWidth(14)
+        layout.addWidget(self._chevron_label, 0, Qt.AlignVCenter)
         label = QtWidgets.QLabel(title)
         label.setObjectName("RowTitle")
         layout.addWidget(label)
@@ -1491,10 +2229,25 @@ class TreeSectionHeader(QtWidgets.QFrame):
         for lbl in self.findChildren(QtWidgets.QLabel):
             lbl.setAttribute(Qt.WA_TransparentForMouseEvents, True)
 
+    def set_expanded(self, expanded: bool) -> None:
+        expanded = bool(expanded)
+        if self.expanded == expanded:
+            return
+        self.expanded = expanded
+        if hasattr(self, "_chevron_label"):
+            self._chevron_label.setText("▾" if expanded else "▸")
+
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
             self.toggled.emit(not self.expanded)
         super().mousePressEvent(event)
+
+    def keyPressEvent(self, event):
+        if _is_activation_key(event):
+            self.toggled.emit(not self.expanded)
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class ConnectionRow(QtWidgets.QFrame):
@@ -1514,47 +2267,39 @@ class ConnectionRow(QtWidgets.QFrame):
     ):
         super().__init__(parent)
         self.view = view
+        self.mask = bool(mask)
         self.setObjectName("ConnectionRow")
         self.setCursor(Qt.PointingHandCursor)
         self.setFrameShape(QtWidgets.QFrame.NoFrame)
-        if selected:
-            self.setProperty("selected", True)
-            self.setStyleSheet("QFrame#ConnectionRow[selected=\"true\"] { border: 2px solid palette(highlight); }")
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setProperty("keyboardFocusable", True)
+        self.setProperty("selected", False)
         layout = QtWidgets.QHBoxLayout(self)
         layout.setContentsMargins(9, 5, 9, 5)
         layout.setSpacing(8)
         self._show_app = bool(show_app)
-        if show_app:
-            icon_label = QtWidgets.QLabel()
-            icon_label.setPixmap(
-                favicons.app_badge_pixmap(
-                    app_icon(
-                        view.app_path or view.app_name,
-                        view.process_command.split() if view.process_command else [],
-                        30,
-                    ),
-                    view,
-                    30,
-                    mask,
-                )
-            )
-            layout.addWidget(icon_label, 0, Qt.AlignVCenter)
-            self._icon_label = icon_label
-        else:
-            icon_label = QtWidgets.QLabel()
-            icon_label.setPixmap(
-                favicons.destination_pixmap_for_view(view, 21, mask)
-            )
+        self._app_label = None
+        icon_label = QtWidgets.QLabel()
+        if not show_app:
             icon_label.setFixedSize(21, 21)
-            layout.addWidget(icon_label, 0, Qt.AlignVCenter)
-            self._icon_label = icon_label
+        layout.addWidget(icon_label, 0, Qt.AlignVCenter)
+        self._icon_label = icon_label
+        self._refresh_icon()
         text_col = QtWidgets.QVBoxLayout()
         text_col.setSpacing(1)
         top = QtWidgets.QHBoxLayout()
         if show_app:
-            app_label = QtWidgets.QLabel(view.app_name)
+            app_label = QtWidgets.QLabel(
+                masked_app_label(
+                    view.app_name or "Background process",
+                    getattr(view, "app_description", ""),
+                    getattr(view, "app_path", ""),
+                    mask,
+                )
+            )
             app_label.setObjectName("RowTitle")
             top.addWidget(app_label)
+            self._app_label = app_label
         if view.is_remote_access:
             top.addWidget(make_badge("Remote access", "blocked"))
         status_badge = make_badge(status_label, status_kind)
@@ -1599,6 +2344,8 @@ class ConnectionRow(QtWidgets.QFrame):
         speed_col.addWidget(up_label)
         speed_col.addWidget(down_label)
         layout.addLayout(speed_col)
+        self.set_selected(bool(selected))
+        self._update_accessible_name()
 
     def _apply_kind(self, kind: str) -> None:
         kind = str(kind or "neutral").lower()
@@ -1615,6 +2362,62 @@ class ConnectionRow(QtWidgets.QFrame):
         except Exception:
             pass
 
+    def set_selected(self, selected: bool) -> None:
+        selected = bool(selected)
+        try:
+            if bool(self.property("selected")) == selected:
+                return
+            self.setProperty("selected", selected)
+            style = self.style()
+            if style is not None:
+                style.unpolish(self)
+                style.polish(self)
+        except Exception:
+            pass
+
+    def _refresh_icon(self) -> None:
+        label = getattr(self, "_icon_label", None)
+        view = self.view
+        if label is None or view is None:
+            return
+        try:
+            if self._show_app:
+                pix = favicons.app_badge_pixmap(
+                    app_icon(
+                        view.app_path or view.app_name or "application-x-executable",
+                        view.process_command.split() if view.process_command else [],
+                        30,
+                    ),
+                    view,
+                    30,
+                    self.mask,
+                )
+            else:
+                pix = favicons.destination_pixmap_for_view(view, 21, self.mask)
+        except Exception:
+            return
+        if pix is None or pix.isNull():
+            return
+        try:
+            current = label.pixmap()
+            if current is not None and not current.isNull() and current.cacheKey() == pix.cacheKey():
+                return
+            label.setPixmap(pix)
+        except Exception:
+            pass
+
+    def _update_accessible_name(self) -> None:
+        view = self.view
+        dest = display_destination(view, self.mask)
+        service = display_service(view, self.mask)
+        app_name = masked_app_label(
+            view.app_name or "Background process",
+            getattr(view, "app_description", ""),
+            getattr(view, "app_path", ""),
+            self.mask,
+        )
+        self.setAccessibleName(f"{app_name} — {dest} · {service}")
+
     def update_status(self, status_label: str, status_kind: str) -> None:
         if (
             self._status_label == status_label
@@ -1628,6 +2431,16 @@ class ConnectionRow(QtWidgets.QFrame):
 
     def update_live(self, view: ConnectionView, now: float | None = None) -> None:
         self.view = view
+        self._refresh_icon()
+        if self._app_label is not None:
+            app_name = masked_app_label(
+                view.app_name or "Background process",
+                getattr(view, "app_description", ""),
+                getattr(view, "app_path", ""),
+                self.mask,
+            )
+            if self._app_label.text() != app_name:
+                self._app_label.setText(app_name)
         dest = display_destination(view, self.mask)
         service = display_service(view, self.mask)
         bottom_text = f"{dest}  ·  {service}"
@@ -1649,6 +2462,7 @@ class ConnectionRow(QtWidgets.QFrame):
             self._down_label.setText(down_text)
         self._up_label.setToolTip(speed_tip)
         self._down_label.setToolTip(speed_tip)
+        self._update_accessible_name()
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
@@ -1658,6 +2472,19 @@ class ConnectionRow(QtWidgets.QFrame):
     def contextMenuEvent(self, event):
         self.context_requested.emit(self.view, event.globalPos())
         event.accept()
+
+    def keyPressEvent(self, event):
+        if _is_context_menu_key(event):
+            self.context_requested.emit(
+                self.view, self.mapToGlobal(self.rect().center())
+            )
+            event.accept()
+            return
+        if _is_activation_key(event):
+            self.clicked.emit(self.view)
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 def _network_endpoint(host, port, mask: bool) -> str:
@@ -1696,11 +2523,14 @@ class NetworkRow(QtWidgets.QFrame):
         self.view = view
         self.key = view.key
         self.mask = bool(mask)
+        self._compact = False
         self.setObjectName("NetworkRow")
         self.setCursor(Qt.PointingHandCursor)
         self.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.setProperty("selected", bool(selected))
         self.setContextMenuPolicy(Qt.DefaultContextMenu)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setProperty("keyboardFocusable", True)
         layout = QtWidgets.QHBoxLayout(self)
         layout.setContentsMargins(8, 4, 8, 4)
         layout.setSpacing(10)
@@ -1767,34 +2597,45 @@ class NetworkRow(QtWidgets.QFrame):
         mask = self.mask
         args = view.process_command.split() if view.process_command else []
         try:
-            pix = app_icon(
+            pix = cached_app_icon_pixmap(
                 view.app_path or view.app_name or "application-x-executable",
                 args,
                 20,
-            ).pixmap(20, 20)
+            )
             if pix is not None and not pix.isNull():
                 self._icon_label.setPixmap(pix)
         except Exception:
             pass
         app_name = view.app_name or "Background process"
+        safe_app_name = masked_app_label(
+            app_name,
+            getattr(view, "app_description", ""),
+            getattr(view, "app_path", ""),
+            mask,
+        )
         self._set_text(
             self._name_label,
-            app_name,
-            view.app_path or view.process_command or app_name,
+            safe_app_name if mask else app_name,
+            safe_app_name if mask else (view.app_path or view.process_command or app_name),
         )
-        pid_text = f"pid {view.process_pid}" if view.process_pid else "pid ?"
-        if view.process_user and not mask:
-            pid_text += f" · {view.process_user}"
+        if mask:
+            pid_text = "Hidden details"
+        else:
+            pid_text = f"pid {view.process_pid}" if view.process_pid else "pid ?"
+            if view.process_user:
+                pid_text += f" · {view.process_user}"
         self._set_text(self._pid_label, pid_text, pid_text)
+        local_text = _network_endpoint(view.local_host, view.local_port, mask)
+        remote_text = _network_endpoint(view.remote_host, view.remote_port, mask)
         self._set_text(
             self._local_label,
-            _network_endpoint(view.local_host, view.local_port, mask),
-            f"Local {view.local_host}:{view.local_port}",
+            local_text,
+            "Hidden destination" if mask else f"Local {view.local_host}:{view.local_port}",
         )
         self._set_text(
             self._remote_label,
-            _network_endpoint(view.remote_host, view.remote_port, mask),
-            f"Remote {view.remote_host}:{view.remote_port}",
+            remote_text,
+            "Hidden destination" if mask else f"Remote {view.remote_host}:{view.remote_port}",
         )
         service_text = "Hidden details" if mask else (view.service_label or "—")
         self._set_text(
@@ -1819,6 +2660,18 @@ class NetworkRow(QtWidgets.QFrame):
         proto = str(view.proto or "?").strip()
         state = str(view.state or "?").strip()
         self._set_text(self._state_label, f"{proto} {state}", f"{proto} {state}")
+        if mask:
+            accessible = f"{safe_app_name} — hidden destination"
+        else:
+            accessible = f"{app_name} — {local_text} → {remote_text}"
+        self.setAccessibleName(accessible)
+
+    def set_compact(self, compact: bool) -> None:
+        compact = bool(compact)
+        self._compact = compact
+        for label in (self._owner_label, self._state_label):
+            if label.isHidden() != compact:
+                label.setVisible(not compact)
 
     def set_selected(self, selected: bool) -> None:
         selected = bool(selected)
@@ -1842,6 +2695,19 @@ class NetworkRow(QtWidgets.QFrame):
         self.context_requested.emit(self.key, event.globalPos())
         event.accept()
 
+    def keyPressEvent(self, event):
+        if _is_context_menu_key(event):
+            self.context_requested.emit(
+                self.key, self.mapToGlobal(self.rect().center())
+            )
+            event.accept()
+            return
+        if _is_activation_key(event):
+            self.clicked.emit(self.key)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
 
 class NetworkDetailDrawer(QtWidgets.QFrame):
     """Read-only socket detail panel modelled on Netwatch's TUI detail view."""
@@ -1855,6 +2721,7 @@ class NetworkDetailDrawer(QtWidgets.QFrame):
         self.setMaximumWidth(430)
         self.view: ConnectionView | None = None
         self.mask = False
+        self._compact = False
         self._live_labels: dict = {}
         root = QtWidgets.QVBoxLayout(self)
         root.setContentsMargins(14, 10, 14, 10)
@@ -1886,7 +2753,35 @@ class NetworkDetailDrawer(QtWidgets.QFrame):
     def _on_close(self) -> None:
         self.setVisible(False)
         self.view = None
+        self._live_labels = {}
+        try:
+            clear_layout(self._content)
+        except Exception:
+            pass
         self.closed.emit()
+
+    def refresh_theme(self) -> None:
+        if self.view is not None:
+            try:
+                self.set_view(self.view, self.mask)
+            except Exception:
+                pass
+
+    def refresh_favicons(self) -> None:
+        self.refresh_theme()
+
+    def refresh(self) -> None:
+        self.refresh_theme()
+
+    def set_compact(self, compact: bool) -> None:
+        compact = bool(compact)
+        self._compact = compact
+        if compact:
+            self.setMinimumWidth(300)
+            self.setMaximumWidth(320)
+        else:
+            self.setMinimumWidth(360)
+            self.setMaximumWidth(430)
 
     @staticmethod
     def _detail_row(label: str, value: str) -> tuple:
@@ -1933,12 +2828,20 @@ class NetworkDetailDrawer(QtWidgets.QFrame):
         top.addWidget(icon, 0, Qt.AlignTop)
         col = QtWidgets.QVBoxLayout()
         col.setSpacing(2)
-        name = QtWidgets.QLabel(view.app_name or "Background process")
+        safe_name = masked_app_label(
+            view.app_name or "Background process",
+            getattr(view, "app_description", ""),
+            getattr(view, "app_path", ""),
+            mask,
+        )
+        name = QtWidgets.QLabel(safe_name or "Background process")
         name.setObjectName("DrawerTitle")
         name.setWordWrap(True)
         col.addWidget(name)
         if view.app_description:
-            desc = QtWidgets.QLabel(view.app_description)
+            desc = QtWidgets.QLabel(
+                "Hidden details" if mask else view.app_description
+            )
             desc.setObjectName("MutedLabel")
             desc.setWordWrap(True)
             col.addWidget(desc)
@@ -1974,10 +2877,19 @@ class NetworkDetailDrawer(QtWidgets.QFrame):
             if view.has_traffic_counters
             else "Not available"
         )
+        if mask:
+            process_value = "Hidden details"
+            process_path_value = "Hidden details"
+        else:
+            process_value = (
+                f"{view.app_name or 'Background process'} · "
+                f"pid {view.process_pid or '?'}"
+            )
+            process_path_value = view.app_path or "Not visible (owned by another user)"
         rows = [
-            ("Process", f"{view.app_name or 'Background process'} · pid {view.process_pid or '?'}"),
-            ("User", view.process_user or "Unknown"),
-            ("Process path", view.app_path or "Not visible (owned by another user)"),
+            ("Process", process_value),
+            ("User", "Hidden details" if mask else (view.process_user or "Unknown")),
+            ("Process path", process_path_value),
             (
                 "Command",
                 "Hidden details" if mask else (view.process_command or "Not available"),
@@ -2101,7 +3013,28 @@ class InspectorDrawer(QtWidgets.QFrame):
     def _on_close(self) -> None:
         self.setVisible(False)
         self.view = None
+        self._busy = False
+        self._busy_key = None
+        self._action_buttons = []
+        self._detail_values = {}
+        try:
+            clear_layout(self._content)
+        except Exception:
+            pass
         self.closed.emit()
+
+    def refresh_theme(self) -> None:
+        if self.view is not None:
+            try:
+                self.set_connection(self.view)
+            except Exception:
+                pass
+
+    def refresh_favicons(self) -> None:
+        self.refresh_theme()
+
+    def refresh(self) -> None:
+        self.refresh_theme()
 
     def set_connection(self, view: ConnectionView) -> None:
         previous_key = self.view.key if self.view is not None else None
@@ -2131,12 +3064,21 @@ class InspectorDrawer(QtWidgets.QFrame):
         )
         top.addWidget(icon)
         name_col = QtWidgets.QVBoxLayout()
-        name = QtWidgets.QLabel(info.name if view.app_path else view.app_name)
+        raw_name = info.name if view.app_path else view.app_name
+        safe_name = masked_app_label(
+            raw_name or "Background process",
+            getattr(view, "app_description", ""),
+            getattr(view, "app_path", ""),
+            mask,
+        )
+        name = QtWidgets.QLabel(safe_name or "Background process")
         name.setObjectName("DrawerTitle")
         name.setWordWrap(True)
         name_col.addWidget(name)
         if view.app_description:
-            desc = QtWidgets.QLabel(view.app_description)
+            desc = QtWidgets.QLabel(
+                "Hidden details" if mask else view.app_description
+            )
             desc.setObjectName("MutedLabel")
             desc.setWordWrap(True)
             name_col.addWidget(desc)
@@ -2492,21 +3434,75 @@ class PermissionRow(QtWidgets.QFrame):
 # ---------------------------------------------------------------------------
 
 
+class CompactChip(QtWidgets.QPushButton):
+    """Small toggle chip that reserves room for its bold checked text.
+
+    The stylesheet switches ``#CompactChip:checked`` to bold, but Qt computes
+    the default button hint from regular font metrics.  Include the wider bold
+    metrics (plus focus-border headroom) so labels never clip when checked.
+    """
+
+    _HORIZONTAL_CHROME_FALLBACK = 18
+    _FOCUS_HEADROOM = 4
+
+    def _required_width(self) -> int:
+        base_hint = QtWidgets.QPushButton.sizeHint(self)
+        current = QtGui.QFont(self.font())
+        normal_advance = QtGui.QFontMetrics(current).horizontalAdvance(self.text())
+        checked = QtGui.QFont(current)
+        checked.setBold(True)
+        bold_advance = QtGui.QFontMetrics(checked).horizontalAdvance(self.text())
+        chrome = max(
+            base_hint.width() - normal_advance, self._HORIZONTAL_CHROME_FALLBACK
+        )
+        return bold_advance + chrome + self._FOCUS_HEADROOM
+
+    def sizeHint(self):
+        hint = QtWidgets.QPushButton.sizeHint(self)
+        return QtCore.QSize(max(hint.width(), self._required_width()), hint.height())
+
+    def minimumSizeHint(self):
+        hint = QtWidgets.QPushButton.minimumSizeHint(self)
+        return QtCore.QSize(max(hint.width(), self._required_width()), hint.height())
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if event.type() in (QtCore.QEvent.FontChange, QtCore.QEvent.StyleChange):
+            self.updateGeometry()
+
+
 class AppCard(QtWidgets.QFrame):
     clicked = pyqtSignal(object)
     master_requested = pyqtSignal(str, str)
     expand_toggled = pyqtSignal(str)
 
-    def __init__(self, app_data: dict, expanded: bool = False, parent=None):
+    def __init__(
+        self,
+        app_data: dict,
+        expanded: bool = False,
+        parent=None,
+        mask: bool | None = None,
+    ):
         super().__init__(parent)
         self.app_data = app_data
         self.expanded = bool(expanded)
+        self.mask = (
+            bool(app_data.get("mask", False)) if mask is None else bool(mask)
+        )
         self.setObjectName("AppCard")
         self.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.setCursor(Qt.PointingHandCursor)
-        layout = QtWidgets.QHBoxLayout(self)
-        layout.setContentsMargins(8, 4, 10, 4)
-        layout.setSpacing(8)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setProperty("keyboardFocusable", True)
+        self.setMinimumWidth(0)
+        self.setSizePolicy(
+            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred
+        )
+        layout = QtWidgets.QVBoxLayout(self)
+        layout.setContentsMargins(8, 4, 10, 6)
+        layout.setSpacing(4)
+        top_row = QtWidgets.QHBoxLayout()
+        top_row.setSpacing(8)
         has_children = bool(
             app_data.get("live")
             or app_data.get("rules")
@@ -2521,6 +3517,9 @@ class AppCard(QtWidgets.QFrame):
         self.expand_button.setToolTip(
             "Hide details" if self.expanded else "Show connections and permissions"
         )
+        self.expand_button.setAccessibleName(
+            "Hide details" if self.expanded else "Show details"
+        )
         if has_children:
             self.expand_button.clicked.connect(
                 lambda: self.expand_toggled.emit(str(app_data.get("key", "")))
@@ -2528,40 +3527,44 @@ class AppCard(QtWidgets.QFrame):
         else:
             self.expand_button.setEnabled(False)
             self.expand_button.setVisible(False)
-        layout.addWidget(self.expand_button, 0, Qt.AlignVCenter)
+        top_row.addWidget(self.expand_button, 0, Qt.AlignVCenter)
         icon_label = QtWidgets.QLabel()
-        icon_label.setPixmap(
-            app_icon(app_data["icon_ident"], app_data.get("args", []), 28).pixmap(28, 28)
-        )
-        layout.addWidget(icon_label, 0, Qt.AlignVCenter)
+        self._icon_label = icon_label
+        top_row.addWidget(icon_label, 0, Qt.AlignVCenter)
 
         text_col = QtWidgets.QVBoxLayout()
-        text_col.setSpacing(2)
+        text_col.setSpacing(1)
         name_row = QtWidgets.QHBoxLayout()
         name_row.setSpacing(7)
-        name = QtWidgets.QLabel(app_data["name"])
-        name.setObjectName("CardTitle")
-        name_row.addWidget(name, 0, Qt.AlignVCenter)
-        identifier = app_data.get("identifier", "")
+        self._name_label = ElidedLabel("")
+        self._name_label.setObjectName("CardTitle")
+        self._name_label.set_full_text(self._display_name(app_data))
+        name_row.addWidget(self._name_label, 1)
         badge_text, kind = self._badge_info(app_data)
         badge_label = make_badge(badge_text, kind)
         self._badge_label = badge_label
         name_row.addWidget(badge_label, 0, Qt.AlignVCenter)
-
-        subtitle_bits = self._subtitle_text(app_data)
-        subtitle = QtWidgets.QLabel(" · ".join(subtitle_bits))
-        subtitle.setObjectName("MutedLabel")
-        self._subtitle_label = subtitle
-        if app_data.get("description"):
-            subtitle.setToolTip(app_data["description"])
-        name_row.addWidget(subtitle, 0, Qt.AlignVCenter)
-        name_row.addStretch(1)
         text_col.addLayout(name_row)
-        layout.addLayout(text_col, 1)
+        subtitle_bits = self._subtitle_text(app_data)
+        subtitle = ElidedLabel("")
+        subtitle.setObjectName("MutedLabel")
+        subtitle.set_full_text(" · ".join(subtitle_bits))
+        self._subtitle_label = subtitle
+        description = app_data.get("description") or ""
+        tooltip = "Hidden details" if self.mask and description else (
+            description or " · ".join(subtitle_bits)
+        )
+        subtitle.setToolTip(tooltip)
+        text_col.addWidget(subtitle)
+        top_row.addLayout(text_col, 1)
+        layout.addLayout(top_row)
+        self.refresh_icons()
 
+        identifier = app_data.get("identifier", "")
         if identifier:
             choices = QtWidgets.QFrame()
             choices.setObjectName("SegmentControl")
+            choices.setMinimumWidth(0)
             choices_layout = QtWidgets.QHBoxLayout(choices)
             choices_layout.setContentsMargins(2, 2, 2, 2)
             choices_layout.setSpacing(2)
@@ -2573,15 +3576,21 @@ class AppCard(QtWidgets.QFrame):
                 ("Blocked", "blocked", "Block this app from using the internet"),
                 ("Ask me", "waiting", "Remove app-wide permissions; ask when it connects"),
             ):
-                btn = QtWidgets.QPushButton(label)
+                btn = CompactChip(label)
                 btn.setObjectName("CompactChip")
                 btn.setCheckable(True)
                 btn.setToolTip(tip)
+                btn.setAccessibleName(
+                    f"{label} — {self._display_name(app_data) or 'app'}"
+                )
                 btn.setAutoDefault(False)
                 btn.setCursor(Qt.PointingHandCursor)
                 btn.setFixedHeight(23)
-                btn.setMinimumWidth(90)
-                btn.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Fixed)
+                btn.setMinimumWidth(0)
+                btn.setSizePolicy(
+                    QtWidgets.QSizePolicy.MinimumExpanding,
+                    QtWidgets.QSizePolicy.Fixed,
+                )
                 btn.clicked.connect(
                     lambda _checked=False, v=value: self._on_choice_clicked(v)
                 )
@@ -2589,23 +3598,77 @@ class AppCard(QtWidgets.QFrame):
                 choices_layout.addWidget(btn)
                 self._buttons[value] = btn
             self._sync_buttons()
-            layout.addWidget(choices, 0, Qt.AlignVCenter)
+            controls_row = QtWidgets.QHBoxLayout()
+            controls_row.setContentsMargins(0, 0, 0, 0)
+            controls_row.addStretch(1)
+            controls_row.addWidget(choices, 0, Qt.AlignRight)
+            layout.addLayout(controls_row)
+            self._choices_frame = choices
         else:
             self._buttons = {}
             self._button_group = None
+            self._choices_frame = None
+        self._update_accessible_name()
+
+    def _display_name(self, app_data=None) -> str:
+        data = self.app_data if app_data is None else app_data
+        if data is self.app_data:
+            mask = bool(getattr(self, "mask", False))
+        else:
+            mask = bool(data.get("mask", getattr(self, "mask", False)))
+        return masked_app_label(
+            data.get("name", ""),
+            data.get("description", ""),
+            data.get("identifier", "") or data.get("icon_ident", ""),
+            mask,
+        )
+
+    def refresh_icons(self) -> None:
+        label = getattr(self, "_icon_label", None)
+        if label is None:
+            return
+        data = self.app_data
+        try:
+            pix = cached_app_icon_pixmap(
+                data["icon_ident"], data.get("args", []), 28
+            )
+            if pix is None:
+                pix = app_icon(
+                    data["icon_ident"], data.get("args", []), 28
+                ).pixmap(28, 28)
+            if pix is not None and not pix.isNull():
+                label.setPixmap(pix)
+        except Exception:
+            pass
+
+    def _update_accessible_name(self) -> None:
+        badge_text, _kind = self._badge_info(self.app_data)
+        self.setAccessibleName(f"{self._display_name()} — {badge_text}")
+
+    def set_expanded(self, expanded: bool) -> None:
+        expanded = bool(expanded)
+        self.expanded = expanded
+        self.expand_button.setText("▾" if expanded else "▸")
+        self.expand_button.setToolTip(
+            "Hide details" if expanded else "Show connections and permissions"
+        )
+        self.expand_button.setAccessibleName(
+            "Hide details" if expanded else "Show details"
+        )
 
     @staticmethod
     def _badge_info(app_data: dict) -> tuple[str, str]:
-        state = app_data.get("state", "waiting")
         identifier = app_data.get("identifier", "")
+        pending = int(app_data.get("pending_count", 0) or 0)
+        if pending > 0:
+            return "Waiting for you", "waiting"
         if not identifier:
             return "Info only", "neutral"
+        state = app_data.get("state", "waiting")
         if state == "allowed":
             return "Allowed", "allowed"
         if state == "blocked":
             return "Blocked", "blocked"
-        if app_data.get("pending_count", 0) > 0:
-            return "Waiting for you", "waiting"
         return "Asks each time", "neutral"
 
     @staticmethod
@@ -2631,15 +3694,27 @@ class AppCard(QtWidgets.QFrame):
     def update_data(self, app_data: dict) -> None:
         """Refresh badge/subtitle/segment state in place for stable app cards."""
         self.app_data = app_data
+        self.mask = bool(app_data.get("mask", self.mask))
+        name = self._display_name()
+        if self._name_label.full_text() != name:
+            self._name_label.set_full_text(name)
         badge_text, kind = self._badge_info(app_data)
         _update_badge(self._badge_label, badge_text, kind)
         subtitle_text = " · ".join(self._subtitle_text(app_data))
-        if self._subtitle_label.text() != subtitle_text:
-            self._subtitle_label.setText(subtitle_text)
+        if self._subtitle_label.full_text() != subtitle_text:
+            self._subtitle_label.set_full_text(subtitle_text)
         description = app_data.get("description") or ""
-        if self._subtitle_label.toolTip() != description:
-            self._subtitle_label.setToolTip(description)
+        tooltip = "Hidden details" if self.mask and description else (
+            description or subtitle_text
+        )
+        if self._subtitle_label.toolTip() != tooltip:
+            self._subtitle_label.setToolTip(tooltip)
+        for value, btn in self._buttons.items():
+            label = btn.text()
+            btn.setAccessibleName(f"{label} — {name or 'app'}")
+        self.refresh_icons()
         self._sync_buttons()
+        self._update_accessible_name()
 
     def _sync_buttons(self) -> None:
         state = self.app_data.get("state", "waiting")
@@ -2667,6 +3742,13 @@ class AppCard(QtWidgets.QFrame):
             self.clicked.emit(self.app_data)
         super().mousePressEvent(event)
 
+    def keyPressEvent(self, event):
+        if _is_activation_key(event):
+            self.clicked.emit(self.app_data)
+            event.accept()
+            return
+        super().keyPressEvent(event)
+
 
 class AppDetailDrawer(QtWidgets.QFrame):
     closed = pyqtSignal()
@@ -2678,6 +3760,10 @@ class AppDetailDrawer(QtWidgets.QFrame):
         self.setObjectName("InspectorDrawer")
         self.setMinimumWidth(390)
         self.setMaximumWidth(450)
+        self._current_key = None
+        self._live_labels = {}
+        self._app_data = None
+        self._mask = False
         root = QtWidgets.QVBoxLayout(self)
         root.setContentsMargins(14, 10, 14, 10)
         root.setSpacing(6)
@@ -2724,9 +3810,32 @@ class AppDetailDrawer(QtWidgets.QFrame):
 
     def _on_close(self):
         self.setVisible(False)
+        self._current_key = None
+        self._live_labels = {}
+        self._app_data = None
+        self._mask = False
+        try:
+            clear_layout(self._content)
+        except Exception:
+            pass
         self.closed.emit()
 
+    def refresh_theme(self) -> None:
+        if self._app_data is not None:
+            try:
+                self.set_app(self._app_data, self._mask)
+            except Exception:
+                pass
+
+    def refresh_favicons(self) -> None:
+        self.refresh_theme()
+
+    def refresh(self) -> None:
+        self.refresh_theme()
+
     def set_app(self, app_data: dict, mask: bool) -> None:
+        self._app_data = app_data
+        self._mask = bool(mask)
         ident = app_data.get("identifier")
         app_key = app_data.get("key") or ident
         same_app = (
@@ -2747,11 +3856,19 @@ class AppDetailDrawer(QtWidgets.QFrame):
             icon.setPixmap(base_icon.pixmap(36, 36))
         top.addWidget(icon)
         col = QtWidgets.QVBoxLayout()
-        name = QtWidgets.QLabel(app_data["name"])
+        safe_name = masked_app_label(
+            app_data["name"],
+            app_data.get("description", ""),
+            ident or app_data.get("icon_ident", ""),
+            bool(mask),
+        )
+        name = QtWidgets.QLabel(safe_name)
         name.setObjectName("DrawerTitle")
         col.addWidget(name)
         if app_data.get("description"):
-            desc = QtWidgets.QLabel(app_data["description"])
+            desc = QtWidgets.QLabel(
+                "Hidden details" if mask else app_data["description"]
+            )
             desc.setObjectName("MutedLabel")
             desc.setWordWrap(True)
             col.addWidget(desc)
@@ -2871,9 +3988,9 @@ class ThemeTile(QtWidgets.QPushButton):
         self.setChecked(bool(selected))
         self.setCursor(Qt.PointingHandCursor)
         self.setAutoDefault(False)
-        self.setMinimumHeight(60)
+        self.setMinimumHeight(86)
         self.setSizePolicy(
-            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Fixed
+            QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Minimum
         )
         name = str(theme_info.get("name", self.theme_id))
         desc = str(theme_info.get("description", ""))
@@ -2885,14 +4002,11 @@ class ThemeTile(QtWidgets.QPushButton):
         layout.setSpacing(8)
 
         preview = QtWidgets.QLabel()
-        try:
-            pm = theme.preview_pixmap(self.theme_id, 78, 46)
-            if pm is not None and not pm.isNull():
-                preview.setPixmap(pm)
-        except Exception:
-            pass
+        self._preview_label = preview
+        self.preview_label = preview
         preview.setFixedSize(78, 46)
         preview.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.refresh_preview()
         layout.addWidget(preview, 0, Qt.AlignVCenter)
 
         text_col = QtWidgets.QVBoxLayout()
@@ -2911,10 +4025,27 @@ class ThemeTile(QtWidgets.QPushButton):
         desc_label = QtWidgets.QLabel(desc)
         desc_label.setObjectName("ThemeDesc")
         desc_label.setWordWrap(True)
+        desc_label.setMinimumWidth(0)
+        desc_label.setSizePolicy(
+            QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred
+        )
         desc_label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
         text_col.addWidget(desc_label)
         text_col.addStretch(1)
         layout.addLayout(text_col, 1)
+
+    def refresh_preview(self) -> None:
+        label = getattr(self, "preview_label", None) or getattr(
+            self, "_preview_label", None
+        )
+        if label is None:
+            return
+        try:
+            pm = theme.preview_pixmap(self.theme_id, 78, 46)
+            if pm is not None and not pm.isNull():
+                label.setPixmap(pm)
+        except Exception:
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -3037,8 +4168,8 @@ class AdvancedDialog(QtWidgets.QDialog):
         self.refresh()
 
     def refresh(self) -> None:
-        mask = self.controller.mask
-        rules = self.controller.rules
+        mask = bool(getattr(self.controller, "mask", False))
+        rules = list(getattr(self.controller, "rules", []) or [])
         self._rules_table.setRowCount(len(rules))
         for row, rule in enumerate(rules):
             name_shown = f"permission-{row + 1}" if mask else rule.name
@@ -3048,7 +4179,7 @@ class AdvancedDialog(QtWidgets.QDialog):
                 duration_label(rule.duration),
                 str(rule.enabled),
                 " ; ".join(
-                    f"{op.type}:{op.operand}={('Hidden' if mask and _advanced_operand_hidden(op.operand) else op.data)}"
+                    f"{op.type}:{op.operand}={('Hidden details' if mask and _advanced_operand_hidden(op.operand) else op.data)}"
                     for op in flatten_operators(rule.operator)
                 ),
                 str(rule.precedence),
@@ -3058,7 +4189,10 @@ class AdvancedDialog(QtWidgets.QDialog):
                 self._rules_table.setItem(row, col, QtWidgets.QTableWidgetItem(value))
         self._rules_table.resizeColumnsToContents()
 
-        snap = self.controller.snapshot
+        try:
+            snap = self.controller.snapshot
+        except Exception:
+            snap = None
         conns = list(snap.connections) if snap is not None else []
         self._conns_table.setRowCount(len(conns))
         for row, view in enumerate(conns):
@@ -3071,11 +4205,19 @@ class AdvancedDialog(QtWidgets.QDialog):
                 if view.destination.ptr_state == "ok" and view.destination.ptr_text:
                     who.append(view.destination.ptr_text)
             else:
-                who.append("Hidden")
+                who.append("Hidden details")
             up_text, down_text, _speed_tip = connection_speed_texts(view)
+            safe_app = masked_app_label(
+                view.app_name or "Background process",
+                getattr(view, "app_description", ""),
+                getattr(view, "app_path", ""),
+                mask,
+            )
             values = [
-                view.app_name,
-                (view.app_path if not mask else "Hidden") or view.proc_label,
+                safe_app if mask else view.app_name,
+                "Hidden details"
+                if mask
+                else ((view.app_path or view.proc_label)),
                 f"{view.proto} {view.state}",
                 display_endpoint(view.local_host, view.local_port, mask),
                 display_endpoint(view.remote_host, view.remote_port, mask),
@@ -3088,4 +4230,15 @@ class AdvancedDialog(QtWidgets.QDialog):
             for col, value in enumerate(values):
                 self._conns_table.setItem(row, col, QtWidgets.QTableWidgetItem(value))
         self._conns_table.resizeColumnsToContents()
-        self._config_view.setPlainText(self.controller.status.get("config", "") or "(no daemon config received)")
+        status = getattr(self.controller, "status", None)
+        status = status if isinstance(status, dict) else {}
+        config_text = str(status.get("config", "") or "").strip()
+        if mask:
+            shown_config = (
+                "Hidden while privacy mask is on"
+                if config_text
+                else "(no daemon config received)"
+            )
+        else:
+            shown_config = config_text or "(no daemon config received)"
+        self._config_view.setPlainText(shown_config)

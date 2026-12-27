@@ -13,6 +13,14 @@ import re
 import time
 from typing import Iterable, Mapping, Sequence
 
+try:  # Python 3.11+ (Debian package requires python3 >= 3.11)
+    from re import _parser as _regex_parser
+except Exception:  # pragma: no cover - fallback for older interpreters
+    try:
+        import sre_parse as _regex_parser  # type: ignore[no-redef]
+    except Exception:
+        _regex_parser = None
+
 from .proto_bridge import (
     ACTION_ALLOW,
     ACTION_DENY,
@@ -82,15 +90,55 @@ _APP_NAMES = {
 }
 
 _REMOTE_ACCESS_NAMES = {
+    # Shell / file transfer / remote filesystem tools
     "sshd",
     "ssh",
+    "scp",
+    "sftp",
+    "sftp-server",
+    "sshfs",
+    "sshpass",
+    "mosh",
+    "mosh-client",
+    "mosh-server",
+    # Remote desktop / screen sharing / device control
     "kdeconnectd",
     "adb",
     "anydesk",
     "teamviewer",
+    "rustdesk",
     "vncserver",
     "x11vnc",
+    "x0vncserver",
+    "vncviewer",
+    "vncconnect",
+    "vnc-connect",
+    "vnc_connect",
+    "xvncviewer",
+    "xtightvncviewer",
+    "tigervncviewer",
+    "vinagre",
     "xrdp",
+    "krdc",
+    "remmina",
+    "remmina-file-wrapper",
+    "xfreerdp",
+    "xfreerdp3",
+    "wlfreerdp",
+    "wlfreerdp3",
+    "sdl-freerdp",
+    "freerdp",
+    "rdesktop",
+    "putty",
+    "x2goclient",
+    "telnet",
+    "telnetd",
+    # SSH password prompt helpers belong to the SSH tool chain.
+    "ssh-askpass",
+    "ssh-askpass-fullscreen",
+    "ssh-askpass-gnome",
+    "ksshaskpass",
+    "lxqt-openssh-askpass",
 }
 
 
@@ -117,7 +165,13 @@ def friendly_app_name(identifier: str) -> str:
 def is_remote_access_identifier(identifier: str) -> bool:
     ident = (identifier or "").strip().split()[0] if (identifier or "").strip() else ""
     base = ident.rstrip("/").rsplit("/", 1)[-1].lower()
-    return base in _REMOTE_ACCESS_NAMES
+    if base in _REMOTE_ACCESS_NAMES:
+        return True
+    # Match version-suffixed wrappers such as xfreerdp3 or wlfreerdp3 without
+    # matching unrelated names that merely contain a tool name as a substring
+    # (for example ssh-keygen or a user script named ssh-notes).
+    stripped = re.sub(r"[-_.]?(\d+(\.\d+)*)$", "", base)
+    return stripped in _REMOTE_ACCESS_NAMES
 
 
 def action_label(action: str) -> str:
@@ -289,6 +343,27 @@ _COMMON_SECOND_LEVEL = {
     "plc",
     "sch",
     "web",
+}
+
+# Additional labels that are used as public second-level suffixes in ccTLDs
+# (for example asso.fr).  We treat these conservatively in the fallback path.
+_POSSIBLE_SECOND_LEVEL_LABELS = _COMMON_SECOND_LEVEL | {
+    "asso",
+    "assoc",
+    "coop",
+    "ed",
+    "firm",
+    "gen",
+    "ind",
+    "lg",
+    "pe",
+    "presse",
+    "prd",
+    "pvt",
+    "re",
+    "res",
+    "sld",
+    "tm",
 }
 
 # Domains where every subdomain belongs to a different customer (GitHub Pages,
@@ -600,55 +675,90 @@ def _is_public_suffix(host: str) -> bool:
     if (
         len(labels) == 2
         and (len(tld) == 2 or tld.startswith("xn--"))
-        and labels[-2] in _COMMON_SECOND_LEVEL
+        and labels[-2] in _POSSIBLE_SECOND_LEVEL_LABELS
     ):
         return True
     return False
 
 
-def _base_domain_fallback(host: str, labels: list[str]) -> str:
+# ccTLDs known to have no second-level public suffix registrations.  Without
+# PSL/libpsl data only these can be confidently reduced to the last two labels;
+# every other ccTLD may hide an unlisted second-level suffix (asso.fr,
+# avocat.fr, re.kr, art.br, blog.br, go.th, ...), so the fallback scopes to the
+# exact host instead of over-granting a parent shared by unrelated sites.
+_FLAT_CC_TLDS = frozenset({"de", "io"})
+
+
+def _base_domain_fallback_info(host: str, labels: list[str]) -> tuple[str, bool]:
+    """Best-effort registrable domain plus whether wildcarding it is safe."""
+    if not labels:
+        return host, True
     if len(labels) >= 3:
         suffix2 = ".".join(labels[-2:])
         if suffix2 in _KNOWN_PUBLIC_SECOND_LEVEL_SUFFIXES:
-            return ".".join(labels[-3:])
+            return ".".join(labels[-3:]), True
     tld = labels[-1]
     is_cc_tld = len(tld) == 2 or tld.startswith("xn--")
-    if len(labels) >= 3 and is_cc_tld and labels[-2] in _COMMON_SECOND_LEVEL:
-        return ".".join(labels[-3:])
-    # Unknown multi-label suffix below a ccTLD: refusing to guess avoids
-    # granting a parent shared by unrelated registrants. Scope to this host.
-    if len(labels) >= 4 and is_cc_tld:
-        return host
-    return ".".join(labels[-2:])
+    if is_cc_tld and tld not in _FLAT_CC_TLDS:
+        # Without PSL/libpsl data we cannot tell whether the last two labels
+        # are a public suffix (asso.fr, re.kr, avocat.fr, art.br, ...) or a
+        # real registrable domain shared by unrelated tenants.  Fail closed to
+        # the exact host so a domain-scope rule can never widen.
+        return host, False
+    if len(labels) == 1:
+        return host, True
+    return ".".join(labels[-2:]), True
 
 
-def base_domain(host: str) -> str:
+def _base_domain_fallback(host: str, labels: list[str]) -> str:
+    return _base_domain_fallback_info(host, labels)[0]
+
+
+def _base_domain_with_confidence(host: str) -> tuple[str, bool]:
     host = normalize_domain(host)
     if not host:
-        return host
+        return host, True
     try:
         ipaddress.ip_address(host)
-        return host
+        return host, True
     except ValueError:
         pass
     labels = [label for label in host.split(".") if label]
-    if len(labels) <= 2:
-        return ".".join(labels)
+    if len(labels) <= 1:
+        return ".".join(labels), True
     if _is_shared_hosting_suffix(host):
-        return host
+        return host, True
+    # Resolve PSL/libpsl data before the ccTLD fallback: bare two-label hosts
+    # such as example.fr / example.jp are registrable domains when PSL data
+    # proves the last label is a public suffix.  Only when no PSL data is
+    # available (or the host itself is a public suffix) do we fail closed for
+    # unknown ccTLD second-level suffixes.
     psl_base = _registrable_from_psl_file(host)
     if psl_base is None:
         psl_base = _registrable_from_libpsl(host)
     if psl_base:
+        if psl_base == host and _is_public_suffix(host):
+            return host, False
         if _is_shared_hosting_suffix(psl_base):
-            return host
-        return psl_base
+            return host, True
+        return psl_base, True
     # libpsl returns no registrable domain when the host itself is a public
     # suffix (for example foo.kawasaki.jp under *.kawasaki.jp).  Never fall
     # back to wildcarding its parent in that case.
     if _libpsl_public_suffix(host):
-        return host
-    return _base_domain_fallback(host, labels)
+        return host, False
+    if len(labels) <= 2:
+        if len(labels) == 2:
+            tld = labels[-1]
+            is_cc_tld = len(tld) == 2 or tld.startswith("xn--")
+            if is_cc_tld and tld not in _FLAT_CC_TLDS:
+                return ".".join(labels), False
+        return ".".join(labels), True
+    return _base_domain_fallback_info(host, labels)
+
+
+def base_domain(host: str) -> str:
+    return _base_domain_with_confidence(host)[0]
 
 
 def _human_host_operator(op) -> str:
@@ -791,83 +901,22 @@ _REGEX_MAX_PATTERN = 1024
 _REGEX_MAX_VALUE = 4096
 
 
-def _regex_unsafe_repetition(pattern: str) -> bool:
-    """Detect repeated groups whose bodies are ambiguous/quantified.
-
-    Catches both classic shapes such as ``(a+)+`` and overlapping
-    alternations under repetition such as ``(a|aa)+`` or ``((a|aa))+``.
-    Character classes and escapes are skipped so literal punctuation does not
-    trigger false positives.
-    """
-    stack: list[dict] = []
-    i = 0
-    n = len(pattern)
-    while i < n:
-        ch = pattern[i]
-        if ch == "\\":
-            i += 2
-            continue
-        if ch == "[":
-            j = i + 1
-            if j < n and pattern[j] in "^]":
-                j += 1
-            while j < n and pattern[j] != "]":
-                if pattern[j] == "\\":
-                    j += 1
-                j += 1
-            i = j + 1
-            continue
-        if ch == "(":
-            stack.append({"alt": False, "quant": False})
-            i += 1
-            # Skip group prefixes such as (?:, (?P<name>, etc.  Lookaheads
-            # are already rejected by _REGEX_UNSUPPORTED_RE.
-            if i < n and pattern[i] == "?":
-                i += 1
-                if i < n and pattern[i] == "P":
-                    i += 1
-                if i < n and pattern[i] == "<":
-                    i += 1
-                    while i < n and pattern[i] not in ">:":
-                        i += 1
-                    if i < n:
-                        i += 1
-                elif i < n and pattern[i] in ":=!":
-                    i += 1
-            continue
-        if ch == ")":
-            if not stack:
-                i += 1
-                continue
-            info = stack.pop()
-            j = i + 1
-            while j < n and pattern[j] in " \t":
-                j += 1
-            repeated = j < n and pattern[j] in "*+?{"
-            if repeated and (info["alt"] or info["quant"]):
-                return True
-            if stack:
-                if info["alt"] or repeated:
-                    stack[-1]["alt"] = stack[-1]["alt"] or info["alt"]
-                if info["quant"] or repeated:
-                    stack[-1]["quant"] = True
-            i += 1
-            continue
-        if ch == "|":
-            if stack:
-                stack[-1]["alt"] = True
-            i += 1
-            continue
-        if ch in "*+?{":
-            if stack:
-                stack[-1]["quant"] = True
-            i += 1
-            continue
-        i += 1
-    return False
-
-
-_REGEX_QUANT_RE = re.compile(r"\{(\d*)(,?)(\d*)\}")
+# ---------------------------------------------------------------------------
+# Safe regexp validation (AST based)
+# ---------------------------------------------------------------------------
+#
+# Scanning pattern text for brackets/comments is not sound: inline ``(?#...)``
+# comments and ``(?x)`` verbose mode can hide quantifiers or character classes
+# from a text scanner, while simple bounds reject perfectly safe concatenations
+# such as ``^\w+\.\w+$`` or ``^/usr/.*/bin/.*$``.  Instead parse the pattern
+# with Python's own regexp parser (so comments, escapes, classes and verbose
+# mode are handled exactly as the engine sees them) and reject dangerous AST
+# shapes: nested/repeated unbounded quantifiers, ambiguous alternations under a
+# repetition, overlapping adjacent unbounded quantifiers, and too many
+# variable quantifiers in one concatenation.
+#
+# FAIL_CLOSED: malformed patterns, unterminated classes/comments, backrefs,
+# lookarounds and any unknown AST opcode are rejected.
 
 
 def _regex_escape_descriptor(esc: str):
@@ -909,138 +958,374 @@ def _regex_descriptors_overlap(left, right) -> bool:
     return False
 
 
-def _regex_chain_repetition(pattern: str) -> bool:
-    r"""Reject adjacent unbounded quantifiers over overlapping atoms.
+def _regex_first_overlap(left, right) -> bool:
+    return any(
+        _regex_descriptors_overlap(a, b) for a in left for b in right
+    )
 
-    ``^a*a*a*a*b$`` (and similar ``\w+\w+`` / ``.*.*`` shapes) makes Python's
-    backtracking engine exponential even though no repeated group is present.
-    """
-    i = 0
-    n = len(pattern)
-    prev = None  # descriptor of the immediately preceding expanding atom
-    while i < n:
-        ch = pattern[i]
-        atom = None
-        if ch == "\\":
-            if i + 1 >= n:
-                break
-            atom = _regex_escape_descriptor(pattern[i + 1])
-            i += 2
-        elif ch == "[":
-            j = i + 1
-            if j < n and pattern[j] in "^]":
-                j += 1
-            while j < n and pattern[j] != "]":
-                if pattern[j] == "\\":
-                    j += 1
-                j += 1
-            i = min(n, j + 1)
-            atom = ("any",)
-        elif ch == "(":
-            depth = 1
-            j = i + 1
-            if j < n and pattern[j] == "?":
-                j += 1
-                if j < n and pattern[j] == ":":
-                    j += 1
-                elif j < n and pattern[j] == "P":
-                    while j < n and pattern[j] != ">":
-                        j += 1
-                    if j < n:
-                        j += 1
-                elif j < n and pattern[j] == "<":
-                    while j < n and pattern[j] not in ">:":
-                        j += 1
-                    if j < n:
-                        j += 1
-            while j < n and depth > 0:
-                c = pattern[j]
-                if c == "\\":
-                    j += 2
-                    continue
-                if c == "[":
-                    j += 1
-                    if j < n and pattern[j] in "^]":
-                        j += 1
-                    while j < n and pattern[j] != "]":
-                        if pattern[j] == "\\":
-                            j += 1
-                        j += 1
-                    j += 1
-                    continue
-                if c == "(":
-                    depth += 1
-                elif c == ")":
-                    depth -= 1
-                j += 1
-            i = j
-            atom = ("any",)
-        elif ch in "^$":
-            i += 1
-            continue
-        elif ch == "|":
-            prev = None
-            i += 1
-            continue
-        elif ch in "*+?{":
-            i += 1
-            continue
+
+def _regex_category_descriptors(category) -> list:
+    name = str(category)
+    if name == "CATEGORY_DIGIT":
+        return [("cat", "digit")]
+    if name == "CATEGORY_WORD":
+        return [("cat", "word")]
+    if name == "CATEGORY_SPACE":
+        return [("cat", "space")]
+    return [("any",)]
+
+
+def _regex_in_descriptors(items) -> list:
+    if any(str(op) == "NEGATE" for op, _arg in items):
+        return [("any",)]
+    descriptors: list = []
+    chars: set[str] = set()
+    for op, arg in items:
+        name = str(op)
+        if name == "LITERAL":
+            try:
+                chars.add(chr(int(arg)).casefold())
+            except (TypeError, ValueError):
+                return [("any",)]
+        elif name == "RANGE":
+            try:
+                low, high = int(arg[0]), int(arg[1])
+            except (TypeError, ValueError, IndexError):
+                return [("any",)]
+            if high < low or high - low > 256:
+                return [("any",)]
+            for code in range(low, high + 1):
+                chars.add(chr(code).casefold())
+        elif name == "CATEGORY":
+            descriptors.extend(_regex_category_descriptors(arg))
         else:
-            if ch == ".":
-                atom = ("any",)
+            return [("any",)]
+    if chars:
+        descriptors.append(("chars", frozenset(chars)))
+    return descriptors or [("any",)]
+
+
+class _RegexNodeSummary:
+    __slots__ = (
+        "nullable",
+        "first",
+        "last",
+        "unbounded",
+        "variable",
+        "ambiguous_branch",
+        "starts_expanding",
+        "ends_expanding",
+        "work",
+    )
+
+    def __init__(self) -> None:
+        self.nullable = False
+        self.first: list = []
+        self.last: list = []
+        self.unbounded = 0
+        self.variable = 0
+        self.ambiguous_branch = False
+        self.starts_expanding: list = []
+        self.ends_expanding: list = []
+        self.work = 0
+
+
+_REGEX_MAX_UNBOUNDED_PER_BRANCH = 2
+_REGEX_MAX_VARIABLE_PER_BRANCH = 4
+_REGEX_MAX_FINITE_REPEAT = 1000
+_REGEX_MAX_REPEAT_WORK = 4096
+
+
+def _regex_merge_descriptors(target: list, source: list) -> None:
+    for descriptor in source:
+        if descriptor not in target:
+            target.append(descriptor)
+
+
+def _regex_analyze_sequence(items):
+    if _regex_parser is None:
+        return None
+    summaries = []
+    for node in items:
+        summary = _regex_analyze_node(node)
+        if summary is None:
+            return None
+        summaries.append(summary)
+    out = _RegexNodeSummary()
+    out.nullable = all(summary.nullable for summary in summaries)
+    prefix_nullable = True
+    for summary in summaries:
+        if not prefix_nullable:
+            break
+        _regex_merge_descriptors(out.first, summary.first)
+        if not summary.nullable:
+            prefix_nullable = False
+    suffix_nullable = True
+    for summary in reversed(summaries):
+        if not suffix_nullable:
+            break
+        _regex_merge_descriptors(out.last, summary.last)
+        if not summary.nullable:
+            suffix_nullable = False
+    prefix_nullable = True
+    for summary in summaries:
+        if not prefix_nullable:
+            break
+        _regex_merge_descriptors(out.starts_expanding, summary.starts_expanding)
+        if not summary.nullable:
+            prefix_nullable = False
+    suffix_nullable = True
+    for summary in reversed(summaries):
+        if not suffix_nullable:
+            break
+        _regex_merge_descriptors(out.ends_expanding, summary.ends_expanding)
+        if not summary.nullable:
+            suffix_nullable = False
+    previous_ending: list = []
+    for summary in summaries:
+        if (
+            previous_ending
+            and summary.starts_expanding
+            and _regex_first_overlap(previous_ending, summary.starts_expanding)
+        ):
+            return None
+        if summary.nullable:
+            _regex_merge_descriptors(previous_ending, summary.ends_expanding)
+        else:
+            previous_ending = list(summary.ends_expanding)
+        out.unbounded += summary.unbounded
+        out.variable += summary.variable
+        out.work += summary.work
+        if summary.ambiguous_branch:
+            out.ambiguous_branch = True
+        if (
+            out.unbounded > _REGEX_MAX_UNBOUNDED_PER_BRANCH
+            or out.variable > _REGEX_MAX_VARIABLE_PER_BRANCH
+            or out.work > _REGEX_MAX_REPEAT_WORK
+        ):
+            return None
+    return out
+
+
+def _regex_analyze_node(node):
+    if _regex_parser is None:
+        return None
+    try:
+        op, arg = node
+        name = str(op)
+        if name in (
+            "MAX_REPEAT",
+            "MIN_REPEAT",
+            "POSSESSIVE_REPEAT",
+            "MAX_REPEAT_ONE",
+            "MIN_REPEAT_ONE",
+            "POSSESSIVE_REPEAT_ONE",
+        ):
+            min_count, max_count, body = arg
+            body_summary = _regex_analyze_sequence(body)
+            if body_summary is None:
+                return None
+            max_repeat = _regex_parser.MAXREPEAT
+            unbounded = max_count == max_repeat
+            try:
+                min_count_int = int(min_count)
+            except (TypeError, ValueError):
+                return None
+            if unbounded:
+                max_count_int = None
             else:
-                atom = ("chars", frozenset({ch.casefold()}))
-            i += 1
-
-        if atom is None:
-            continue
-        expanding = False
-        if i < n and pattern[i] in "*+?":
-            q = pattern[i]
-            i += 1
-            if i < n and pattern[i] == "?":
-                i += 1
-            expanding = q in "*+"
-        elif i < n and pattern[i] == "{":
-            match = _REGEX_QUANT_RE.match(pattern, i)
-            if match:
-                low, comma, high = match.groups()
-                if comma:
-                    if high == "":
-                        expanding = True
-                    else:
-                        try:
-                            expanding = int(high) > 1
-                        except ValueError:
-                            pass
-                else:
-                    try:
-                        expanding = int(low or "0") > 1
-                    except ValueError:
-                        pass
-                i = match.end()
-                if i < n and pattern[i] == "?":
-                    i += 1
-        if expanding:
-            if prev is not None and _regex_descriptors_overlap(prev, atom):
-                return True
-            prev = atom
-        else:
-            prev = None
-    return False
+                try:
+                    max_count_int = int(max_count)
+                except (TypeError, ValueError):
+                    return None
+                if max_count_int > _REGEX_MAX_FINITE_REPEAT:
+                    return None
+            if max_count_int == 0:
+                out = _RegexNodeSummary()
+                out.nullable = True
+                return out
+            repeated = unbounded or (
+                max_count_int is not None and max_count_int > 1
+            )
+            if repeated:
+                # A repeated body may not itself contain an ambiguous
+                # alternation or (when unbounded) an unbounded/variable
+                # quantifier.  Repeated nullable bodies such as ``(a?){30}``
+                # have exponentially many empty-vs-consuming splits, and a
+                # finite repeat of a variable body is only safe when its
+                # iteration boundaries are anchored by non-overlapping
+                # characters (for example repeated ``\.\d+`` segments).
+                if body_summary.ambiguous_branch or body_summary.nullable:
+                    return None
+                if unbounded:
+                    if body_summary.unbounded or body_summary.variable:
+                        return None
+                elif body_summary.unbounded or body_summary.variable:
+                    if (
+                        _regex_first_overlap(
+                            body_summary.ends_expanding, body_summary.first
+                        )
+                        or _regex_first_overlap(
+                            body_summary.last, body_summary.starts_expanding
+                        )
+                    ):
+                        return None
+                if body_summary.work > _REGEX_MAX_REPEAT_WORK:
+                    return None
+            out = _RegexNodeSummary()
+            out.nullable = min_count_int == 0 or body_summary.nullable
+            out.first = list(body_summary.first)
+            out.last = list(body_summary.last)
+            out.unbounded = body_summary.unbounded + (1 if unbounded else 0)
+            variable_repeat = unbounded or (
+                max_count_int is not None and min_count_int != max_count_int
+            )
+            adds_variable = 1 if variable_repeat else 0
+            # A single optional wrapper around an already-variable body does
+            # not add another independent variable quantifier to the budget.
+            if (
+                not unbounded
+                and max_count_int == 1
+                and min_count_int == 0
+                and body_summary.variable > 0
+            ):
+                adds_variable = 0
+            out.variable = body_summary.variable + adds_variable
+            out.ambiguous_branch = body_summary.ambiguous_branch
+            if variable_repeat:
+                out.starts_expanding = list(body_summary.first)
+                _regex_merge_descriptors(
+                    out.starts_expanding, body_summary.starts_expanding
+                )
+                out.ends_expanding = list(body_summary.last)
+                _regex_merge_descriptors(
+                    out.ends_expanding, body_summary.ends_expanding
+                )
+            else:
+                out.starts_expanding = list(body_summary.starts_expanding)
+                out.ends_expanding = list(body_summary.ends_expanding)
+            if unbounded:
+                out.work = body_summary.work
+            elif max_count_int is None or max_count_int <= 0:
+                out.work = 0
+            elif max_count_int == 1:
+                out.work = body_summary.work
+            else:
+                out.work = max(body_summary.work, 1) * max_count_int
+            if (
+                out.unbounded > _REGEX_MAX_UNBOUNDED_PER_BRANCH
+                or out.variable > _REGEX_MAX_VARIABLE_PER_BRANCH
+                or out.work > _REGEX_MAX_REPEAT_WORK
+            ):
+                return None
+            return out
+        if name == "SUBPATTERN":
+            _group, _add_flags, _del_flags, body = arg
+            return _regex_analyze_sequence(body)
+        if name == "ATOMIC_GROUP":
+            return _regex_analyze_sequence(arg)
+        if name == "BRANCH":
+            _prefix, alternatives = arg
+            alt_summaries = []
+            for alternative in alternatives:
+                alt_summary = _regex_analyze_sequence(alternative)
+                if alt_summary is None:
+                    return None
+                alt_summaries.append(alt_summary)
+            out = _RegexNodeSummary()
+            out.nullable = any(s.nullable for s in alt_summaries)
+            for summary in alt_summaries:
+                _regex_merge_descriptors(out.first, summary.first)
+                _regex_merge_descriptors(out.last, summary.last)
+                _regex_merge_descriptors(
+                    out.starts_expanding, summary.starts_expanding
+                )
+                _regex_merge_descriptors(
+                    out.ends_expanding, summary.ends_expanding
+                )
+            out.unbounded = max(
+                (s.unbounded for s in alt_summaries), default=0
+            )
+            out.variable = max(
+                (s.variable for s in alt_summaries), default=0
+            )
+            out.work = max((s.work for s in alt_summaries), default=0)
+            out.ambiguous_branch = any(
+                s.ambiguous_branch for s in alt_summaries
+            )
+            if len(alt_summaries) > 1:
+                if any(s.nullable for s in alt_summaries):
+                    out.ambiguous_branch = True
+                for idx, left in enumerate(alt_summaries):
+                    for right in alt_summaries[idx + 1 :]:
+                        if _regex_first_overlap(left.first, right.first):
+                            out.ambiguous_branch = True
+                            break
+                    if out.ambiguous_branch:
+                        break
+            if (
+                out.unbounded > _REGEX_MAX_UNBOUNDED_PER_BRANCH
+                or out.variable > _REGEX_MAX_VARIABLE_PER_BRANCH
+                or out.work > _REGEX_MAX_REPEAT_WORK
+            ):
+                return None
+            return out
+        if name == "LITERAL":
+            out = _RegexNodeSummary()
+            descriptor = ("chars", frozenset({chr(int(arg)).casefold()}))
+            out.first = [descriptor]
+            out.last = [descriptor]
+            return out
+        if name == "NOT_LITERAL":
+            out = _RegexNodeSummary()
+            out.first = [("any",)]
+            out.last = [("any",)]
+            return out
+        if name == "IN":
+            out = _RegexNodeSummary()
+            descriptors = _regex_in_descriptors(arg)
+            out.first = list(descriptors)
+            out.last = list(descriptors)
+            return out
+        if name == "ANY":
+            out = _RegexNodeSummary()
+            out.first = [("any",)]
+            out.last = [("any",)]
+            return out
+        if name == "CATEGORY":
+            out = _RegexNodeSummary()
+            descriptors = _regex_category_descriptors(arg)
+            out.first = list(descriptors)
+            out.last = list(descriptors)
+            return out
+        if name == "AT":
+            out = _RegexNodeSummary()
+            out.nullable = True
+            return out
+        # Lookarounds/backrefs/conditionals and any unknown opcode fail closed.
+        return None
+    except Exception:
+        return None
 
 
 def _regex_pattern_safe(pattern: str) -> bool:
     """Reject patterns that can crash Python's backtracking regex engine."""
     if not pattern or len(pattern) > _REGEX_MAX_PATTERN or "\x00" in pattern:
         return False
+    if _regex_parser is None:
+        return False
     if _REGEX_UNSUPPORTED_RE.search(pattern):
         return False
-    # Repeated quantified/ambiguous groups and chained overlapping unbounded
-    # quantifiers are the classic catastrophic backtracking shapes.
-    if _regex_unsafe_repetition(pattern) or _regex_chain_repetition(pattern):
+    try:
+        parsed = _regex_parser.parse(pattern, 0)
+    except Exception:
+        # Malformed/unterminated classes, comments, bad escapes, excessive
+        # repetition bounds and non-Python (RE2-only) syntax fail closed.
         return False
-    return True
+    try:
+        return _regex_analyze_sequence(parsed) is not None
+    except Exception:
+        return False
 
 
 @functools.lru_cache(maxsize=512)
@@ -1083,6 +1368,17 @@ def _text_equal(left: object, right: object, sensitive: bool = False) -> bool:
     return _casefold_equal(left, right)
 
 
+def _canonical_ip_text(value: object) -> str:
+    raw = _strip_brackets(str(value).strip())
+    try:
+        address = ipaddress.ip_address(raw)
+    except ValueError:
+        return raw
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
+    return str(address)
+
+
 def _normalize_ip_text(value: object) -> str:
     raw = _strip_brackets(str(value).strip())
     try:
@@ -1092,6 +1388,16 @@ def _normalize_ip_text(value: object) -> str:
     if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
         address = address.ipv4_mapped
     return str(address)
+
+
+def _host_match_text(value: object, sensitive: bool = False) -> str:
+    """Normalize a host for matching, preserving case when sensitive."""
+    text = str(value or "").strip().rstrip(".")
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1]
+    if not sensitive:
+        text = text.lower()
+    return text
 
 
 def _network_matches(data: object, value: str) -> bool | None:
@@ -1192,14 +1498,23 @@ def rule_matches_fields(rule, fields: Mapping[str, object]) -> bool | None:
         if operand == OPERAND_DEST_IP:
             return match_ip(normalized_ip_field("dst_ip"), op)
         if operand == OPERAND_DEST_HOST:
-            value = normalize_domain(str(fields.get("dst_host") or ""))
+            sensitive = sensitive_of(op)
+            if op.type == RULE_TYPE_NETWORK:
+                value = normalize_domain(str(fields.get("dst_host") or ""))
+                if not value:
+                    return None
+                return _network_matches(op.data, value)
+            if op.type == RULE_TYPE_REGEXP:
+                value = _host_match_text(fields.get("dst_host"), sensitive)
+                if not value:
+                    return None
+                return _regex_search(op.data, value, sensitive)
+            value = _host_match_text(fields.get("dst_host"), sensitive)
             if not value:
                 return None
-            if op.type == RULE_TYPE_REGEXP:
-                return _regex_search(op.data, value, sensitive_of(op))
-            if op.type == RULE_TYPE_NETWORK:
-                return _network_matches(op.data, value)
-            return _text_equal(value, normalize_domain(str(op.data)), sensitive_of(op))
+            return _text_equal(
+                value, _host_match_text(op.data, sensitive), sensitive
+            )
         if operand == OPERAND_DEST_PORT:
             return match_port(fields.get("dst_port"), op)
         if operand == OPERAND_PROTOCOL:
@@ -1360,8 +1675,11 @@ def endpoint_protocol(
     checking the source address so live field matching stays consistent.
     """
     proto = str(raw_protocol or "").strip().lower()
-    dst = _strip_brackets(str(dst_ip or ""))
-    src = _strip_brackets(str(src_ip or ""))
+    # Canonicalize IPv4-mapped IPv6 addresses (::ffff:192.0.2.1) to their
+    # IPv4 form before choosing the token, so rule building (which stores the
+    # canonical IPv4 destination) and connection_fields() agree on tcp/udp.
+    dst = _canonical_ip_text(str(dst_ip or ""))
+    src = _canonical_ip_text(str(src_ip or ""))
     if proto in ("tcp", "udp") and (
         ":" in dst or (not dst and ":" in src)
     ):
@@ -1398,7 +1716,7 @@ def build_rule(
 
     app_op, app_ident = _app_operator(connection)
     dst_host = normalize_domain(getattr(connection, "dst_host", "") or "")
-    dst_ip = _strip_brackets(getattr(connection, "dst_ip", "") or "")
+    dst_ip = _canonical_ip_text(getattr(connection, "dst_ip", "") or "")
     protocol = endpoint_protocol(
         getattr(connection, "protocol", "") or "", dst_ip
     )
@@ -1416,11 +1734,16 @@ def build_rule(
     elif scope == SCOPE_DOMAIN:
         if not dst_host:
             raise ValueError("Domain scope requires a host name for this connection")
-        domain = base_domain(dst_host)
-        if _is_shared_hosting_suffix(domain) or _is_public_suffix(domain):
+        domain, confident = _base_domain_with_confidence(dst_host)
+        if (
+            not confident
+            or _is_shared_hosting_suffix(domain)
+            or _is_public_suffix(domain)
+        ):
             # Never wildcard a shared-hosting suffix (github.io,
-            # s3.amazonaws.com) or a public suffix (co.uk, com): that would
-            # grant every unrelated tenant/site under it instead of one site.
+            # s3.amazonaws.com), a public suffix (co.uk, com), or an
+            # uncertain unrecognized ccTLD second-level suffix: that would
+            # grant unrelated tenants/sites instead of one site.
             operator = _make_list([app_op, _make_simple(OPERAND_DEST_HOST, dst_host)])
             primary = dst_host
         else:

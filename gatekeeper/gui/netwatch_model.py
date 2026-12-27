@@ -7,6 +7,7 @@ worker threads; the Qt GUI only ever receives immutable snapshots via a signal.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import socket
 import threading
@@ -111,6 +112,7 @@ class DestinationResolver:
 
     def __init__(self, enabled: bool = True, whois_timeout: float = 6.0):
         self.enabled = bool(enabled)
+        self._lookups_enabled = True
         try:
             self.enricher = netcommon.Enricher(
                 enabled=self.enabled, timeout=whois_timeout
@@ -124,7 +126,52 @@ class DestinationResolver:
             LOG.exception("PTR cache unavailable; continuing without reverse DNS")
             self.ptr = None
 
+    @property
+    def lookups_enabled(self) -> bool:
+        return bool(self.enabled and self._lookups_enabled)
+
+    def set_lookups_enabled(self, enabled: bool) -> None:
+        """Privacy/mask hook: when False, stop new WHOIS/PTR lookups/cache writes."""
+        self._lookups_enabled = bool(enabled)
+        enricher = getattr(self, "enricher", None)
+        if enricher is not None and hasattr(enricher, "set_lookups_enabled"):
+            try:
+                enricher.set_lookups_enabled(self._lookups_enabled)
+            except Exception:
+                pass
+        ptr = getattr(self, "ptr", None)
+        if ptr is not None and hasattr(ptr, "set_lookups_enabled"):
+            try:
+                ptr.set_lookups_enabled(self._lookups_enabled)
+            except Exception:
+                pass
+
+    def set_mask(self, mask: bool) -> None:
+        """Convenience privacy-mask hook: mask True disables lookups."""
+        self.set_lookups_enabled(not bool(mask))
+
+    def flush(self) -> bool:
+        """Persist any dirty WHOIS/PTR caches immediately (if lookups enabled)."""
+        saved = False
+        for resolver in (
+            getattr(self, "enricher", None),
+            getattr(self, "ptr", None),
+        ):
+            if resolver is None or not hasattr(resolver, "flush"):
+                continue
+            try:
+                if resolver.flush():
+                    saved = True
+            except Exception:
+                pass
+        return saved
+
+    def save_now(self) -> bool:
+        return self.flush()
+
     def prefetch(self, hosts: Iterable[str]) -> None:
+        if not self.lookups_enabled:
+            return
         for host in hosts:
             if host:
                 self.lookup(host)
@@ -147,6 +194,7 @@ class DestinationResolver:
             "unknown": "Unknown destination",
             "name": raw_host,
             "private": "Local network / tether",
+            "shared": "Shared / CGNAT network (tether/VPN)",
             "link-local": "Local network (phone/LAN)",
             "multicast": "Local network",
             "reserved": "Reserved address",
@@ -158,6 +206,19 @@ class DestinationResolver:
                 category=str(cat),
                 category_label=label,
                 plain=plain,
+            )
+        if not self.lookups_enabled:
+            # Privacy mask/lookup disable: return unknown locally without
+            # touching the caches or enqueueing any WHOIS/PTR work.
+            return DestinationInfo(
+                host=raw_host,
+                category="public",
+                category_label="",
+                ptr_state="disabled",
+                ptr_text="",
+                whois_state="disabled",
+                whois_raw="",
+                plain="Unknown destination",
             )
         # Public IP: WHOIS and PTR lookups are queued in background workers.
         whois_state, whois_raw = self.enricher.lookup(raw_host)
@@ -319,9 +380,12 @@ def _extract_proc(conn, proc_details_for_label=None, parse_proc_label_pids=None)
         except Exception:
             pass
     if pid is None:
-        match = _PROC_PID_RE.search(label)
-        if match:
-            comm, pid = match.group(1), int(match.group(2))
+        try:
+            pairs = netcommon.parse_proc_label_pids(label)
+            if pairs:
+                comm, pid = pairs[0]
+        except Exception:
+            pass
     details = None
     if pid is not None and proc_details_for_label is not None:
         try:
@@ -369,15 +433,12 @@ def _merge_reciprocal_loopback_rows(rows: list[ConnectionView]) -> list[Connecti
                 and netcommon.is_loopback_host(row.remote_host)
             ):
                 continue
-            local = (
-                netcommon.normalize_host(str(row.local_host or "")).lower(),
-                int(row.local_port),
+            pair_key = netcommon.loopback_pair_key(
+                str(row.local_host or ""),
+                row.local_port,
+                str(row.remote_host or ""),
+                row.remote_port,
             )
-            remote = (
-                netcommon.normalize_host(str(row.remote_host or "")).lower(),
-                int(row.remote_port),
-            )
-            pair_key = (local, remote) if local <= remote else (remote, local)
         except Exception:
             continue
         groups.setdefault(pair_key, []).append(index)
@@ -404,8 +465,36 @@ def _merge_reciprocal_loopback_rows(rows: list[ConnectionView]) -> list[Connecti
     return [row for idx, row in enumerate(rows) if idx not in drop]
 
 
+def _tracking_key(display_key: tuple) -> tuple:
+    """State-independent key used for first_seen/rate continuity.
+
+    ``display_key`` is ``(proto, state, local_host, local_port, remote_host,
+    remote_port, proc_label, [socket id])``; TCP state transitions change the
+    display key but should not reset connection history or traffic rates.
+    """
+    if isinstance(display_key, tuple) and len(display_key) >= 2:
+        return display_key[:1] + display_key[2:]
+    return display_key
+
+
+@dataclass
+class _RunState:
+    """Mutable tracking state owned by one worker run generation."""
+
+    meter: object
+    known: dict
+    byte_samples: dict
+    last_activity: float
+    osn_status: str | None = None
+    osn_status_at: float = 0.0
+    tracking_known: dict = field(default_factory=dict)
+    tracking_bytes: dict = field(default_factory=dict)
+
+
 class NetwatchWorker:
     """Polls live sockets in a background thread and emits Snapshot objects."""
+
+    OSN_STATUS_TTL = 2.0
 
     def __init__(
         self,
@@ -415,39 +504,112 @@ class NetwatchWorker:
         whois_timeout: float = 6.0,
     ):
         self.on_snapshot = on_snapshot
-        self.interval = max(0.25, float(interval))
+        try:
+            interval_f = float(interval)
+        except (TypeError, ValueError):
+            interval_f = 1.0
+        if not math.isfinite(interval_f):
+            interval_f = 1.0
+        self.interval = max(0.25, min(interval_f, 3600.0))
         self.resolver = DestinationResolver(enabled=whois_enabled, whois_timeout=whois_timeout)
         self.meter = netcommon.Meter(None)
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._wake = threading.Event()
+        self._lifecycle_lock = threading.RLock()
+        self._generation = 0
         self._known: dict[tuple, float] = {}
         # key -> (bytes_sent, bytes_received, timestamp) from the last sample,
         # used to compute live per-connection TX/RX speeds.
         self._byte_samples: dict[tuple, tuple[int, int, float]] = {}
+        # State-independent maps keep first_seen and rates continuous across
+        # TCP state transitions while display keys retain the state field.
+        self._tracking_known: dict[tuple, float] = {}
+        self._tracking_bytes: dict[tuple, tuple[int, int, float]] = {}
         self._last_activity = time.time()
         self._latest: Snapshot | None = None
         self._lock = threading.Lock()
+        self._osn_status: str | None = None
+        self._osn_status_at = 0.0
 
     # -- lifecycle ---------------------------------------------------------
 
+    def set_lookups_enabled(self, enabled: bool) -> None:
+        """Privacy/mask hook for controller/UI: stop new WHOIS/PTR lookups."""
+        self.resolver.set_lookups_enabled(enabled)
+
+    def set_mask(self, mask: bool) -> None:
+        """Convenience privacy-mask hook: mask True disables lookups."""
+        self.resolver.set_lookups_enabled(not bool(mask))
+
+    def flush(self) -> bool:
+        """Persist dirty WHOIS/PTR caches immediately (respects mask gate)."""
+        try:
+            return bool(self.resolver.flush())
+        except Exception:
+            return False
+
+    def save_now(self) -> bool:
+        return self.flush()
+
     def start(self) -> None:
-        if self._thread and self._thread.is_alive():
-            return
-        self._stop.clear()
-        self._thread = threading.Thread(
-            target=self._run, name="gatekeeper-netwatch", daemon=True
-        )
-        self._thread.start()
+        with self._lifecycle_lock:
+            if (
+                self._thread is not None
+                and self._thread.is_alive()
+                and not self._stop.is_set()
+            ):
+                return
+            # Use fresh events and a fresh run generation/state per run so a
+            # slow stopping thread observes its own stop signal, cannot mutate
+            # the new run's tracking data, and cannot publish a stale snapshot.
+            self._generation += 1
+            token = self._generation
+            self._stop = threading.Event()
+            self._wake = threading.Event()
+            state = _RunState(
+                meter=netcommon.Meter(None),
+                known={},
+                byte_samples={},
+                last_activity=time.time(),
+            )
+            thread = threading.Thread(
+                target=self._run,
+                args=(self._stop, self._wake, token, state),
+                name="gatekeeper-netwatch",
+                daemon=True,
+            )
+            self._thread = thread
+            thread.start()
 
     def stop(self, timeout: float = 1.5) -> None:
-        self._stop.set()
-        self._wake.set()
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=timeout)
+        with self._lifecycle_lock:
+            stop_event = self._stop
+            wake_event = self._wake
+            thread = self._thread
+            stop_event.set()
+            wake_event.set()
+            # Invalidate the current run's token immediately even if its
+            # thread is still blocked in a sampling call.
+            self._generation += 1
+        if (
+            thread is not None
+            and thread.is_alive()
+            and thread is not threading.current_thread()
+        ):
+            try:
+                thread.join(timeout=max(0.0, float(timeout)))
+            except Exception:
+                pass
+        self.flush()
+        with self._lifecycle_lock:
+            if self._thread is thread and (thread is None or not thread.is_alive()):
+                self._thread = None
 
     def request_refresh(self) -> None:
-        self._wake.set()
+        with self._lifecycle_lock:
+            wake_event = self._wake
+        wake_event.set()
 
     @property
     def latest(self) -> Snapshot | None:
@@ -456,36 +618,136 @@ class NetwatchWorker:
 
     # -- sampling ----------------------------------------------------------
 
-    def _run(self) -> None:
-        try:
-            self.meter.sample()
-        except Exception:
-            pass
-        while not self._stop.is_set():
+    def _token_current(self, token: int | None) -> bool:
+        if token is None:
+            return True
+        with self._lifecycle_lock:
+            return token == self._generation
+
+    def _publish_snapshot(
+        self, token: int, state: _RunState, snap: Snapshot
+    ) -> bool:
+        # Hold the lifecycle lock across the generation check, commit and
+        # callback so a stale run cannot overwrite newer state or emit a stale
+        # snapshot after stop()/start().  RLock allows a callback to call
+        # request_refresh()/stop() safely.
+        with self._lifecycle_lock:
+            if token != self._generation:
+                return False
+            self.meter = state.meter
+            self._known = state.known
+            self._byte_samples = state.byte_samples
+            self._tracking_known = state.tracking_known
+            self._tracking_bytes = state.tracking_bytes
+            self._last_activity = state.last_activity
+            self._osn_status = state.osn_status
+            self._osn_status_at = state.osn_status_at
+            with self._lock:
+                self._latest = snap
+            try:
+                self.on_snapshot(snap)
+            except Exception:
+                LOG.exception("snapshot callback failed")
+            return True
+
+    def _run(
+        self,
+        stop_event: threading.Event | None = None,
+        wake_event: threading.Event | None = None,
+        run_token: int | None = None,
+        run_state: _RunState | None = None,
+    ) -> None:
+        stop_event = stop_event or self._stop
+        wake_event = wake_event or self._wake
+        while not stop_event.is_set():
+            if run_token is not None and not self._token_current(run_token):
+                break
+            # Clear before sampling/waiting: a refresh requested while we are
+            # sampling (or just before waiting) stays set and wakes the wait
+            # immediately instead of being cleared after wait().
+            wake_event.clear()
             started = time.monotonic()
             try:
-                self.meter.sample()
+                if run_state is not None:
+                    run_state.meter.sample()
+                else:
+                    self.meter.sample()
+                if stop_event.is_set() or (
+                    run_token is not None and not self._token_current(run_token)
+                ):
+                    break
                 groups = netcommon.group_connections(netcommon.load_conns())
-                snap = self._build_snapshot(groups)
-                with self._lock:
-                    self._latest = snap
-                try:
-                    self.on_snapshot(snap)
-                except Exception:
-                    LOG.exception("snapshot callback failed")
+                if stop_event.is_set() or (
+                    run_token is not None and not self._token_current(run_token)
+                ):
+                    break
+                if run_state is not None:
+                    snap = self._build_snapshot(groups, state=run_state)
+                    if not self._publish_snapshot(run_token, run_state, snap):
+                        break
+                else:
+                    snap = self._build_snapshot(groups)
+                    with self._lock:
+                        self._latest = snap
+                    try:
+                        self.on_snapshot(snap)
+                    except Exception:
+                        LOG.exception("snapshot callback failed")
             except Exception:
                 LOG.exception("netwatch sampling failed")
             remaining = self.interval - (time.monotonic() - started)
-            if remaining < 0.2:
+            if not math.isfinite(remaining) or remaining < 0.2:
                 remaining = 0.2
-            self._wake.wait(remaining)
-            self._wake.clear()
+            try:
+                wake_event.wait(min(remaining, 3600.0))
+            except (OverflowError, ValueError):
+                wake_event.wait(1.0)
 
-    def _build_snapshot(self, groups: dict, now: float | None = None) -> Snapshot:
+    def _build_snapshot(
+        self,
+        groups: dict,
+        now: float | None = None,
+        state: _RunState | None = None,
+    ) -> Snapshot:
         now = time.time() if now is None else float(now)
+        known = state.known if state is not None else self._known
+        byte_samples = (
+            state.byte_samples if state is not None else self._byte_samples
+        )
+        tracking_known = (
+            state.tracking_known if state is not None else self._tracking_known
+        )
+        tracking_bytes = (
+            state.tracking_bytes if state is not None else self._tracking_bytes
+        )
+        last_activity = (
+            state.last_activity if state is not None else self._last_activity
+        )
+        meter = state.meter if state is not None else self.meter
         rows: list[ConnectionView] = []
         proc_fn = getattr(netcommon, "proc_details_for_label", None)
         pids_fn = getattr(netcommon, "parse_proc_label_pids", None)
+        proc_cache: dict[str, tuple] = {}
+        app_cache: dict[tuple[str, str], AppInfo] = {}
+        seen_keys: dict[tuple, int] = {}
+
+        monotonic_now = time.monotonic()
+        if state is not None:
+            if (
+                state.osn_status is None
+                or monotonic_now - state.osn_status_at >= self.OSN_STATUS_TTL
+            ):
+                state.osn_status = netcommon.opensnitch_status()
+                state.osn_status_at = monotonic_now
+            osn_status = state.osn_status
+        else:
+            if (
+                self._osn_status is None
+                or monotonic_now - self._osn_status_at >= self.OSN_STATUS_TTL
+            ):
+                self._osn_status = netcommon.opensnitch_status()
+                self._osn_status_at = monotonic_now
+            osn_status = self._osn_status
 
         sections = [
             ("outbound", groups.get("outbound", [])),
@@ -495,11 +757,24 @@ class NetwatchWorker:
         ]
         for category, conns in sections:
             for conn in conns:
-                key = netcommon.conn_key(conn)
-                if key not in self._known:
-                    self._known[key] = now
-                first = self._known[key]
-                pid, comm, exe, command, user, uid = _extract_proc(conn, proc_fn, pids_fn)
+                base_key = netcommon.conn_key(conn)
+                occurrence = seen_keys.get(base_key, 0)
+                seen_keys[base_key] = occurrence + 1
+                # Deterministic per-snapshot tie-break if even fd/inode are
+                # unavailable for duplicate 5-tuples (e.g. SO_REUSEPORT).
+                key = base_key if occurrence == 0 else base_key + (f"dup:{occurrence}",)
+                track_key = _tracking_key(key)
+                if track_key not in tracking_known:
+                    tracking_known[track_key] = now
+                first = tracking_known[track_key]
+                if key not in known:
+                    known[key] = first
+                label = getattr(conn, "proc_label", "") or "?"
+                cached_proc = proc_cache.get(label)
+                if cached_proc is None:
+                    cached_proc = _extract_proc(conn, proc_fn, pids_fn)
+                    proc_cache[label] = cached_proc
+                pid, comm, exe, command, user, uid = cached_proc
                 ident = exe or comm or "?"
                 if not exe:
                     # Without an executable path we cannot build an app rule.
@@ -513,21 +788,26 @@ class NetwatchWorker:
                         "",
                     )
                 else:
-                    try:
-                        info = app_info(ident, command.split() if command else ())
-                    except Exception:
-                        info = AppInfo(
-                            friendly_app_name(ident),
-                            "application-x-executable",
-                            "",
-                            exe,
-                        )
+                    app_key = (ident, command)
+                    info = app_cache.get(app_key)
+                    if info is None:
+                        try:
+                            info = app_info(ident, command.split() if command else ())
+                        except Exception:
+                            info = AppInfo(
+                                friendly_app_name(ident),
+                                "application-x-executable",
+                                "",
+                                exe,
+                            )
+                        app_cache[app_key] = info
                 direction, inbound, listening = _category_direction(category, conn)
                 service_label, purpose = netcommon.conn_service(conn)
                 host = netcommon.primary_host(conn)
                 if not listening and conn.remote.host not in ("*", "0.0.0.0", "[::]", "::"):
                     host = conn.remote.host
-                dest = self.resolver.lookup(host)
+                lookup_host = netcommon.canonical_ip(host) or host
+                dest = self.resolver.lookup(lookup_host)
                 if listening:
                     # For listeners the destination is local, while the
                     # service label is still interesting.
@@ -546,8 +826,8 @@ class NetwatchWorker:
                     remote_port = int(conn.remote.port)
                 except (TypeError, ValueError):
                     remote_port = 0
-                src_ip = netcommon.strip_ip_zone(conn.local.host)
-                dst_ip = netcommon.strip_ip_zone(conn.remote.host)
+                src_ip = netcommon.canonical_ip(conn.local.host)
+                dst_ip = netcommon.canonical_ip(conn.remote.host)
                 fields = {
                     "protocol": endpoint_protocol(conn.proto, dst_ip, src_ip),
                     "src_ip": src_ip,
@@ -568,24 +848,26 @@ class NetwatchWorker:
                 tx_bps = 0.0
                 rx_bps = 0.0
                 if bytes_sent is not None and bytes_received is not None:
-                    previous = self._byte_samples.get(key)
+                    previous = tracking_bytes.get(track_key)
                     if previous is not None:
                         prev_sent, prev_received, prev_time = previous
                         dt = now - prev_time
                         if dt > 0:
                             tx_bps = max(0, bytes_sent - prev_sent) * 8.0 / dt
                             rx_bps = max(0, bytes_received - prev_received) * 8.0 / dt
-                    self._byte_samples[key] = (bytes_sent, bytes_received, now)
+                    tracking_bytes[track_key] = (bytes_sent, bytes_received, now)
+                    byte_samples[key] = (bytes_sent, bytes_received, now)
                 else:
-                    self._byte_samples.pop(key, None)
+                    tracking_bytes.pop(track_key, None)
+                    byte_samples.pop(key, None)
                 rows.append(
                     ConnectionView(
                         key=key,
                         proto=str(conn.proto),
                         state=str(conn.state),
-                        local_host=netcommon.normalize_host(conn.local.host),
+                        local_host=src_ip,
                         local_port=local_port,
-                        remote_host=netcommon.normalize_host(conn.remote.host),
+                        remote_host=dst_ip,
                         remote_port=remote_port,
                         proc_label=str(conn.proc_label),
                         category=category,
@@ -634,14 +916,25 @@ class NetwatchWorker:
         rows = _merge_reciprocal_loopback_rows(rows)
 
         final_keys = {row.key for row in rows}
-        for key in list(self._known):
+        final_track_keys = {_tracking_key(key) for key in final_keys}
+        for key in list(known):
             if key not in final_keys:
-                del self._known[key]
-        for key in list(self._byte_samples):
+                del known[key]
+        for key in list(byte_samples):
             if key not in final_keys:
-                self._byte_samples.pop(key, None)
+                byte_samples.pop(key, None)
+        for key in list(tracking_known):
+            if key not in final_track_keys:
+                del tracking_known[key]
+        for key in list(tracking_bytes):
+            if key not in final_track_keys:
+                tracking_bytes.pop(key, None)
         if rows:
-            self._last_activity = now
+            last_activity = now
+        if state is not None:
+            state.last_activity = last_activity
+        else:
+            self._last_activity = last_activity
         rows.sort(
             key=lambda r: (
                 {"outbound": 0, "inbound": 1, "other": 2, "inbound_listen": 3}.get(r.category, 4),
@@ -653,14 +946,14 @@ class NetwatchWorker:
         return Snapshot(
             timestamp=now,
             hostname=socket.gethostname(),
-            ifaces=list(self.meter.ifaces),
-            rx_bps=self.meter.rx_bps,
-            tx_bps=self.meter.tx_bps,
-            rx_total=self.meter.rx_total,
-            tx_total=self.meter.tx_total,
-            osn_status=netcommon.opensnitch_status(),
+            ifaces=list(meter.ifaces),
+            rx_bps=meter.rx_bps,
+            tx_bps=meter.tx_bps,
+            rx_total=meter.rx_total,
+            tx_total=meter.tx_total,
+            osn_status=osn_status,
             connections=rows,
-            last_activity=self._last_activity,
+            last_activity=last_activity,
             pending_lookups=self.resolver.pending_count(),
         )
 

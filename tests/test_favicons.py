@@ -6,8 +6,10 @@ import os
 import sqlite3
 import sys
 import tempfile
+import threading
 import unittest
 from types import SimpleNamespace
+from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -80,6 +82,94 @@ def _make_chromium_db(base_dir: str, name: str = "Default") -> str:
     return base_dir
 
 
+def _make_modern_chromium_db(base_dir: str, name: str = "Default") -> str:
+    """Create a modern Chromium DB using favicon_bitmaps.image_data."""
+    profile = os.path.join(base_dir, name)
+    os.makedirs(profile, exist_ok=True)
+    db_path = os.path.join(profile, "Favicons")
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute("CREATE TABLE favicons (id INTEGER PRIMARY KEY, icon_type INTEGER)")
+        con.execute(
+            "CREATE TABLE favicon_bitmaps ("
+            "id INTEGER PRIMARY KEY, icon_id INTEGER, width INTEGER, "
+            "height INTEGER, image_data BLOB)"
+        )
+        con.execute("CREATE TABLE icon_mapping (page_url TEXT, icon_id INTEGER)")
+        con.execute("INSERT INTO favicons (id, icon_type) VALUES (1, 1)")
+        con.execute(
+            "INSERT INTO favicon_bitmaps (id, icon_id, width, height, image_data) "
+            "VALUES (1, 1, 32, 32, ?)",
+            (_png_bytes(32, "#1e88e5"),),
+        )
+        con.execute(
+            "INSERT INTO icon_mapping (page_url, icon_id) "
+            "VALUES ('https://modern.example.net/', 1)"
+        )
+        con.commit()
+    finally:
+        con.close()
+    return base_dir
+
+
+def _make_modern_chromium_db_without_size(
+    base_dir: str, name: str = "Default"
+) -> str:
+    """Modern Chromium DB whose favicon_bitmaps table has no width/height."""
+    profile = os.path.join(base_dir, name)
+    os.makedirs(profile, exist_ok=True)
+    db_path = os.path.join(profile, "Favicons")
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute("CREATE TABLE favicons (id INTEGER PRIMARY KEY, icon_type INTEGER)")
+        con.execute(
+            "CREATE TABLE favicon_bitmaps ("
+            "id INTEGER PRIMARY KEY, icon_id INTEGER, image_data BLOB)"
+        )
+        con.execute("CREATE TABLE icon_mapping (page_url TEXT, icon_id INTEGER)")
+        con.execute("INSERT INTO favicons (id, icon_type) VALUES (1, 1)")
+        con.execute(
+            "INSERT INTO favicon_bitmaps (id, icon_id, image_data) VALUES (1, 1, ?)",
+            (_png_bytes(32, "#8e24aa"),),
+        )
+        con.execute(
+            "INSERT INTO icon_mapping (page_url, icon_id) "
+            "VALUES ('https://modern-nosize.example.net/', 1)"
+        )
+        con.commit()
+    finally:
+        con.close()
+    return base_dir
+
+
+def _make_legacy_chromium_db_without_size(
+    base_dir: str, name: str = "Default"
+) -> str:
+    """Legacy Chromium DB whose favicons table has no width/height."""
+    profile = os.path.join(base_dir, name)
+    os.makedirs(profile, exist_ok=True)
+    db_path = os.path.join(profile, "Favicons")
+    con = sqlite3.connect(db_path)
+    try:
+        con.execute(
+            "CREATE TABLE favicons ("
+            "id INTEGER PRIMARY KEY, icon_type INTEGER, data BLOB)"
+        )
+        con.execute("CREATE TABLE icon_mapping (page_url TEXT, icon_id INTEGER)")
+        con.execute(
+            "INSERT INTO favicons (id, icon_type, data) VALUES (1, 1, ?)",
+            (_png_bytes(32, "#fb8c00"),),
+        )
+        con.execute(
+            "INSERT INTO icon_mapping (page_url, icon_id) "
+            "VALUES ('https://legacy-nosize.example.net/', 1)"
+        )
+        con.commit()
+    finally:
+        con.close()
+    return base_dir
+
+
 class FaviconTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -100,6 +190,175 @@ class FaviconTests(unittest.TestCase):
             self.assertIsNotNone(lib.icon_bytes_for_host("chromed.example.net"))
             self.assertIsNone(lib.icon_bytes_for_host("missing.invalid"))
             self.assertGreaterEqual(lib.host_count(), 3)
+
+    def test_library_reads_modern_chromium_favicon_bitmaps_schema(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cr = _make_modern_chromium_db(os.path.join(tmp, "cr-modern"))
+            lib = favicons.FaviconLibrary(firefox_dirs=[], chromium_dirs=[cr])
+            lib.load_sync()
+            self.assertTrue(lib.loaded)
+            blob = lib.icon_bytes_for_host("modern.example.net")
+            self.assertIsNotNone(blob)
+            image = QImage()
+            self.assertTrue(image.loadFromData(blob))
+            self.assertEqual(image.pixelColor(16, 16).name(), "#1e88e5")
+            self.assertIsNone(lib.icon_bytes_for_host("missing.invalid"))
+
+    def test_library_reads_modern_chromium_without_width_height_columns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cr = _make_modern_chromium_db_without_size(
+                os.path.join(tmp, "cr-modern-nosize")
+            )
+            lib = favicons.FaviconLibrary(firefox_dirs=[], chromium_dirs=[cr])
+            lib.load_sync()
+            self.assertTrue(lib.loaded)
+            blob = lib.icon_bytes_for_host("modern-nosize.example.net")
+            self.assertIsNotNone(blob)
+            image = QImage()
+            self.assertTrue(image.loadFromData(blob))
+            self.assertEqual(image.pixelColor(16, 16).name(), "#8e24aa")
+
+    def test_library_reads_legacy_chromium_without_width_height_columns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cr = _make_legacy_chromium_db_without_size(
+                os.path.join(tmp, "cr-legacy-nosize")
+            )
+            lib = favicons.FaviconLibrary(firefox_dirs=[], chromium_dirs=[cr])
+            lib.load_sync()
+            self.assertTrue(lib.loaded)
+            blob = lib.icon_bytes_for_host("legacy-nosize.example.net")
+            self.assertIsNotNone(blob)
+            image = QImage()
+            self.assertTrue(image.loadFromData(blob))
+            self.assertEqual(image.pixelColor(16, 16).name(), "#fb8c00")
+
+    def test_icon_score_treats_missing_width_neutrally(self):
+        self.assertEqual(favicons._icon_score(0), favicons._icon_score(None))
+        self.assertLess(favicons._icon_score(0), favicons._icon_score(2000))
+        self.assertLess(favicons._icon_score(48), favicons._icon_score(0))
+
+    def test_store_icon_replaces_only_with_better_score_deterministically(self):
+        lib = favicons.FaviconLibrary(firefox_dirs=[], chromium_dirs=[])
+        hosts = {}
+        first = b"A" * 32
+        better = b"B" * 32
+        worse = b"C" * 32
+        tied = b"D" * 32
+        lib._store_icon(hosts, "www.example.com", 16, first)
+        self.assertEqual(hosts["www.example.com"], first)
+        self.assertEqual(hosts["example.com"], first)
+        lib._store_icon(hosts, "www.example.com", 48, better)
+        self.assertEqual(hosts["www.example.com"], better)
+        self.assertEqual(hosts["example.com"], better)
+        lib._store_icon(hosts, "www.example.com", 16, worse)
+        self.assertEqual(hosts["www.example.com"], better)
+        self.assertEqual(hosts["example.com"], better)
+        lib._store_icon(hosts, "www.example.com", 48, tied)
+        self.assertEqual(hosts["www.example.com"], better)
+        self.assertEqual(hosts["example.com"], better)
+        # Existing un-scored bytes are replaced by a good-width match.
+        seeded = {"plain.example.org": b"S" * 32}
+        lib._store_icon(seeded, "plain.example.org", 48, b"T" * 32)
+        self.assertEqual(seeded["plain.example.org"], b"T" * 32)
+        # Tiny/invalid payloads are ignored.
+        lib._store_icon(seeded, "short.example.org", 48, b"x")
+        self.assertNotIn("short.example.org", seeded)
+
+    def test_sql_errors_are_logged_at_debug(self):
+        class BadConnection:
+            def execute(self, sql, params=()):
+                if "sqlite_master" in sql:
+                    return [
+                        ("icon_mapping",),
+                        ("favicons",),
+                        ("favicon_bitmaps",),
+                    ]
+                if "table_info(favicons)" in sql:
+                    return [(0, "id"), (1, "icon_type")]
+                if "table_info(favicon_bitmaps)" in sql:
+                    return [(0, "icon_id"), (1, "image_data")]
+                raise sqlite3.OperationalError("synthetic query failure")
+
+            def close(self):
+                pass
+
+        lib = favicons.FaviconLibrary(firefox_dirs=[], chromium_dirs=[])
+        with mock.patch.object(
+            favicons, "_open_sqlite_ro", return_value=BadConnection()
+        ):
+            with self.assertLogs("gatekeeper.ui.favicons", level="DEBUG") as logs:
+                lib._read_chromium_db("/fake/Favicons", {})
+        self.assertTrue(any("query failed" in line for line in logs.output))
+
+    def test_provider_icon_names_are_well_formed_tuples(self):
+        keys = [provider.key for provider in favicons.PROVIDERS]
+        self.assertEqual(len(keys), len(set(keys)))
+        for provider in favicons.PROVIDERS:
+            with self.subTest(provider=provider.key):
+                self.assertIsInstance(provider.icon_names, tuple)
+                self.assertTrue(
+                    all(
+                        isinstance(name, str) and name.strip()
+                        for name in provider.icon_names
+                    )
+                )
+        self.assertEqual(
+            favicons.PROVIDER_BY_KEY["slack"].icon_names, ("slack",)
+        )
+        self.assertEqual(
+            favicons.PROVIDER_BY_KEY["duckduckgo"].icon_names,
+            ("duckduckgo",),
+        )
+        self.assertEqual(
+            favicons.PROVIDER_BY_KEY["archiveorg"].icon_names,
+            ("internet-archive",),
+        )
+        self.assertEqual(
+            favicons.PROVIDER_BY_KEY["tiktok"].icon_names, ("tiktok",)
+        )
+        # The provider lookup must query the full icon name, not iterate
+        # characters of a string.
+        finder = mock.Mock(return_value=None)
+        with mock.patch.object(
+            favicons.iconfiles, "find_icon_file", finder
+        ):
+            pm = favicons._provider_pixmap(
+                favicons.PROVIDER_BY_KEY["slack"], 24
+            )
+        self.assertFalse(pm.isNull())
+        self.assertEqual(finder.call_args_list, [mock.call("slack", 24)])
+
+    def test_loaded_callbacks_run_for_sync_background_and_late_registration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ff = _make_firefox_db(os.path.join(tmp, "ff"))
+            lib = favicons.FaviconLibrary(firefox_dirs=[ff], chromium_dirs=[])
+            calls = []
+            lib.add_loaded_callback(lambda: calls.append("sync"))
+            self.assertEqual(calls, [])
+            lib.load_sync()
+            self.assertEqual(calls, ["sync"])
+            lib.add_loaded_callback(lambda: calls.append("late"))
+            self.assertEqual(calls, ["sync", "late"])
+
+        lib = favicons.FaviconLibrary(firefox_dirs=[], chromium_dirs=[])
+        done = threading.Event()
+        calls = []
+        lib.add_loaded_callback(lambda: (calls.append("bg"), done.set()))
+        lib.start_background_load()
+        self.assertTrue(done.wait(3.0))
+        self.assertEqual(calls, ["bg"])
+
+    def test_app_info_decodes_bytes_process_path(self):
+        info = appinfo.app_info(b"/opt/gk-no-such-binary")
+        self.assertEqual(info.path, "/opt/gk-no-such-binary")
+        self.assertFalse(info.path.startswith("b'"))
+        info_args = appinfo.app_info(b"", [b"/opt/gk-no-such-binary", b"--flag"])
+        self.assertEqual(info_args.path, "/opt/gk-no-such-binary")
+        weird = appinfo.app_info(b"/opt/tool-\xff")
+        self.assertEqual(weird.path, "/opt/tool-\ufffd")
+        self.assertFalse(weird.path.startswith("b'"))
+        icon = appinfo.app_icon(b"/usr/bin/curl", [], 24)
+        self.assertFalse(icon.isNull())
 
     def test_destination_pixmap_prefers_cached_favicon_and_masks(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -215,6 +474,41 @@ class AppIconLookupTests(unittest.TestCase):
         self.assertTrue(oc.icon_name)
         icon = appinfo.app_icon("/home/someone/.local/bin/gh", [], 32)
         self.assertFalse(icon.isNull())
+
+    def test_app_info_handles_bytearray_and_memoryview_paths_and_args(self):
+        info = appinfo.app_info(bytearray(b"/opt/gk-no-such-binary"))
+        self.assertEqual(info.path, "/opt/gk-no-such-binary")
+        self.assertFalse(info.path.startswith("bytearray"))
+        info = appinfo.app_info(memoryview(b"/opt/tool-\xff"))
+        self.assertEqual(info.path, "/opt/tool-\ufffd")
+        self.assertFalse(info.path.startswith("b'"))
+
+        info = appinfo.app_info(
+            b"",
+            [b"/usr/bin/python3", bytearray(b"-m"), memoryview(b"pytest")],
+        )
+        self.assertEqual(info.path, "/usr/bin/python3")
+        self.assertEqual(info.name, "Python — pytest")
+        self.assertNotIn("b'", info.name)
+
+        nested = appinfo.app_info(
+            "",
+            [
+                memoryview(b"/usr/bin/java"),
+                (b"-jar", bytearray(b"/opt/private app.jar")),
+            ],
+        )
+        self.assertEqual(nested.path, "/usr/bin/java")
+        self.assertEqual(nested.name, "Java — private app.jar")
+        self.assertIn("/opt/private app.jar", nested.description)
+
+        for raw in (
+            bytearray(b"/usr/bin/python3 -m pytest"),
+            memoryview(b"/usr/bin/python3 -m pytest"),
+        ):
+            info = appinfo.app_info("", raw)
+            self.assertEqual(info.path, "/usr/bin/python3")
+            self.assertEqual(info.name, "Python — pytest")
 
     def test_icon_file_finder_uses_xdg_icon_tree(self):
         with tempfile.TemporaryDirectory() as tmp:

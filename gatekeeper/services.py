@@ -277,22 +277,39 @@ def _escape_domain(domain: str) -> str:
     return normalize_domain(domain).replace(".", r"\.")
 
 
-def _service_ports(service) -> tuple[int, ...]:
-    ports = getattr(service, "ports", ()) or ()
-    cleaned = []
-    for port in ports:
+def _clean_ports(ports) -> tuple[int, ...]:
+    """Return sorted, valid unique ports; ignore malformed entries."""
+    if ports is None or isinstance(ports, (str, bytes, bytearray)):
+        # Strings are iterables of characters, not port containers; treating
+        # "443" as three ports (4, 4, 3) silently produces a wrong rule.
+        return ()
+    try:
+        iterator = iter(ports)
+    except TypeError:
+        return ()
+    cleaned: set[int] = set()
+    for port in iterator:
+        if isinstance(port, bool):
+            continue
+        if isinstance(port, float):
+            if not port.is_integer():
+                continue
         try:
             value = int(port)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
-        if 0 < value <= 65535 and value not in cleaned:
-            cleaned.append(value)
+        if 0 < value <= 65535:
+            cleaned.add(value)
     return tuple(sorted(cleaned))
+
+
+def _service_ports(service) -> tuple[int, ...]:
+    return _clean_ports(getattr(service, "ports", ()) or ())
 
 
 def format_port_ranges(ports) -> str:
     """Compact human form of a port set: ``137–139, 445``."""
-    values = sorted({int(p) for p in ports if 0 < int(p) <= 65535})
+    values = list(_clean_ports(ports))
     parts: list[str] = []
     idx = 0
     while idx < len(values):
@@ -308,7 +325,7 @@ def format_port_ranges(ports) -> str:
 
 
 def ports_label(ports) -> str:
-    values = sorted({int(p) for p in ports if 0 < int(p) <= 65535})
+    values = list(_clean_ports(ports))
     if not values:
         return "port"
     return ("port " if len(values) == 1 else "ports ") + format_port_ranges(values)

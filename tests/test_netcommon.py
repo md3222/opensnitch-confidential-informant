@@ -54,7 +54,8 @@ class EndpointParsingTests(unittest.TestCase):
             "udp UNCONN 0 0 [fe80::1]%tetrd0:39496 [::]:* "
             'users:(("app",pid=7,fd=3))\n'
         )
-        conns = nc.parse_ss_output(text)
+        with mock.patch.object(nc, "_proc_entry_valid", return_value=True):
+            conns = nc.parse_ss_output(text)
         self.assertEqual(len(conns), 1)
         self.assertEqual(conns[0].local, nc.Endpoint("[fe80::1%tetrd0]", "39496"))
         self.assertEqual(conns[0].remote, nc.Endpoint("[::]", "*"))
@@ -248,19 +249,20 @@ class GroupingTests(unittest.TestCase):
 
     def test_proc_label_helpers(self):
         field = '("firefox-bin",pid=40165,fd=12) ("firefox-bin",pid=40166,fd=13) ("curl",pid=99,fd=4)'
-        self.assertEqual(
-            nc.parse_proc_label(field), "firefox-bin(40165)x2,curl(99)"
-        )
-        self.assertEqual(nc.parse_proc_label(""), nc.UNKNOWN_PROC)
-        # Repeated FDs for the same PID must collapse to one plain process.
-        repeated = (
-            '("python3",pid=123,fd=3) ("python3",pid=123,fd=4)'
-        )
-        self.assertEqual(nc.parse_proc_label(repeated), "python3(123)")
-        self.assertEqual(
-            nc.parse_proc_label_pids(nc.parse_proc_label(repeated)),
-            [("python3", 123)],
-        )
+        with mock.patch.object(nc, "_proc_entry_valid", return_value=True):
+            self.assertEqual(
+                nc.parse_proc_label(field), "firefox-bin(40165)x2,curl(99)"
+            )
+            self.assertEqual(nc.parse_proc_label(""), nc.UNKNOWN_PROC)
+            # Repeated FDs for the same PID must collapse to one plain process.
+            repeated = (
+                '("python3",pid=123,fd=3) ("python3",pid=123,fd=4)'
+            )
+            self.assertEqual(nc.parse_proc_label(repeated), "python3(123)")
+            self.assertEqual(
+                nc.parse_proc_label_pids(nc.parse_proc_label(repeated)),
+                [("python3", 123)],
+            )
         self.assertEqual(
             nc.parse_proc_label_pids("firefox-bin(40165),firefox-bin(40166)"),
             [("firefox-bin", 40165), ("firefox-bin", 40166)],
@@ -306,21 +308,27 @@ class SubprocessAndFallbackTests(unittest.TestCase):
             self.assertEqual(kwargs.get("encoding"), "utf-8")
             self.assertEqual(kwargs.get("errors"), "replace")
 
-        with mock.patch.object(nc.subprocess, "run") as run:
+        with mock.patch.object(
+            nc, "trusted_helper_path", return_value="/usr/bin/whois"
+        ), mock.patch.object(nc.subprocess, "run") as run:
             run.return_value = types.SimpleNamespace(returncode=0, stdout="")
             self.assertEqual(
                 nc.query_whois("8.8.8.8", 1.0),
                 (False, "whois no reply (blocked?)"),
             )
+            self.assertEqual(run.call_args.args[0][0], "/usr/bin/whois")
             kwargs = run.call_args.kwargs
             self.assertEqual(kwargs.get("encoding"), "utf-8")
             self.assertEqual(kwargs.get("errors"), "replace")
 
-        with mock.patch.object(nc.subprocess, "run") as run:
+        with mock.patch.object(
+            nc, "trusted_helper_path", return_value="/usr/bin/getent"
+        ), mock.patch.object(nc.subprocess, "run") as run:
             run.return_value = types.SimpleNamespace(
                 returncode=0, stdout="8.8.8.8 dns.google\n"
             )
             self.assertEqual(nc.query_ptr("8.8.8.8", 1.0), (True, "dns.google"))
+            self.assertEqual(run.call_args.args[0][0], "/usr/bin/getent")
             kwargs = run.call_args.kwargs
             self.assertEqual(kwargs.get("encoding"), "utf-8")
             self.assertEqual(kwargs.get("errors"), "replace")
@@ -460,7 +468,7 @@ class CacheHardeningTests(unittest.TestCase):
     def test_enricher_cache_deeply_nested_json_does_not_crash(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
             os.environ, {"XDG_CACHE_HOME": tmp}
-        ), mock.patch.object(nc.shutil, "which", return_value="/usr/bin/whois"):
+        ), mock.patch.object(nc, "trusted_helper_path", return_value="/usr/bin/whois"):
             cache_dir = os.path.join(tmp, "netwatch")
             os.makedirs(cache_dir)
             path = os.path.join(cache_dir, "whois.json")
@@ -473,7 +481,7 @@ class CacheHardeningTests(unittest.TestCase):
     def test_cache_rejects_overflowing_and_nonfinite_timestamps(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
             os.environ, {"XDG_CACHE_HOME": tmp}
-        ), mock.patch.object(nc.shutil, "which", return_value="/usr/bin/whois"):
+        ), mock.patch.object(nc, "trusted_helper_path", return_value="/usr/bin/whois"):
             cache_dir = os.path.join(tmp, "netwatch")
             os.makedirs(cache_dir)
             now = time.time()
@@ -529,7 +537,7 @@ class CacheHardeningTests(unittest.TestCase):
     def test_disabled_resolvers_skip_cache_load(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
             os.environ, {"XDG_CACHE_HOME": tmp}
-        ), mock.patch.object(nc.shutil, "which", return_value="/usr/bin/whois"):
+        ), mock.patch.object(nc, "trusted_helper_path", return_value="/usr/bin/whois"):
             cache_dir = os.path.join(tmp, "netwatch")
             os.makedirs(cache_dir)
             now = time.time()
@@ -800,21 +808,751 @@ class PtrResolverTests(unittest.TestCase):
             self.assertEqual(resolver.lookup("8.8.8.8"), ("ok", "ptr.example"))
 
     def test_query_ptr_parses_getent_and_timeout(self):
-        with mock.patch.object(nc.subprocess, "run") as run:
+        with mock.patch.object(
+            nc, "trusted_helper_path", return_value="/usr/bin/getent"
+        ), mock.patch.object(nc.subprocess, "run") as run:
             run.return_value = types.SimpleNamespace(
                 returncode=0, stdout="8.8.8.8 dns.google alias.example\n"
             )
             self.assertEqual(nc.query_ptr("8.8.8.8", 3.0), (True, "dns.google"))
             args, kwargs = run.call_args
-            self.assertEqual(args[0][:2], ["getent", "hosts"])
+            self.assertEqual(args[0][:2], ["/usr/bin/getent", "hosts"])
+            self.assertEqual(args[0][2], "8.8.8.8")
             self.assertEqual(kwargs["timeout"], 3.0)
 
-            run.side_effect = nc.subprocess.TimeoutExpired(["getent"], 3.0)
+            run.side_effect = nc.subprocess.TimeoutExpired(["/usr/bin/getent"], 3.0)
             self.assertEqual(nc.query_ptr("8.8.8.8", 3.0), (False, "PTR timed out/blocked"))
 
             run.side_effect = None
             run.return_value = types.SimpleNamespace(returncode=2, stdout="")
             self.assertEqual(nc.query_ptr("8.8.8.8", 3.0), (False, "no PTR record"))
+
+
+class TrustedHelperTests(unittest.TestCase):
+    def test_trusted_helper_path_validation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = os.path.join(tmp, "whois")
+            with open(helper, "w", encoding="utf-8") as fh:
+                fh.write("#!/bin/sh\n")
+            os.chmod(helper, 0o755)
+            real_stat = os.stat(helper)
+            with mock.patch.object(nc, "TRUSTED_HELPER_DIRS", (tmp,)):
+                # Non-root owner is rejected even if executable.
+                self.assertEqual(nc.trusted_helper_path("whois"), "")
+                root_ok = types.SimpleNamespace(st_mode=real_stat.st_mode, st_uid=0)
+                with mock.patch.object(nc.os, "stat", return_value=root_ok):
+                    self.assertEqual(nc.trusted_helper_path("whois"), helper)
+                for bad_mode in (
+                    real_stat.st_mode | 0o020,
+                    real_stat.st_mode | 0o002,
+                    0o100644,
+                    0o040755,
+                    stat.S_IFDIR | 0o755,
+                ):
+                    bad_st = types.SimpleNamespace(st_mode=bad_mode, st_uid=0)
+                    with mock.patch.object(nc.os, "stat", return_value=bad_st):
+                        with self.subTest(mode=oct(bad_mode)):
+                            self.assertEqual(nc.trusted_helper_path("whois"), "")
+                user_st = types.SimpleNamespace(
+                    st_mode=real_stat.st_mode, st_uid=1000
+                )
+                with mock.patch.object(nc.os, "stat", return_value=user_st):
+                    self.assertEqual(nc.trusted_helper_path("whois"), "")
+            self.assertEqual(nc.trusted_helper_path("../whois"), "")
+            self.assertEqual(nc.trusted_helper_path("/usr/bin/whois"), "")
+            self.assertEqual(nc.trusted_helper_path("whois/.."), "")
+            self.assertEqual(nc.trusted_helper_path(""), "")
+
+    def test_fake_path_binaries_are_not_returned_or_executed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("whois", "getent"):
+                path = os.path.join(tmp, name)
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write("#!/bin/sh\necho pwned\n")
+                os.chmod(path, 0o755)
+            user_st = types.SimpleNamespace(st_mode=stat.S_IFREG | 0o755, st_uid=12345)
+            with mock.patch.dict(
+                os.environ,
+                {"PATH": tmp + os.pathsep + os.environ.get("PATH", "")},
+            ), mock.patch.object(
+                nc, "TRUSTED_HELPER_DIRS", (tmp,)
+            ), mock.patch.object(
+                nc.os, "stat", return_value=user_st
+            ), mock.patch.object(
+                nc.subprocess, "run"
+            ) as run, mock.patch.object(
+                nc, "_query_ptr_socket", return_value=(False, "fallback")
+            ) as fallback:
+                self.assertEqual(nc.trusted_helper_path("whois"), "")
+                self.assertEqual(nc.trusted_helper_path("getent"), "")
+                self.assertEqual(
+                    nc.query_whois("8.8.8.8", 1.0), (False, "whois not installed")
+                )
+                self.assertEqual(nc.query_ptr("8.8.8.8", 1.0), (False, "fallback"))
+                run.assert_not_called()
+                fallback.assert_called_once()
+            self.assertFalse(os.path.exists(os.path.join(tmp, "pwned")))
+
+
+class ProcessParsingSecurityTests(unittest.TestCase):
+    def test_names_with_commas_parens_quotes_spaces_and_x2_suffix(self):
+        with mock.patch.object(nc, "_proc_entry_valid", return_value=True):
+            field = (
+                'users:(("a,b",pid=123,fd=4),("x(y)",pid=124,fd=5),'
+                '("we"ird",pid=125,fd=6))'
+            )
+            label = nc.parse_proc_label(field)
+            self.assertIn("a,b(123)", label)
+            self.assertIn("x(y)(124)", label)
+            self.assertIn('we"ird(125)', label)
+            pairs = nc.parse_proc_label_pids(label)
+            self.assertIn(("a,b", 123), pairs)
+            self.assertIn(("x(y)", 124), pairs)
+            self.assertIn(('we"ird', 125), pairs)
+            self.assertEqual(nc.proc_name("a,b(123)"), "a,b")
+
+            spaced = '("app", pid=123,   fd=7)   ("other",pid=124,fd=8)'
+            label2 = nc.parse_proc_label(spaced)
+            self.assertIn("app(123)", label2)
+            self.assertIn("other(124)", label2)
+
+            x2 = '("appx2",pid=123,fd=1) ("appx2",pid=124,fd=2)'
+            label3 = nc.parse_proc_label(x2)
+            self.assertEqual(label3, "appx2(123)x2")
+            self.assertEqual(nc.proc_name(label3), "appx2")
+            self.assertEqual(nc.parse_proc_label_pids(label3), [("appx2", 123)])
+            self.assertEqual(nc.proc_name("appx2(123)"), "appx2")
+            self.assertNotEqual(
+                nc.process_purpose("curlx2(123)"), nc.PROCESS_ROLES["curl"]
+            )
+            self.assertEqual(
+                nc.process_purpose("curl(123)"), nc.PROCESS_ROLES["curl"]
+            )
+
+            # A name containing "(digits)," cannot split into a fake pair.
+            tricky = '("foo(1),bar",pid=123,fd=9)'
+            tricky_label = nc.parse_proc_label(tricky)
+            self.assertEqual(
+                nc.parse_proc_label_pids(tricky_label), [("foo(1),bar", 123)]
+            )
+            self.assertEqual(nc.proc_name(tricky_label), "foo(1),bar")
+
+    def test_control_char_and_newline_injection_rejected(self):
+        self.assertEqual(
+            nc.parse_proc_label('("evil",pid=1,fd=2)\n("other",pid=2,fd=3)'),
+            nc.UNKNOWN_PROC,
+        )
+        self.assertEqual(
+            nc.parse_proc_label('("ev\x07il",pid=1,fd=2)'), nc.UNKNOWN_PROC
+        )
+        with mock.patch.object(nc, "_proc_entry_valid", return_value=True):
+            self.assertEqual(
+                nc.parse_proc_label('("a\nb",pid=1,fd=2)'), nc.UNKNOWN_PROC
+            )
+
+    def test_pid_validation_blocks_spoofed_and_nonexistent_pids(self):
+        my_pid = os.getpid()
+        with open(f"/proc/{my_pid}/comm", "r", encoding="utf-8") as fh:
+            my_comm = fh.read().strip()
+        field = (
+            f'users:(("fake",pid=99999999,fd=1),'
+            f'("{my_comm}",pid={my_pid},fd=2))'
+        )
+        self.assertEqual(nc.parse_proc_label(field), f"{my_comm}({my_pid})")
+        self.assertEqual(
+            nc.parse_proc_label(f'("not-my-comm",pid={my_pid},fd=2)'),
+            nc.UNKNOWN_PROC,
+        )
+        # A quote inside an attacker comm cannot inject a second labelled pid.
+        injected = (
+            f'("evil",pid={my_pid},fd=9),("x",pid=1,fd=1)'
+        )
+        self.assertNotIn(f"evil({my_pid})", nc.parse_proc_label(injected))
+
+    def test_parse_ss_output_malformed_and_injected_lines(self):
+        my_pid = os.getpid()
+        with open(f"/proc/{my_pid}/comm", "r", encoding="utf-8") as fh:
+            my_comm = fh.read().strip()
+        text = (
+            "tcp ESTAB 0 0 127.0.0.1:1\n"
+            "tcp BOGUS 0 0 127.0.0.1:1 127.0.0.1:2\n"
+            "tcp ESTAB x 0 127.0.0.1:1 127.0.0.1:2\n"
+            "tcp ESTAB 0 0 badendpoint 127.0.0.1:2\n"
+            "tcp ESTAB 0 0 127.0.0.1:1 127.0.0.1:2 users:(())\x07garbage\n"
+            "\t bytes_sent:999 bytes_received:999\n"
+            f"tcp   ESTAB   0   0   127.0.0.1:40000   127.0.0.1:40001   "
+            f'users:(("{my_comm}",pid={my_pid},fd=3))   ino:555\n'
+        )
+        conns = nc.parse_ss_output(text)
+        self.assertEqual(len(conns), 1)
+        conn = conns[0]
+        self.assertEqual(conn.local, nc.Endpoint("127.0.0.1", "40000"))
+        self.assertEqual(conn.remote, nc.Endpoint("127.0.0.1", "40001"))
+        self.assertEqual(conn.proc_label, f"{my_comm}({my_pid})")
+        self.assertEqual(conn.fd, 3)
+        self.assertEqual(conn.inode, "555")
+        # The malformed/control-char line was rejected; its trailing info line
+        # must not attach 999 to this socket (idle ESTAB counters are 0).
+        self.assertEqual(conn.bytes_sent, 0)
+        self.assertEqual(conn.bytes_received, 0)
+
+        # Spoofed comm text claiming another live pid/name is dropped.
+        spoof = (
+            "tcp ESTAB 0 0 127.0.0.1:40000 127.0.0.1:40001 "
+            f'users:(("evil",pid={my_pid},fd=9))\n'
+        )
+        spoofed = nc.parse_ss_output(spoof)
+        self.assertEqual(len(spoofed), 1)
+        self.assertEqual(spoofed[0].proc_label, nc.UNKNOWN_PROC)
+
+
+class CanonicalAndSharedHostTests(unittest.TestCase):
+    def test_canonical_ip(self):
+        self.assertEqual(nc.canonical_ip("::ffff:127.0.0.1"), "127.0.0.1")
+        self.assertEqual(nc.canonical_ip("[::ffff:8.8.8.8]"), "8.8.8.8")
+        self.assertEqual(
+            nc.canonical_ip("2001:0DB8:0000:0000:0000:0000:0000:0001"),
+            "2001:db8::1",
+        )
+        self.assertEqual(nc.canonical_ip("[fe80::1]%eth0"), "fe80::1")
+        self.assertEqual(nc.canonical_ip("127.0.0.1"), "127.0.0.1")
+        self.assertEqual(nc.canonical_ip("Example.COM"), "example.com")
+
+    def test_cgnat_is_shared_local_not_public(self):
+        for host in (
+            "100.64.0.1",
+            "100.100.100.100",
+            "100.127.255.255",
+            "::ffff:100.64.0.1",
+        ):
+            with self.subTest(host=host):
+                cat, label = nc.classify_host(host)
+                self.assertEqual(cat, "shared")
+                self.assertIn("CGNAT", label)
+                self.assertFalse(nc.is_public_host(host))
+        for host in ("100.63.255.255", "100.128.0.0"):
+            self.assertIsNone(nc.classify_host(host)[0])
+            self.assertTrue(nc.is_public_host(host))
+
+    def test_mapped_public_queries_and_cache_keys_are_canonical(self):
+        whois_calls = []
+        ptr_calls = []
+
+        def fake_whois(host, timeout):
+            whois_calls.append(host)
+            return True, "Example Org [US]"
+
+        def fake_ptr(host, timeout):
+            ptr_calls.append(host)
+            return True, "dns.google"
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"XDG_CACHE_HOME": tmp}
+        ), mock.patch.object(
+            nc, "trusted_helper_path", return_value="/usr/bin/whois"
+        ):
+            enricher = nc.Enricher(enabled=True, timeout=1.0)
+            with mock.patch.object(nc, "query_whois", side_effect=fake_whois):
+                self.assertEqual(
+                    enricher.lookup("::ffff:8.8.8.8")[0], "pending"
+                )
+                enricher.wait_all(2.0)
+            self.assertEqual(whois_calls, ["8.8.8.8"])
+            self.assertIn("8.8.8.8", enricher.entries)
+            self.assertNotIn("::ffff:8.8.8.8", enricher.entries)
+            self.assertEqual(enricher.lookup("::ffff:8.8.8.8")[0], "ok")
+
+            resolver = nc.PtrResolver(enabled=True, timeout=1.0)
+            with mock.patch.object(nc, "query_ptr", side_effect=fake_ptr):
+                self.assertEqual(
+                    resolver.lookup("::ffff:8.8.8.8")[0], "pending"
+                )
+                resolver.wait_all(2.0)
+            self.assertEqual(ptr_calls, ["8.8.8.8"])
+            self.assertIn("8.8.8.8", resolver.entries)
+            self.assertEqual(resolver.lookup("::ffff:8.8.8.8"), ("ok", "dns.google"))
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"XDG_CACHE_HOME": tmp}
+        ), mock.patch.object(
+            nc, "trusted_helper_path", return_value="/usr/bin/whois"
+        ):
+            cache_dir = os.path.join(tmp, "netwatch")
+            os.makedirs(cache_dir)
+            now = time.time()
+            with open(
+                os.path.join(cache_dir, "ptr.json"), "w", encoding="utf-8"
+            ) as fh:
+                json.dump(
+                    {
+                        "version": 1,
+                        "entries": {
+                            "::ffff:8.8.8.8": {
+                                "ts": now,
+                                "ok": True,
+                                "name": "dns.google",
+                            }
+                        },
+                    },
+                    fh,
+                )
+            with open(
+                os.path.join(cache_dir, "whois.json"), "w", encoding="utf-8"
+            ) as fh:
+                json.dump(
+                    {
+                        "version": 1,
+                        "entries": {
+                            "[::FFFF:8.8.8.8]": {
+                                "ts": now,
+                                "ok": True,
+                                "summary": "Example",
+                            }
+                        },
+                    },
+                    fh,
+                )
+            resolver = nc.PtrResolver(enabled=True)
+            enricher = nc.Enricher(enabled=True)
+            self.assertEqual(resolver.lookup("8.8.8.8"), ("ok", "dns.google"))
+            self.assertEqual(enricher.lookup("8.8.8.8"), ("ok", "Example"))
+            self.assertIn("8.8.8.8", resolver.entries)
+            self.assertIn("8.8.8.8", enricher.entries)
+
+
+class SocketIdentityAndLoopbackTests(unittest.TestCase):
+    def test_duplicate_five_tuple_gets_distinct_stable_keys(self):
+        pid = os.getpid()
+        with open(f"/proc/{pid}/comm", "r", encoding="utf-8") as fh:
+            comm = fh.read().strip()
+        template = (
+            "tcp LISTEN 0 128 127.0.0.1:9000 0.0.0.0:* "
+            f'users:(("{{comm}}",pid={pid},fd={{fd}})) ino:{{ino}}\n'
+        )
+        text = template.format(comm=comm, fd=5, ino=111) + template.format(
+            comm=comm, fd=6, ino=222
+        )
+        conns = nc.parse_ss_output(text)
+        self.assertEqual(len(conns), 2)
+        self.assertEqual({c.fd for c in conns}, {5, 6})
+        self.assertEqual({c.inode for c in conns}, {"111", "222"})
+        keys = [nc.conn_key(c) for c in conns]
+        self.assertEqual(len(set(keys)), 2)
+        self.assertEqual(keys, [nc.conn_key(c) for c in conns])
+
+        plain = nc.Conn(
+            "tcp", "ESTAB", nc.Endpoint("10.0.0.2", "40000"),
+            nc.Endpoint("1.1.1.1", "443"), "app(1)",
+        )
+        self.assertEqual(len(nc.conn_key(plain)), 7)
+        by_inode_1 = replace_conn(plain, inode="10")
+        by_inode_2 = replace_conn(plain, inode="11")
+        self.assertNotEqual(nc.conn_key(by_inode_1), nc.conn_key(by_inode_2))
+        by_fd_1 = replace_conn(plain, fd=3)
+        by_fd_2 = replace_conn(plain, fd=4)
+        self.assertNotEqual(nc.conn_key(by_fd_1), nc.conn_key(by_fd_2))
+
+    def test_group_connections_dedupes_mapped_loopback_pair(self):
+        client = nc.Conn(
+            "tcp", "ESTAB", nc.Endpoint("127.0.0.1", "50123"),
+            nc.Endpoint("::ffff:127.0.0.1", "8080"), "client(1)",
+        )
+        server = nc.Conn(
+            "tcp", "ESTAB", nc.Endpoint("::ffff:127.0.0.1", "8080"),
+            nc.Endpoint("127.0.0.1", "50123"), "server(2)",
+        )
+        listen = nc.Conn(
+            "tcp", "LISTEN", nc.Endpoint("::ffff:127.0.0.1", "8080"),
+            nc.Endpoint("0.0.0.0", "*"), "server(2)",
+        )
+        groups = nc.group_connections([client, server, listen])
+        self.assertEqual(
+            [c.proc_label for c in groups["outbound"] + groups["in_est"]],
+            ["client(1)"],
+        )
+        self.assertEqual([c.proc_label for c in groups["in_listen"]], ["server(2)"])
+
+
+def replace_conn(conn, **changes):
+    from dataclasses import replace
+
+    return replace(conn, **changes)
+
+
+class MeterAndDevBytesTests(unittest.TestCase):
+    def test_read_dev_bytes_keeps_interfaces_after_malformed_line(self):
+        malformed_fields = " ".join(["notanint"] + ["1"] * 16)
+        contents = (
+            "Inter-|   Receive                                                |  Transmit\n"
+            " face |bytes packets errs drop fifo frame compressed multicast|bytes packets errs drop fifo colls carrier compressed\n"
+            f"bad: {malformed_fields}\n"
+            "eth0: 100 1 2 3 4 5 6 7 200 8 9 10 11 12 13 14\n"
+            "short: 1 2 3\n"
+            "eth1: 300 1 2 3 4 5 6 7 400 8 9 10 11 12 13 14\n"
+        )
+        with mock.patch("builtins.open", return_value=io.StringIO(contents)):
+            stats = nc.read_dev_bytes()
+        self.assertEqual(stats["eth0"], (100, 200))
+        self.assertEqual(stats["eth1"], (300, 400))
+        self.assertNotIn("bad", stats)
+
+    def test_meter_handles_interface_changes_missing_counters_and_tiny_dt(self):
+        meter = nc.Meter(["eth0"])
+        stats_seq = iter([
+            {"eth0": (100, 200)},
+            {"eth0": (200, 400)},
+            {"eth0": (250, 450)},
+            {"eth0": (300, 600)},
+            {},
+            {"eth0": (500, 700)},
+            {"eth0": (510, 720)},
+        ])
+        times = iter([0.0, 1.0, 1.01, 2.0, 3.0, 4.0, 5.0])
+        with mock.patch.object(
+            nc, "read_dev_bytes", side_effect=lambda: next(stats_seq)
+        ), mock.patch.object(
+            nc.time, "monotonic", side_effect=lambda: next(times)
+        ):
+            meter.sample()
+            self.assertEqual((meter.rx_bps, meter.tx_bps), (0.0, 0.0))
+            meter.sample()
+            self.assertAlmostEqual(meter.rx_bps, 800.0)
+            self.assertAlmostEqual(meter.tx_bps, 1600.0)
+            meter.sample()  # dt 0.01s: ignored, prior baseline/rates kept
+            self.assertAlmostEqual(meter.rx_bps, 800.0)
+            self.assertAlmostEqual(meter.tx_bps, 1600.0)
+            meter.sample()  # dt from baseline at t=1.0 is 1.0s
+            self.assertAlmostEqual(meter.rx_bps, 800.0)
+            self.assertAlmostEqual(meter.tx_bps, 1600.0)
+            meter.sample()  # selected interface missing -> reset baseline
+            self.assertEqual((meter.rx_bps, meter.tx_bps), (0.0, 0.0))
+            meter.sample()  # reappears: new baseline, still no spike
+            self.assertEqual((meter.rx_bps, meter.tx_bps), (0.0, 0.0))
+            meter.sample()
+            self.assertAlmostEqual(meter.rx_bps, 80.0)
+            self.assertAlmostEqual(meter.tx_bps, 160.0)
+
+        auto_meter = nc.Meter(None)
+        ifaces_seq = iter([["eth0"], ["eth1"], ["eth1"]])
+        stats_seq = iter([
+            {"eth0": (100, 100)},
+            {"eth1": (100000, 100000)},
+            {"eth1": (100100, 100100)},
+        ])
+        times = iter([0.0, 1.0, 2.0])
+        with mock.patch.object(
+            nc, "auto_interfaces", side_effect=lambda: next(ifaces_seq)
+        ), mock.patch.object(
+            nc, "read_dev_bytes", side_effect=lambda: next(stats_seq)
+        ), mock.patch.object(
+            nc.time, "monotonic", side_effect=lambda: next(times)
+        ):
+            auto_meter.sample()
+            auto_meter.sample()
+            self.assertEqual((auto_meter.rx_bps, auto_meter.tx_bps), (0.0, 0.0))
+            self.assertEqual(auto_meter.ifaces, ["eth1"])
+            auto_meter.sample()
+            self.assertAlmostEqual(auto_meter.rx_bps, 800.0)
+
+
+class CacheConcurrencyAndBoundsTests(unittest.TestCase):
+    def test_save_snapshots_under_save_lock(self):
+        for cls, field in (
+            (nc.PtrResolver, "name"),
+            (nc.Enricher, "summary"),
+        ):
+            with self.subTest(cls=cls.__name__), tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+                os.environ, {"XDG_CACHE_HOME": tmp}
+            ), mock.patch.object(
+                nc, "trusted_helper_path", return_value="/usr/bin/whois"
+            ):
+                resolver = cls(enabled=False)
+                now = time.time()
+                resolver.entries = {
+                    "8.8.8.8": {"ts": now, "ok": True, field: "old"}
+                }
+                entered = threading.Event()
+                release = threading.Event()
+                guard = threading.Lock()
+                state = {"active": 0, "max_active": 0, "calls": 0}
+                real_prune = nc._prune_cache_entries
+
+                def fake_prune(entries, *args, **kwargs):
+                    with guard:
+                        state["active"] += 1
+                        state["max_active"] = max(
+                            state["max_active"], state["active"]
+                        )
+                        state["calls"] += 1
+                        first = state["calls"] == 1
+                    try:
+                        if first:
+                            entered.set()
+                            release.wait(2.0)
+                        return real_prune(entries, *args, **kwargs)
+                    finally:
+                        with guard:
+                            state["active"] -= 1
+
+                t1 = threading.Thread(target=resolver._save)
+                t2 = threading.Thread(target=resolver._save)
+                with mock.patch.object(
+                    nc, "_prune_cache_entries", side_effect=fake_prune
+                ):
+                    try:
+                        t1.start()
+                        self.assertTrue(entered.wait(1.0))
+                        resolver.entries = {
+                            "8.8.8.8": {"ts": now, "ok": True, field: "new"}
+                        }
+                        t2.start()
+                        time.sleep(0.05)
+                        self.assertEqual(state["active"], 1)
+                    finally:
+                        release.set()
+                        t1.join(2.0)
+                        t2.join(2.0)
+                self.assertEqual(state["max_active"], 1)
+                with open(resolver.cache_path, "r", encoding="utf-8") as fh:
+                    saved = json.load(fh)
+                self.assertEqual(saved["entries"]["8.8.8.8"][field], "new")
+
+    def test_queue_cap_throttled_save_and_wait_all_flush(self):
+        gate = threading.Event()
+        started = threading.Event()
+        calls = []
+
+        def slow_query(host, timeout):
+            calls.append(host)
+            started.set()
+            gate.wait(2.0)
+            return True, "ptr.example"
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"XDG_CACHE_HOME": tmp}
+        ), mock.patch.object(
+            nc, "LOOKUP_MAX_PENDING", 3
+        ), mock.patch.object(
+            nc, "query_ptr", side_effect=slow_query
+        ):
+            resolver = nc.PtrResolver(enabled=True)
+            resolver._save_interval = 9999.0
+            writes = []
+            real_write = resolver._write_cache
+
+            def count_write(entries):
+                writes.append(dict(entries))
+                return real_write(entries)
+
+            with mock.patch.object(
+                resolver, "_write_cache", side_effect=count_write
+            ):
+                for i in range(5):
+                    state, _text = resolver.lookup(f"8.8.8.{i + 1}")
+                    if i < 3:
+                        self.assertEqual(state, "pending")
+                    else:
+                        self.assertEqual(state, "error")
+                self.assertEqual(resolver.pending_count(), 3)
+                self.assertLessEqual(resolver.queue.qsize(), 3)
+                self.assertTrue(started.wait(1.0))
+                gate.set()
+                resolver.wait_all(2.0)
+                self.assertEqual(resolver.pending_count(), 0)
+                self.assertEqual(len(writes), 1)
+                with open(resolver.cache_path, "r", encoding="utf-8") as fh:
+                    saved = json.load(fh)
+                self.assertEqual(len(saved["entries"]), 3)
+                self.assertIn("8.8.8.3", saved["entries"])
+                self.assertNotIn("8.8.8.4", calls)
+
+    def test_in_memory_entries_pruned_to_cap(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"XDG_CACHE_HOME": tmp}
+        ), mock.patch.object(
+            nc, "CACHE_MAX_ENTRIES", 2
+        ), mock.patch.object(
+            nc, "query_ptr", side_effect=lambda host, timeout: (True, "x.example")
+        ):
+            resolver = nc.PtrResolver(enabled=True)
+            for i in range(4):
+                resolver.lookup(f"8.8.8.{i + 1}")
+            resolver.wait_all(2.0)
+            self.assertLessEqual(len(resolver.entries), 2)
+            with open(resolver.cache_path, "r", encoding="utf-8") as fh:
+                saved = json.load(fh)
+            self.assertLessEqual(len(saved["entries"]), 2)
+
+    def test_future_timestamps_and_nonbool_ok_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"XDG_CACHE_HOME": tmp}
+        ), mock.patch.object(
+            nc, "trusted_helper_path", return_value="/usr/bin/whois"
+        ):
+            cache_dir = os.path.join(tmp, "netwatch")
+            os.makedirs(cache_dir)
+            now = time.time()
+            ptr_entries = {
+                "8.8.8.8": {"ts": now, "ok": True, "name": "ok.example"},
+                "9.9.9.9": {
+                    "ts": now + nc.CACHE_MAX_FUTURE_SKEW + 1000,
+                    "ok": True,
+                    "name": "future",
+                },
+                "1.1.1.1": {"ts": now, "ok": "yes", "name": "truthy"},
+                "4.4.4.4": {"ts": now, "ok": 1, "name": "int"},
+            }
+            with open(os.path.join(cache_dir, "ptr.json"), "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "entries": ptr_entries}, fh)
+            whois_entries = {
+                "8.8.8.8": {"ts": now, "ok": True, "summary": "ok"},
+                "9.9.9.9": {
+                    "ts": now + 10 * 365 * 86400,
+                    "ok": True,
+                    "summary": "future",
+                },
+                "1.1.1.1": {"ts": now, "ok": "true", "summary": "truthy"},
+            }
+            with open(os.path.join(cache_dir, "whois.json"), "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "entries": whois_entries}, fh)
+            resolver = nc.PtrResolver(enabled=True)
+            enricher = nc.Enricher(enabled=True)
+            self.assertEqual(set(resolver.entries), {"8.8.8.8"})
+            self.assertEqual(set(enricher.entries), {"8.8.8.8"})
+            self.assertIsNone(
+                nc._safe_timestamp(now + nc.CACHE_MAX_FUTURE_SKEW + 1, now)
+            )
+            self.assertIsNotNone(
+                nc._safe_timestamp(now + nc.CACHE_MAX_FUTURE_SKEW - 1, now)
+            )
+            pruned = nc._prune_cache_entries(
+                {
+                    "good": {"ts": now, "ok": True},
+                    "truthy": {"ts": now, "ok": "yes"},
+                    "future": {
+                        "ts": now + nc.CACHE_MAX_FUTURE_SKEW + 1000,
+                        "ok": True,
+                    },
+                },
+                nc.PTR_TTL,
+                nc.PTR_FAIL_TTL,
+                now=now,
+            )
+            self.assertEqual(set(pruned), {"good"})
+
+    def test_query_ptr_socket_fallback_threads_are_bounded(self):
+        gate = threading.Event()
+        guard = threading.Lock()
+        state = {"started": 0, "active": 0}
+
+        def fake_gethostbyaddr(ip):
+            with guard:
+                state["started"] += 1
+                state["active"] += 1
+            try:
+                gate.wait(2.0)
+                return (f"ptr-{ip}", [], [ip])
+            finally:
+                with guard:
+                    state["active"] -= 1
+
+        sem = threading.BoundedSemaphore(2)
+        with mock.patch.object(
+            nc, "_PTR_SOCKET_SEM", sem
+        ), mock.patch.object(
+            nc.socket, "gethostbyaddr", side_effect=fake_gethostbyaddr
+        ):
+            results = [
+                nc._query_ptr_socket(f"8.8.8.{i}", 0.05) for i in range(5)
+            ]
+            self.assertTrue(all(not ok for ok, _ in results))
+            self.assertEqual(state["started"], 2)
+            gate.set()
+            deadline = time.monotonic() + 1.0
+            while state["active"] and time.monotonic() < deadline:
+                time.sleep(0.01)
+            time.sleep(0.05)
+        self.assertEqual(state["active"], 0)
+
+
+class LookupPrivacyGateTests(unittest.TestCase):
+    def test_disabled_lookups_do_not_enqueue_or_write_cache(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"XDG_CACHE_HOME": tmp}
+        ), mock.patch.object(
+            nc, "trusted_helper_path", return_value="/usr/bin/whois"
+        ), mock.patch.object(
+            nc, "query_whois"
+        ) as qw, mock.patch.object(
+            nc, "query_ptr"
+        ) as qp:
+            enricher = nc.Enricher(enabled=True)
+            resolver = nc.PtrResolver(enabled=True)
+            enricher.set_lookups_enabled(False)
+            resolver.set_lookups_enabled(False)
+            self.assertEqual(
+                enricher.lookup("8.8.8.8"), ("disabled", "whois unavailable")
+            )
+            self.assertEqual(
+                resolver.lookup("8.8.8.8"), ("disabled", "PTR unavailable")
+            )
+            self.assertEqual(enricher.pending_count(), 0)
+            self.assertEqual(resolver.pending_count(), 0)
+            self.assertFalse(enricher.workers_started)
+            self.assertFalse(resolver.workers_started)
+            qw.assert_not_called()
+            qp.assert_not_called()
+            self.assertFalse(os.path.exists(enricher.cache_path))
+            self.assertFalse(os.path.exists(resolver.cache_path))
+
+            enricher.set_lookups_enabled(True)
+            resolver.set_lookups_enabled(True)
+            self.assertEqual(enricher.lookup("100.64.0.1")[0], "local")
+            self.assertEqual(resolver.lookup("100.64.0.1")[0], "local")
+            self.assertEqual(enricher.pending_count(), 0)
+            self.assertEqual(resolver.pending_count(), 0)
+
+    def test_disable_stops_new_queue_and_discards_inflight_result(self):
+        gate = threading.Event()
+        started = threading.Event()
+        calls = []
+
+        def slow_query(host, timeout):
+            calls.append(host)
+            started.set()
+            gate.wait(2.0)
+            return True, "dns.google"
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(
+            os.environ, {"XDG_CACHE_HOME": tmp}
+        ), mock.patch.object(
+            nc, "query_ptr", side_effect=slow_query
+        ):
+            resolver = nc.PtrResolver(enabled=True, timeout=1.0)
+            self.assertEqual(resolver.lookup("8.8.8.8")[0], "pending")
+            self.assertTrue(started.wait(1.0))
+            resolver.set_lookups_enabled(False)
+            self.assertEqual(
+                resolver.lookup("9.9.9.9"), ("disabled", "PTR unavailable")
+            )
+            self.assertEqual(resolver.pending_count(), 1)
+            gate.set()
+            resolver.wait_all(2.0)
+            self.assertEqual(resolver.pending_count(), 0)
+            # An in-flight query that finishes while disabled is discarded:
+            # no cache entry is written and the cache file stays absent.
+            self.assertNotIn("8.8.8.8", resolver.entries)
+            self.assertNotIn("9.9.9.9", calls)
+            self.assertFalse(os.path.exists(resolver.cache_path))
+
+            resolver.set_lookups_enabled(True)
+            resolver.wait_all(2.0)
+            self.assertFalse(os.path.exists(resolver.cache_path))
+            # Re-enabling still allows fresh lookups to be cached normally.
+            self.assertEqual(resolver.lookup("8.8.8.8")[0], "pending")
+            gate.set()
+            resolver.wait_all(2.0)
+            self.assertTrue(os.path.exists(resolver.cache_path))
 
 
 class NetwatchCliTests(unittest.TestCase):

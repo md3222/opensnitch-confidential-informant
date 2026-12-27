@@ -5,8 +5,9 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import os
 import re
-import shutil
+import secrets
 import threading
 import time
 from concurrent import futures
@@ -16,7 +17,9 @@ from typing import Callable, Iterable
 
 from PyQt5.QtCore import QObject, QSettings, QTimer, pyqtSignal
 
+from .. import agent_signal
 from .. import autopolicy
+from .. import netcommon
 from ..netcommon import strip_ip_zone
 from ..proto_bridge import (
     ACTION_DENY,
@@ -49,6 +52,75 @@ LOG = logging.getLogger("gatekeeper.controller")
 _AUTO_LOG_LIMIT = 200
 _AUTO_LEARNED_LIMIT = 200
 _AUTO_TOKEN_SUPPRESS_LIMIT = 1000
+_HELPER_SEARCH_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin")
+
+
+def _strict_bool_setting(value: object, default: bool = False) -> bool:
+    """Parse persisted booleans strictly.
+
+    QSettings/QVariant's ``type=bool`` coercion treats arbitrary non-empty
+    strings such as ``"off"`` or ``"maybe"`` as True.  Only real booleans,
+    0/1 (or their string forms) and exact case-insensitive ``true``/``false``
+    are accepted; everything else falls back to *default*.
+    """
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value == 0:
+            return False
+        if value == 1:
+            return True
+        return bool(default)
+    if isinstance(value, float):
+        if value == 0.0:
+            return False
+        if value == 1.0:
+            return True
+        return bool(default)
+    if isinstance(value, str):
+        if value.casefold() == "true" or value == "1":
+            return True
+        if value.casefold() == "false" or value == "0":
+            return False
+        return bool(default)
+    return bool(default)
+
+
+def _trusted_helper_path(name: str) -> str:
+    """Resolve a Gatekeeper helper binary to a trusted absolute path.
+
+    Never consults inherited PATH: only fixed system directories are checked
+    and the candidate must pass the trusted system executable validation.
+    """
+    try:
+        helper_name = str(name or "").strip()
+        if (
+            not helper_name
+            or helper_name != os.path.basename(helper_name)
+            or helper_name in (".", "..")
+        ):
+            return ""
+        nc_helper = getattr(netcommon, "trusted_helper_path", None)
+        if callable(nc_helper):
+            try:
+                candidate = nc_helper(helper_name)
+                candidate = str(candidate or "").strip()
+                if (
+                    candidate
+                    and os.path.isabs(candidate)
+                    and autopolicy.is_trusted_system_executable(candidate)
+                ):
+                    return os.path.normpath(candidate)
+            except Exception:
+                return ""
+            return ""
+        for directory in _HELPER_SEARCH_DIRS:
+            candidate = os.path.join(directory, helper_name)
+            if autopolicy.is_trusted_system_executable(candidate):
+                return os.path.normpath(candidate)
+        return ""
+    except Exception:
+        return ""
 
 
 class CoreBridge(QObject):
@@ -142,12 +214,29 @@ class GatekeeperController(QObject):
         settings: QSettings | None = None,
         whois_enabled: bool = True,
         sample_interval: float = 1.0,
+        agent_signal_enabled: bool = False,
+        agent_status_path: str | os.PathLike | None = None,
     ):
         super().__init__()
         self.service = service
         self._bridge = bridge
         self.socket_uri = socket_uri
         self.settings = settings or QSettings("Gatekeeper", "Gatekeeper")
+        # Agent status signalling is opt-in so tests/library controllers never
+        # touch the live user status file by default.
+        self._agent_signal_enabled = bool(agent_signal_enabled)
+        self._agent_status_path = agent_status_path
+        self._agent_meta_by_token: dict[int, dict] = {}
+        self._agent_live_tokens: set[int] = set()
+        self._agent_awaiting_confirm: set[int] = set()
+        self._agent_removed_tokens: set[int] = set()
+        self._agent_confirmed_tokens: set[int] = set()
+        self._agent_recent_decisions: list[dict] = []
+        self._agent_started = False
+        self._agent_status_owned = False
+        self._agent_status_token = (
+            secrets.token_hex(16) if self._agent_signal_enabled else ""
+        )
         self._executor = futures.ThreadPoolExecutor(
             max_workers=4, thread_name_prefix="gatekeeper-ui"
         )
@@ -163,7 +252,9 @@ class GatekeeperController(QObject):
         self._status = self.service.primary_status()
         self._snapshot: Snapshot | None = None
         self._daemon_version = ""
-        self._mask = bool(self.settings.value("privacy/mask", False, type=bool))
+        self._mask = _strict_bool_setting(
+            self.settings.value("privacy/mask", False), False
+        )
         self._shutting_down = False
         self._pending_refresh_scheduled = False
         self._lookup_helpers_inflight = False
@@ -173,6 +264,13 @@ class GatekeeperController(QObject):
         self._auto_learned: list[autopolicy.LearnedAllow] = self._load_auto_learned()
         self._auto_decisions: list[autopolicy.AutoRecord] = []
         self._auto_tokens: set[int] = set()
+        self._pending_auto_records: dict[int, autopolicy.AutoRecord] = {}
+        self._pending_auto_peers: dict[int, str] = {}
+        self._auto_confirmed: dict[int, dict] = {}
+        self._dropped_tokens: set[int] = set()
+        self._pending_learn: dict[int, autopolicy.LearnedAllow] = {}
+        self._provisional_learn: dict[int, autopolicy.LearnedAllow] = {}
+        self._early_learn_confirm: dict[int, dict] = {}
 
         self._snapshot_bridge = _SnapshotBridge()
         self._snapshot_bridge.snapshot.connect(self._on_snapshot)
@@ -181,7 +279,12 @@ class GatekeeperController(QObject):
             interval=sample_interval,
             whois_enabled=whois_enabled,
         )
+        self.worker.set_lookups_enabled(not self._mask)
         self._bridge.event.connect(self.on_core_event)
+        # Agent status initialization/writing is deferred until start(), once
+        # the server lock is held.  A second launch that fails with
+        # AlreadyRunningError must never create or clear the running
+        # instance's status file.
 
     # -- state accessors ---------------------------------------------------
 
@@ -245,6 +348,16 @@ class GatekeeperController(QObject):
         self.emit_all_state()
         self._ensure_lookup_helpers_async()
         self._apply_auto_policy()
+        if self._agent_signal_enabled:
+            self._agent_started = True
+            try:
+                self._agent_record_pending_infos(self._pending)
+            except Exception:
+                LOG.debug(
+                    "could not initialize agent pending metadata",
+                    exc_info=True,
+                )
+            self._agent_sync_and_write()
 
     def emit_all_state(self) -> None:
         self.status_changed.emit(self.status)
@@ -257,6 +370,7 @@ class GatekeeperController(QObject):
         if self._shutting_down:
             return
         self._shutting_down = True
+        self._agent_clear_status()
         self.worker.stop()
         for signal in (
             self._async_bridge.finished,
@@ -277,8 +391,13 @@ class GatekeeperController(QObject):
         self.rules_changed.emit(self.rules)
 
     def _refresh_status(self) -> None:
+        old_conn = (self.connected, self.protected)
         self._status = self.service.primary_status()
         self.status_changed.emit(self._status)
+        if self._agent_signal_enabled and (
+            (self.connected, self.protected) != old_conn
+        ):
+            self._agent_write_status()
 
     @staticmethod
     def _pending_state_signature(pending, missed) -> tuple:
@@ -320,6 +439,14 @@ class GatekeeperController(QObject):
         self._pending = pending
         self._missed = missed
         self.pending_changed.emit(self.pending, self.missed)
+        if self._agent_signal_enabled:
+            try:
+                self._agent_on_pending_refresh(pending, missed)
+            except Exception:
+                LOG.debug(
+                    "could not update agent status after pending refresh",
+                    exc_info=True,
+                )
         return True
 
     def _schedule_pending_refresh(self) -> None:
@@ -355,22 +482,31 @@ class GatekeeperController(QObject):
                 self._refresh_rules()
                 self._refresh_status()
             elif name in ("pending_added",):
+                if self._agent_signal_enabled:
+                    try:
+                        self._agent_on_pending_added(payload)
+                    except Exception:
+                        LOG.debug(
+                            "could not track pending agent metadata",
+                            exc_info=True,
+                        )
                 self._apply_auto_policy()
+                if self._agent_signal_enabled:
+                    self._agent_sync_and_write()
                 self._schedule_pending_refresh()
-            elif name in ("pending_removed", "missed_changed"):
+            elif name == "pending_removed":
+                self._handle_pending_removed(payload)
+                if self._agent_signal_enabled:
+                    self._agent_sync_and_write()
+                self._schedule_pending_refresh()
+            elif name == "missed_changed":
+                self._reap_missed_tokens()
+                if self._agent_signal_enabled:
+                    self._agent_sync_and_write()
                 self._schedule_pending_refresh()
             elif name == "pending_confirmed":
                 if isinstance(payload, dict):
-                    try:
-                        token = int(payload.get("token", 0) or 0)
-                    except (TypeError, ValueError, OverflowError):
-                        token = 0
-                    if token and token in self._auto_tokens:
-                        # Auto-allowed requests are logged in the auto audit
-                        # instead of the manual "Allowed once" toast.
-                        self._auto_tokens.discard(token)
-                    elif payload.get("rule") is not None:
-                        self.pending_confirmed.emit(clone(payload["rule"]))
+                    self._handle_pending_confirmed(payload)
             elif name == "ping":
                 if isinstance(payload, dict):
                     version = str(payload.get("daemon_version", "") or "").strip()
@@ -386,6 +522,765 @@ class GatekeeperController(QObject):
         except Exception:
             LOG.exception("error handling core event %s", name)
 
+    @staticmethod
+    def _rule_is_allow_once(rule) -> bool:
+        if rule is None:
+            return False
+        try:
+            action = str(getattr(rule, "action", "") or "")
+            duration = str(getattr(rule, "duration", "") or "")
+        except Exception:
+            return False
+        return action == ACTION_ALLOW and duration == DURATION_ONCE
+
+    def _trim_dropped_tokens(self) -> None:
+        while len(self._dropped_tokens) > _AUTO_TOKEN_SUPPRESS_LIMIT:
+            self._dropped_tokens.pop()
+
+    def _commit_auto_record(self, record: autopolicy.AutoRecord) -> None:
+        self._auto_decisions.append(record)
+        if len(self._auto_decisions) > _AUTO_LOG_LIMIT:
+            self._auto_decisions = self._auto_decisions[-_AUTO_LOG_LIMIT:]
+        conn = record.connection
+        if self._mask:
+            logged_app = "Hidden app"
+            logged_destination = "Hidden destination"
+        else:
+            logged_app = (
+                str(getattr(conn, "process_path", "") or "").strip()
+                or "unknown app"
+            )
+            logged_destination = str(
+                getattr(conn, "dst_host", "")
+                or getattr(conn, "dst_ip", "")
+                or "destination"
+            )
+        LOG.info(
+            "auto-allowed %s -> %s (%s)",
+            logged_app,
+            logged_destination,
+            record.code,
+        )
+        self._emit_auto_state()
+
+    def _finalize_auto_token(self, token: int) -> bool:
+        record = self._pending_auto_records.pop(token, None)
+        confirmed = self._auto_confirmed.pop(token, None)
+        expected_peer = self._pending_auto_peers.pop(token, "")
+        self._auto_tokens.discard(token)
+        # Keep duplicate/late confirmation events from falling through to the
+        # manual "Allowed once" toast path.
+        self._dropped_tokens.add(token)
+        self._trim_dropped_tokens()
+        if record is None or not isinstance(confirmed, dict):
+            return False
+        peer = str(confirmed.get("peer", "") or "").strip()
+        if expected_peer and peer and peer != expected_peer:
+            return False
+        if not self._rule_is_allow_once(confirmed.get("rule")):
+            return False
+        self._commit_auto_record(record)
+        return True
+
+    def _handle_pending_confirmed(self, payload: dict) -> None:
+        try:
+            token = int(payload.get("token", 0) or 0)
+        except (TypeError, ValueError, OverflowError):
+            token = 0
+        rule = payload.get("rule")
+        if token and token in self._dropped_tokens:
+            self._dropped_tokens.discard(token)
+            self._pending_learn.pop(token, None)
+            return
+        if token and rule is not None and self._agent_signal_enabled:
+            try:
+                self._agent_record_confirmation(token, rule)
+            except Exception:
+                LOG.debug(
+                    "could not record agent decision confirmation",
+                    exc_info=True,
+                )
+        if token and (
+            token in self._auto_tokens
+            or token in self._pending_auto_records
+            or token in self._auto_confirmed
+        ):
+            # Auto-allowed requests are logged in the auto audit only after
+            # the matching Allow+Once confirmation arrives; they never emit
+            # the manual "Allowed once" toast.
+            if token in self._auto_confirmed:
+                return
+            self._auto_confirmed[token] = {
+                "rule": rule,
+                "peer": payload.get("peer"),
+            }
+            if token in self._pending_auto_records:
+                try:
+                    self._finalize_auto_token(token)
+                except Exception:
+                    LOG.exception("could not finalize automatic decision record")
+            return
+        entry = self._pending_learn.pop(token, None) if token else None
+        provisional = (
+            self._provisional_learn.get(token) if token else None
+        )
+        if rule is None:
+            if token:
+                self._early_learn_confirm.pop(token, None)
+            return
+        if entry is not None and self._rule_is_allow_once(rule):
+            confirmed_peer = str(payload.get("peer", "") or "").strip()
+            if (
+                entry.peer
+                and confirmed_peer
+                and confirmed_peer != entry.peer
+            ):
+                pass
+            else:
+                try:
+                    self._record_learned([entry])
+                except Exception:
+                    LOG.exception("could not record learned allow")
+        elif provisional is not None:
+            # Confirmation arrived before resolve_pending returned/queued the
+            # learned candidate.  Buffer it and validate once the result says
+            # which tokens actually resolved.
+            self._early_learn_confirm[token] = {
+                "rule": rule,
+                "peer": payload.get("peer"),
+            }
+            while len(self._early_learn_confirm) > _AUTO_TOKEN_SUPPRESS_LIMIT:
+                self._early_learn_confirm.pop(
+                    next(iter(self._early_learn_confirm))
+                )
+        self.pending_confirmed.emit(clone(rule))
+
+    def _clear_token_tracking(self, token) -> None:
+        try:
+            value = int(token or 0)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if not value:
+            return
+        self._auto_tokens.discard(value)
+        self._pending_auto_records.pop(value, None)
+        self._pending_auto_peers.pop(value, None)
+        self._auto_confirmed.pop(value, None)
+        self._pending_learn.pop(value, None)
+        self._provisional_learn.pop(value, None)
+        self._early_learn_confirm.pop(value, None)
+        # Tokens disappear on cancel/missed/failed; ignore any late forged
+        # confirmation event for them.  (Auto tokens in particular must not
+        # produce an audit record or manual toast after cancellation.)
+        self._dropped_tokens.add(value)
+        self._trim_dropped_tokens()
+
+    def _discard_auto_tracking(self, tokens: Iterable[int]) -> None:
+        for token in tokens:
+            try:
+                value = int(token)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not value:
+                continue
+            self._auto_tokens.discard(value)
+            self._pending_auto_records.pop(value, None)
+            self._pending_auto_peers.pop(value, None)
+            self._auto_confirmed.pop(value, None)
+
+    def _handle_pending_removed(self, payload: object) -> None:
+        if not isinstance(payload, dict):
+            return
+        token = payload.get("token")
+        entry = payload.get("entry")
+        if not token:
+            token = getattr(entry, "token", None)
+        reason = str(payload.get("reason", "") or "")
+        missed = bool(payload.get("missed", False))
+        if self._agent_signal_enabled:
+            try:
+                self._agent_on_pending_removed(
+                    token, reason, missed, entry
+                )
+            except Exception:
+                LOG.debug(
+                    "could not record agent pending removal", exc_info=True
+                )
+        if reason != "decided" or missed:
+            self._clear_token_tracking(token)
+
+    def _reap_missed_tokens(self) -> None:
+        try:
+            missed = self.service.get_missed()
+        except Exception:
+            return
+        for item in missed or ():
+            token = getattr(item, "token", None)
+            if token:
+                self._clear_token_tracking(token)
+                if self._agent_signal_enabled:
+                    try:
+                        self._agent_on_missed_item(item)
+                    except Exception:
+                        LOG.debug(
+                            "could not record missed agent decision",
+                            exc_info=True,
+                        )
+
+    # -- agent status signal ------------------------------------------------
+
+    @staticmethod
+    def _agent_token(value: object) -> int:
+        if isinstance(value, bool):
+            return 0
+        try:
+            token = int(value or 0)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        return token if token > 0 else 0
+
+    @classmethod
+    def _agent_meta_from_connection(
+        cls, token: object, connection: object, since: object = None
+    ) -> dict | None:
+        token_value = cls._agent_token(token)
+        if not token_value or connection is None:
+            return None
+        process_path = str(
+            getattr(connection, "process_path", "") or ""
+        ).strip()
+        if process_path:
+            app = os.path.basename(process_path.rstrip("/")) or "Unknown app"
+        else:
+            app = "Unknown app"
+        host = str(getattr(connection, "dst_host", "") or "").strip()
+        ip = str(getattr(connection, "dst_ip", "") or "").strip()
+        port = _to_port(getattr(connection, "dst_port", 0))
+        if port < 0:
+            port = 0
+        protocol = str(getattr(connection, "protocol", "") or "").strip()
+        meta = {
+            "token": token_value,
+            "app": app,
+            "host": host,
+            "ip": ip,
+            "port": port,
+            "protocol": protocol,
+        }
+        if since is not None:
+            try:
+                meta["since"] = float(since)
+            except (TypeError, ValueError, OverflowError):
+                pass
+        return meta
+
+    @classmethod
+    def _agent_meta_from_item(
+        cls, item: object, token: object = None
+    ) -> dict | None:
+        if item is None:
+            return None
+        if isinstance(item, dict):
+            if "entry" in item and "connection" not in item:
+                return cls._agent_meta_from_item(item.get("entry"), token)
+            if "connection" in item:
+                tok = token if token is not None else item.get("token")
+                since = item.get("created", item.get("since"))
+                return cls._agent_meta_from_connection(
+                    tok, item.get("connection"), since
+                )
+            tok = cls._agent_token(
+                token if token is not None else item.get("token")
+            )
+            if not tok:
+                return None
+            app = str(item.get("app") or "").strip()
+            if app:
+                if "/" in app:
+                    app = os.path.basename(app.rstrip("/")) or "Unknown app"
+            else:
+                app = "Unknown app"
+            host = str(item.get("host") or item.get("dst_host") or "").strip()
+            ip = str(item.get("ip") or item.get("dst_ip") or "").strip()
+            port = _to_port(item.get("port", item.get("dst_port", 0)))
+            if port < 0:
+                port = 0
+            protocol = str(item.get("protocol") or "").strip()
+            meta = {
+                "token": tok,
+                "app": app,
+                "host": host,
+                "ip": ip,
+                "port": port,
+                "protocol": protocol,
+            }
+            since = item.get("since", item.get("created"))
+            if since is not None:
+                try:
+                    meta["since"] = float(since)
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            return meta
+        conn = getattr(item, "connection", None)
+        tok = token if token is not None else getattr(item, "token", None)
+        since = getattr(item, "created", None)
+        if since is None:
+            since = getattr(item, "missed_at", None)
+        if conn is not None:
+            return cls._agent_meta_from_connection(tok, conn, since)
+        token_value = cls._agent_token(tok)
+        if not token_value:
+            return None
+        app = str(getattr(item, "app", "") or "").strip()
+        if app:
+            if "/" in app:
+                app = os.path.basename(app.rstrip("/")) or "Unknown app"
+        else:
+            app = "Unknown app"
+        host = str(
+            getattr(item, "host", "") or getattr(item, "dst_host", "") or ""
+        ).strip()
+        ip = str(
+            getattr(item, "ip", "") or getattr(item, "dst_ip", "") or ""
+        ).strip()
+        port = _to_port(
+            getattr(item, "port", getattr(item, "dst_port", 0))
+        )
+        if port < 0:
+            port = 0
+        protocol = str(getattr(item, "protocol", "") or "").strip()
+        meta = {
+            "token": token_value,
+            "app": app,
+            "host": host,
+            "ip": ip,
+            "port": port,
+            "protocol": protocol,
+        }
+        if since is not None:
+            try:
+                meta["since"] = float(since)
+            except (TypeError, ValueError, OverflowError):
+                pass
+        return meta
+
+    def _agent_store_meta(self, meta: dict | None) -> None:
+        if not meta:
+            return
+        token = meta.get("token")
+        if not token:
+            return
+        self._agent_meta_by_token[token] = meta
+        while len(self._agent_meta_by_token) > 256:
+            oldest = next(iter(self._agent_meta_by_token))
+            self._agent_meta_by_token.pop(oldest, None)
+
+    def _agent_filter_pending(self, pending) -> list:
+        result = []
+        for info in pending or ():
+            if isinstance(info, dict):
+                token = self._agent_token(info.get("token"))
+            else:
+                token = self._agent_token(getattr(info, "token", None))
+            if token and token in self._agent_removed_tokens:
+                continue
+            result.append(info)
+        return result
+
+    def _agent_current_pending(self) -> list:
+        try:
+            snapshot = self.service.pending_snapshot()
+        except Exception:
+            snapshot = None
+        if not isinstance(snapshot, (list, tuple)):
+            snapshot = self._pending
+        return self._agent_filter_pending(list(snapshot))
+
+    def _agent_record_pending_infos(self, pending) -> None:
+        for item in pending or ():
+            meta = self._agent_meta_from_item(item)
+            if not meta:
+                continue
+            token = meta["token"]
+            self._agent_store_meta(meta)
+            self._agent_live_tokens.add(token)
+            self._agent_removed_tokens.discard(token)
+            self._agent_awaiting_confirm.discard(token)
+            self._agent_confirmed_tokens.discard(token)
+
+    def _agent_record_decision(
+        self,
+        token: object,
+        action: str,
+        duration: object,
+        at: object,
+        meta: dict | None,
+    ) -> None:
+        if not self._agent_signal_enabled:
+            return
+        token_value = self._agent_token(token)
+        if not token_value:
+            return
+        action_text = str(action or "").strip().lower()
+        if action_text not in (
+            "allow",
+            "deny",
+            "reject",
+            "cancelled",
+            "missed",
+        ):
+            action_text = "missed"
+        meta = meta or self._agent_meta_by_token.get(token_value) or {}
+        try:
+            at_value = float(at)
+        except (TypeError, ValueError, OverflowError):
+            at_value = time.time()
+        record = {
+            "token": token_value,
+            "at": at_value,
+            "action": action_text,
+            "duration": str(duration or ""),
+            "app": str(meta.get("app") or "Unknown app"),
+            "host": str(meta.get("host") or ""),
+            "ip": str(meta.get("ip") or ""),
+            "port": max(0, _to_port(meta.get("port", 0))),
+            "protocol": str(meta.get("protocol") or ""),
+        }
+        existing_index = None
+        for index, existing in enumerate(self._agent_recent_decisions):
+            if existing.get("token") == token_value:
+                existing_index = index
+        if existing_index is not None:
+            existing = self._agent_recent_decisions[existing_index]
+            existing_action = str(existing.get("action") or "")
+            if action_text in ("allow", "deny", "reject"):
+                self._agent_recent_decisions.pop(existing_index)
+                self._agent_recent_decisions.append(record)
+            elif existing_action in ("allow", "deny", "reject"):
+                return
+            else:
+                self._agent_recent_decisions.pop(existing_index)
+                self._agent_recent_decisions.append(record)
+        else:
+            self._agent_recent_decisions.append(record)
+        limit = agent_signal.MAX_RECENT_DECISIONS
+        if len(self._agent_recent_decisions) > limit:
+            self._agent_recent_decisions = self._agent_recent_decisions[-limit:]
+
+    def _agent_record_confirmation(self, token: object, rule: object) -> None:
+        if not self._agent_signal_enabled:
+            return
+        token_value = self._agent_token(token)
+        if not token_value or rule is None:
+            return
+        if isinstance(rule, dict):
+            action_value = rule.get("action")
+            duration_value = rule.get("duration")
+        else:
+            action_value = getattr(rule, "action", "")
+            duration_value = getattr(rule, "duration", "")
+        action_raw = str(action_value or "").strip().lower()
+        action = {
+            "allowed": "allow",
+            "block": "deny",
+            "blocked": "deny",
+            "denied": "deny",
+            "rejected": "reject",
+        }.get(action_raw, action_raw)
+        if action not in ("allow", "deny", "reject"):
+            return
+        duration = str(duration_value or "")
+        self._agent_record_decision(
+            token_value,
+            action,
+            duration,
+            time.time(),
+            self._agent_meta_by_token.get(token_value),
+        )
+        self._agent_live_tokens.discard(token_value)
+        self._agent_awaiting_confirm.discard(token_value)
+        self._agent_removed_tokens.add(token_value)
+        self._agent_confirmed_tokens.add(token_value)
+        while len(self._agent_confirmed_tokens) > 1024:
+            self._agent_confirmed_tokens.pop()
+        self._agent_write_status()
+
+    def _agent_on_pending_added(self, payload: object) -> None:
+        if not self._agent_signal_enabled:
+            return
+        meta = self._agent_meta_from_item(payload)
+        if not meta:
+            return
+        token = meta["token"]
+        self._agent_store_meta(meta)
+        self._agent_live_tokens.add(token)
+        self._agent_removed_tokens.discard(token)
+        self._agent_awaiting_confirm.discard(token)
+        self._agent_confirmed_tokens.discard(token)
+
+    def _agent_on_pending_removed(
+        self,
+        token: object,
+        reason: str,
+        missed: bool,
+        entry: object,
+    ) -> None:
+        if not self._agent_signal_enabled:
+            return
+        token_value = self._agent_token(token)
+        if not token_value:
+            return
+        meta = self._agent_meta_from_item(entry, token=token_value)
+        if meta:
+            self._agent_store_meta(meta)
+        meta = self._agent_meta_by_token.get(token_value) or meta
+        if reason == "decided" and not missed:
+            self._agent_live_tokens.discard(token_value)
+            if token_value not in self._agent_confirmed_tokens:
+                self._agent_awaiting_confirm.add(token_value)
+            self._agent_removed_tokens.add(token_value)
+            return
+        if reason in ("cancelled", "shutdown"):
+            action = "cancelled"
+        else:
+            action = "missed"
+        self._agent_record_decision(
+            token_value, action, "", time.time(), meta
+        )
+        self._agent_live_tokens.discard(token_value)
+        self._agent_awaiting_confirm.discard(token_value)
+        self._agent_removed_tokens.add(token_value)
+
+    def _agent_on_missed_item(self, item: object) -> None:
+        if not self._agent_signal_enabled or item is None:
+            return
+        if isinstance(item, dict):
+            token = self._agent_token(item.get("token"))
+            reason = str(item.get("reason", "") or "")
+            at_raw = item.get("missed_at", item.get("at"))
+        else:
+            token = self._agent_token(getattr(item, "token", None))
+            reason = str(getattr(item, "reason", "") or "")
+            at_raw = getattr(item, "missed_at", None)
+        if not token:
+            return
+        if (
+            token not in self._agent_live_tokens
+            and token not in self._agent_awaiting_confirm
+        ):
+            return
+        meta = self._agent_meta_from_item(item, token=token)
+        if meta:
+            self._agent_store_meta(meta)
+        meta = meta or self._agent_meta_by_token.get(token)
+        action = (
+            "cancelled"
+            if reason.strip().lower() == "cancelled"
+            else "missed"
+        )
+        at = at_raw if at_raw is not None else time.time()
+        self._agent_record_decision(token, action, "", at, meta)
+        self._agent_live_tokens.discard(token)
+        self._agent_awaiting_confirm.discard(token)
+        self._agent_removed_tokens.add(token)
+
+    def _agent_mark_awaiting(self, tokens: Iterable[object]) -> None:
+        if not self._agent_signal_enabled:
+            return
+        for raw_token in tokens or ():
+            token = self._agent_token(raw_token)
+            if not token:
+                continue
+            self._agent_live_tokens.discard(token)
+            self._agent_removed_tokens.add(token)
+            if token in self._agent_confirmed_tokens:
+                continue
+            self._agent_awaiting_confirm.add(token)
+
+    def _agent_mark_resolved_result(
+        self,
+        res: object,
+        requested_tokens: Iterable[object],
+        *,
+        ignore_stale: bool = False,
+    ) -> None:
+        if not self._agent_signal_enabled:
+            return
+        try:
+            raw_ids = getattr(res, "resolved_token_ids", None)
+        except Exception:
+            raw_ids = None
+        resolved = self._resolved_token_ids(
+            res,
+            requested_tokens,
+            allow_missing_count=False,
+            ignore_stale=ignore_stale,
+        )
+        if (
+            not resolved
+            and raw_ids is None
+            and self._result_resolved_count(res) is None
+        ):
+            # Legacy result without resolved_token_ids/resolved_tokens: use
+            # the pending snapshot diff so only tokens that actually left the
+            # queue are marked awaiting confirmation.
+            pending_after = self._pending_token_set()
+            if pending_after is not None:
+                requested: list[int] = []
+                seen: set[int] = set()
+                for raw_token in requested_tokens or ():
+                    token = self._agent_token(raw_token)
+                    if token and token not in seen:
+                        seen.add(token)
+                        requested.append(token)
+                resolved = [
+                    token for token in requested if token not in pending_after
+                ]
+        if resolved:
+            self._agent_mark_awaiting(resolved)
+
+    def _agent_reconcile(self, pending, missed=None) -> None:
+        now = time.time()
+        pending_tokens: set[int] = set()
+        for info in pending or ():
+            meta = self._agent_meta_from_item(info)
+            if not meta:
+                continue
+            token = meta["token"]
+            pending_tokens.add(token)
+            self._agent_store_meta(meta)
+            if token not in self._agent_live_tokens:
+                self._agent_awaiting_confirm.discard(token)
+                self._agent_removed_tokens.discard(token)
+                self._agent_confirmed_tokens.discard(token)
+            self._agent_live_tokens.add(token)
+
+        missed_by_token: dict[int, object] = {}
+        for item in missed or ():
+            if isinstance(item, dict):
+                token = self._agent_token(item.get("token"))
+            else:
+                token = self._agent_token(getattr(item, "token", None))
+            if token:
+                missed_by_token[token] = item
+
+        for token in list(self._agent_live_tokens):
+            if token in pending_tokens:
+                continue
+            if token in self._agent_awaiting_confirm:
+                self._agent_live_tokens.discard(token)
+                item = missed_by_token.get(token)
+                if item is not None:
+                    self._agent_on_missed_item(item)
+                continue
+            item = missed_by_token.get(token)
+            if item is not None:
+                self._agent_on_missed_item(item)
+                continue
+            self._agent_live_tokens.discard(token)
+            self._agent_record_decision(
+                token,
+                "missed",
+                "",
+                now,
+                self._agent_meta_by_token.get(token),
+            )
+            self._agent_removed_tokens.add(token)
+
+        for token in list(self._agent_awaiting_confirm):
+            item = missed_by_token.get(token)
+            if item is not None:
+                self._agent_on_missed_item(item)
+
+    def _agent_on_pending_refresh(self, pending, missed) -> None:
+        if not self._agent_signal_enabled:
+            return
+        filtered = self._agent_filter_pending(pending)
+        self._agent_reconcile(filtered, missed)
+        self._agent_write_status(pending=filtered)
+
+    def _agent_sync_and_write(self) -> None:
+        if not self._agent_signal_enabled or self._shutting_down:
+            return
+        try:
+            pending = self._agent_current_pending()
+            try:
+                missed = self.service.get_missed()
+            except Exception:
+                missed = None
+            self._agent_reconcile(pending, missed)
+            self._agent_write_status(pending=pending)
+        except Exception:
+            LOG.debug("could not sync agent status file", exc_info=True)
+
+    def _agent_effective_pending(self, pending) -> list:
+        items: list = []
+        seen_tokens: set[int] = set()
+        for item in pending or ():
+            if isinstance(item, dict):
+                token = self._agent_token(item.get("token"))
+            else:
+                token = self._agent_token(getattr(item, "token", None))
+            if token:
+                seen_tokens.add(token)
+            items.append(item)
+        # Tokens resolved by the UI stay visible as pending until the matching
+        # pending_confirmed arrives, so --agent-wait never resolves in the gap
+        # between pending_removed and confirmation.
+        for token in sorted(self._agent_awaiting_confirm):
+            if token in seen_tokens:
+                continue
+            meta = self._agent_meta_by_token.get(token) or {"token": token}
+            items.append(dict(meta))
+            seen_tokens.add(token)
+        return items
+
+    def _agent_write_status(self, pending=None) -> None:
+        if (
+            not self._agent_signal_enabled
+            or self._shutting_down
+            or not self._agent_started
+        ):
+            return
+        try:
+            if pending is None:
+                pending = self._agent_current_pending()
+            pending = self._agent_effective_pending(pending)
+            status = agent_signal.build_status(
+                pending=pending,
+                recent_decisions=self._agent_recent_decisions,
+                mask=self._mask,
+                connected=self.connected,
+                protected=self.protected,
+                pid=os.getpid(),
+                instance=self._agent_status_token,
+            )
+            agent_signal.write_status(status, self._agent_status_path)
+            self._agent_status_owned = True
+        except Exception:
+            LOG.debug("could not write agent status file", exc_info=True)
+
+    def _agent_clear_status(self) -> None:
+        if not self._agent_signal_enabled or not self._agent_status_owned:
+            return
+        try:
+            status = agent_signal.read_status(self._agent_status_path)
+            if status is None:
+                return
+            gatekeeper = status.get("gatekeeper")
+            if (
+                not isinstance(gatekeeper, dict)
+                or gatekeeper.get("instance") != self._agent_status_token
+            ):
+                # Another Gatekeeper instance replaced the status file; never
+                # remove a file this controller no longer owns.
+                self._agent_status_owned = False
+                return
+            agent_signal.clear_status(self._agent_status_path)
+            self._agent_status_owned = False
+        except Exception:
+            LOG.debug("could not clear agent status file", exc_info=True)
+
     # -- Gatekeeper lookup helper allow rules ------------------------------
 
     def _lookup_helper_paths(self) -> list[tuple[str, str]]:
@@ -393,12 +1288,12 @@ class GatekeeperController(QObject):
         if not getattr(getattr(self.worker, "resolver", None), "enabled", True):
             return []
         helpers: list[tuple[str, str]] = []
-        whois = shutil.which("whois")
+        whois = _trusted_helper_path("whois")
         if whois:
             helpers.append(
                 (whois, "Gatekeeper can look up domain owners with WHOIS — Always")
             )
-        getent = shutil.which("getent")
+        getent = _trusted_helper_path("getent")
         if getent:
             helpers.append(
                 (getent, "Gatekeeper can look up host names (reverse DNS) — Always")
@@ -496,14 +1391,15 @@ class GatekeeperController(QObject):
     def _load_auto_config(self) -> autopolicy.AutoConfig:
         def flag(key: str, default: bool) -> bool:
             try:
-                return bool(self.settings.value(key, default, type=bool))
+                raw = self.settings.value(key, default)
             except Exception:
                 return bool(default)
+            return _strict_bool_setting(raw, bool(default))
 
         return autopolicy.AutoConfig(
             enabled=flag("auto/enabled", False),
-            allow_loopback=flag("auto/loopback", True),
-            allow_standard_processes=flag("auto/standard_processes", True),
+            allow_loopback=flag("auto/loopback", False),
+            allow_standard_processes=flag("auto/standard_processes", False),
             learn=flag("auto/learn", False),
         )
 
@@ -525,7 +1421,9 @@ class GatekeeperController(QObject):
                 continue
             seen.add(entry.key)
             entries.append(entry)
-        entries.sort(key=lambda e: (e.added_at, e.app_key, e.destination))
+        entries.sort(
+            key=lambda e: (e.added_at, e.peer, e.app_key, e.destination)
+        )
         return entries[-_AUTO_LEARNED_LIMIT:]
 
     def _save_auto_learned(self) -> None:
@@ -633,8 +1531,274 @@ class GatekeeperController(QObject):
             self._emit_auto_state()
         return removed
 
-    def _learned_key_set(self) -> set:
-        return {entry.key for entry in self._auto_learned}
+    def _learned_key_set(self, peer: str | None = None) -> set:
+        if peer is None:
+            return {
+                entry.key for entry in self._auto_learned if entry.peer
+            }
+        peer_text = str(peer or "").strip()
+        if not peer_text:
+            return set()
+        return {
+            entry.key
+            for entry in self._auto_learned
+            if entry.peer == peer_text
+        }
+
+    def _peer_subscribed(self, peer: str) -> bool:
+        """Best-effort subscription/online guard when the service exposes it.
+
+        Services without node_snapshots (lightweight stand-ins) rely on
+        get_rules(peer=...) failing closed instead.
+        """
+        snapshots_fn = getattr(self.service, "node_snapshots", None)
+        if not callable(snapshots_fn):
+            return True
+        try:
+            snapshots = snapshots_fn()
+        except Exception:
+            LOG.exception("could not read node snapshots for peer %s", peer)
+            return False
+        if not isinstance(snapshots, (list, tuple)):
+            return False
+        for snapshot in snapshots:
+            if not isinstance(snapshot, dict):
+                continue
+            if str(snapshot.get("peer", "") or "") != peer:
+                continue
+            if not bool(snapshot.get("subscribed", False)):
+                return False
+            if "online" in snapshot and not bool(snapshot.get("online", False)):
+                return False
+            return True
+        return False
+
+    def _rules_for_peer(self, peer) -> list | None:
+        """Read rules for *peer*; return None when they are unavailable.
+
+        Never falls back to another peer's rules or an empty list, because
+        that would let auto-allow override a Block permission we failed to
+        read.
+        """
+        text = str(peer or "").strip()
+        if not text:
+            return None
+        if not self._peer_subscribed(text):
+            return None
+        try:
+            rules = self.service.get_rules(peer=text)
+        except TypeError:
+            # Minimal stand-ins without per-peer support cannot prove this
+            # peer's rules; fail closed instead of trusting the primary peer.
+            LOG.warning("service cannot read rules per peer; skipping auto policy")
+            return None
+        except Exception:
+            LOG.exception("could not read rules for peer %s", text)
+            return None
+        if not isinstance(rules, list):
+            return None
+        return list(rules)
+
+    @staticmethod
+    def _peer_is_local_unix(peer) -> bool:
+        return str(peer or "").strip().startswith("unix")
+
+    def _pending_token_set(self) -> set[int] | None:
+        try:
+            snapshot = self.service.pending_snapshot()
+        except Exception:
+            return None
+        tokens: set[int] = set()
+        for info in snapshot or ():
+            try:
+                token = int(getattr(info, "token", 0) or 0)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if token:
+                tokens.add(token)
+        return tokens
+
+    @staticmethod
+    def _result_resolved_count(res) -> int | None:
+        raw = getattr(res, "resolved_tokens", None)
+        if raw is None:
+            return None
+        try:
+            count = int(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if count < 0:
+            return None
+        return count
+
+    def _resolved_token_ids(
+        self,
+        res,
+        requested_tokens,
+        *,
+        allow_missing_count: bool,
+        ignore_stale: bool,
+    ) -> list[int] | None:
+        """Return exact resolved token IDs, or None when the result is unusable.
+
+        Prefers the daemon's authoritative ``resolved_token_ids`` list.  For
+        older stand-ins that only expose ``resolved_tokens`` this falls back
+        to the previous count/pending-diff logic (and fails closed on an
+        ambiguous subset).
+        """
+        requested: list[int] = []
+        seen: set[int] = set()
+        for token in requested_tokens:
+            if isinstance(token, bool):
+                continue
+            try:
+                value = int(token)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if value and value not in seen:
+                seen.add(value)
+                requested.append(value)
+        if not requested:
+            return None
+        try:
+            raw_ids = getattr(res, "resolved_token_ids", None)
+        except Exception:
+            return None
+        if raw_ids is not None:
+            if isinstance(raw_ids, (str, bytes, bytearray, dict)):
+                return None
+            try:
+                raw_list = list(raw_ids)
+            except TypeError:
+                return None
+            resolved_set: set[int] = set()
+            for item in raw_list:
+                if isinstance(item, bool):
+                    return None
+                try:
+                    value = int(item)
+                except (TypeError, ValueError, OverflowError):
+                    return None
+                if value <= 0 or value in resolved_set:
+                    return None
+                resolved_set.add(value)
+            if not resolved_set or not resolved_set.issubset(seen):
+                return None
+            return [token for token in requested if token in resolved_set]
+        count = self._result_resolved_count(res)
+        if count is None:
+            if not allow_missing_count:
+                return None
+            if ignore_stale:
+                pending_after = self._pending_token_set()
+                if pending_after is None:
+                    return None
+                resolved = [
+                    token for token in requested if token not in pending_after
+                ]
+                return resolved or None
+            return list(requested)
+        if count <= 0 or count > len(requested):
+            return None
+        if count == len(requested):
+            return list(requested)
+        pending_after = self._pending_token_set()
+        if pending_after is None:
+            return None
+        gone = [token for token in requested if token not in pending_after]
+        if len(gone) != count or not gone:
+            return None
+        return gone
+
+    def _queue_learn_entries(
+        self,
+        candidates_by_token: dict[int, autopolicy.LearnedAllow],
+        requested_tokens,
+        res,
+        *,
+        ignore_stale: bool,
+    ) -> None:
+        """Remember learned candidates until AskRule delivery is confirmed."""
+        if not candidates_by_token:
+            return
+        requested: list[int] = []
+        seen: set[int] = set()
+        for token in requested_tokens:
+            if isinstance(token, bool):
+                continue
+            try:
+                value = int(token)
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if value and value not in seen:
+                seen.add(value)
+                requested.append(value)
+        if not requested:
+            return
+        rule = getattr(res, "rule", None)
+        rules_payload = getattr(res, "rules", None) or ()
+        if rule is None and not any(r is not None for r in rules_payload):
+            for token in requested:
+                self._pending_learn.pop(token, None)
+                self._early_learn_confirm.pop(token, None)
+            return
+        resolved = self._resolved_token_ids(
+            res,
+            requested,
+            allow_missing_count=True,
+            ignore_stale=ignore_stale,
+        )
+        if not resolved:
+            for token in requested:
+                self._pending_learn.pop(token, None)
+                self._early_learn_confirm.pop(token, None)
+            return
+        resolved_set = set(resolved)
+        for token in requested:
+            if token not in resolved_set:
+                self._pending_learn.pop(token, None)
+                self._early_learn_confirm.pop(token, None)
+        for token in resolved:
+            entry = candidates_by_token.get(token)
+            if entry is None:
+                continue
+            early = self._early_learn_confirm.pop(token, None)
+            if early is not None:
+                early_rule = early.get("rule") if isinstance(early, dict) else None
+                if not self._rule_is_allow_once(early_rule):
+                    continue
+                confirmed_peer = (
+                    str(early.get("peer", "") or "").strip()
+                    if isinstance(early, dict)
+                    else ""
+                )
+                if (
+                    entry.peer
+                    and confirmed_peer
+                    and confirmed_peer != entry.peer
+                ):
+                    continue
+                try:
+                    self._record_learned([entry])
+                except Exception:
+                    LOG.exception("could not record learned allow")
+                continue
+            self._pending_learn[token] = entry
+        while len(self._pending_learn) > _AUTO_TOKEN_SUPPRESS_LIMIT:
+            self._pending_learn.pop(next(iter(self._pending_learn)))
+
+    def _trim_auto_tracking(self) -> None:
+        while len(self._auto_tokens) > _AUTO_TOKEN_SUPPRESS_LIMIT:
+            token = self._auto_tokens.pop()
+            self._pending_auto_records.pop(token, None)
+            self._pending_auto_peers.pop(token, None)
+            self._auto_confirmed.pop(token, None)
+        while len(self._pending_auto_records) > _AUTO_TOKEN_SUPPRESS_LIMIT:
+            token = next(iter(self._pending_auto_records))
+            self._pending_auto_records.pop(token, None)
+            self._pending_auto_peers.pop(token, None)
+            self._auto_confirmed.pop(token, None)
+            self._auto_tokens.discard(token)
 
     def _apply_auto_policy(self) -> int:
         """Answer qualifying pending requests with a one-time Allow.
@@ -642,6 +1806,8 @@ class GatekeeperController(QObject):
         Runs only when the user has explicitly enabled automatic decisions.
         Returns the number of paused AskRule tokens allowed.  Never creates a
         persistent rule and never overrides an existing Block permission.
+        Audit records and log lines are committed only after the matching
+        pending_confirmed event with an Allow+Once rule arrives.
         """
         if self._shutting_down or not self._auto_config.enabled:
             return 0
@@ -652,92 +1818,132 @@ class GatekeeperController(QObject):
             return 0
         if not pending:
             return 0
-        try:
-            rules = self.service.get_rules()
-        except Exception:
-            rules = []
-        learned_keys = self._learned_key_set()
         resolved = 0
         for group in group_pending(pending):
+            peer = getattr(group.representative, "peer", None)
+            if not peer and getattr(group, "group_key", None):
+                peer = group.group_key[0]
+            rules = self._rules_for_peer(peer)
+            if rules is None:
+                # Rules unavailable for this peer: fail closed and leave the
+                # request waiting rather than assuming no Block permission.
+                continue
+            path_checker = None
+            if not self._peer_is_local_unix(peer):
+                # Standard-process trust relies on this machine's filesystem;
+                # it is meaningless for a remote protection engine.
+                path_checker = lambda _path: False
             conn = group.representative.connection
             try:
                 decision = autopolicy.evaluate_connection(
                     conn,
                     self._auto_config,
                     rules=rules,
-                    learned_keys=learned_keys,
+                    learned_keys=self._learned_key_set(peer),
+                    path_checker=path_checker,
+                    peer=str(peer or "").strip(),
                 )
             except Exception:
                 LOG.exception("automatic decision evaluation failed")
                 continue
             if decision is None:
                 continue
-            tokens = [int(token) for token in group.tokens]
+            try:
+                tokens = [int(token) for token in group.tokens]
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if not tokens:
+                continue
+            live_set = self._pending_token_set()
+            if live_set is None:
+                continue
+            tokens = [token for token in tokens if token in live_set]
             if not tokens:
                 continue
             # Add to the suppression set before resolving: AskRule can wake
             # and emit pending_confirmed before resolve_pending() returns.
             for token in tokens:
                 self._auto_tokens.add(token)
-            while len(self._auto_tokens) > _AUTO_TOKEN_SUPPRESS_LIMIT:
-                self._auto_tokens.pop()
+            self._trim_auto_tracking()
             try:
                 res = self.service.resolve_pending(
-                    tokens, ACTION_ALLOW, DURATION_ONCE, scope="app"
+                    tokens,
+                    ACTION_ALLOW,
+                    DURATION_ONCE,
+                    scope="app",
+                    ignore_stale=True,
                 )
             except Exception:
                 res = None
                 LOG.exception("automatic allow failed for a pending group")
             if res is None or not getattr(res, "ok", False):
-                for token in tokens:
-                    self._auto_tokens.discard(token)
+                self._discard_auto_tracking(tokens)
                 continue
-            record = autopolicy.AutoRecord(
-                at=time.time(),
-                token=int(group.representative.token),
-                tokens=tuple(tokens),
-                connection=clone(conn),
-                code=decision.code,
-                reason=decision.reason,
+            resolved_tokens = self._resolved_token_ids(
+                res,
+                tokens,
+                allow_missing_count=False,
+                ignore_stale=True,
             )
-            self._auto_decisions.append(record)
-            if len(self._auto_decisions) > _AUTO_LOG_LIMIT:
-                self._auto_decisions = self._auto_decisions[-_AUTO_LOG_LIMIT:]
-            resolved += len(tokens)
-            LOG.info(
-                "auto-allowed %s -> %s (%s)",
-                str(getattr(conn, "process_path", "") or "unknown app"),
-                str(
-                    getattr(conn, "dst_host", "")
-                    or getattr(conn, "dst_ip", "")
-                    or "destination"
-                ),
-                decision.code,
-            )
+            rule = getattr(res, "rule", None)
+            if not resolved_tokens or rule is None:
+                # Stale/empty or malformed success: never log or suppress it.
+                self._discard_auto_tracking(tokens)
+                continue
+            resolved_set = set(resolved_tokens)
+            self._agent_mark_resolved_result(res, resolved_tokens)
+            for token in tokens:
+                if token not in resolved_set:
+                    self._auto_tokens.discard(token)
+                    self._pending_auto_records.pop(token, None)
+                    self._pending_auto_peers.pop(token, None)
+                    self._auto_confirmed.pop(token, None)
+            peer_text = str(peer or "").strip()
+            for token in resolved_tokens:
+                record = autopolicy.AutoRecord(
+                    at=time.time(),
+                    token=token,
+                    tokens=(token,),
+                    connection=clone(conn),
+                    code=decision.code,
+                    reason=decision.reason,
+                )
+                self._pending_auto_records[token] = record
+                self._pending_auto_peers[token] = peer_text
+                self._auto_tokens.add(token)
+                if token in self._auto_confirmed:
+                    try:
+                        self._finalize_auto_token(token)
+                    except Exception:
+                        LOG.exception(
+                            "could not finalize automatic decision record"
+                        )
+            self._trim_auto_tracking()
+            resolved += len(resolved_tokens)
         if resolved:
             try:
                 self._refresh_pending()
             except Exception:
                 LOG.exception("error refreshing pending decisions after auto allow")
-            self._emit_auto_state()
         return resolved
 
-    def _learn_candidates_for_tokens(self, tokens) -> list[autopolicy.LearnedAllow]:
+    def _learn_candidates_by_token(
+        self, tokens
+    ) -> dict[int, autopolicy.LearnedAllow]:
         if not (self._auto_config.enabled and self._auto_config.learn):
-            return []
+            return {}
         try:
             wanted = {int(token) for token in tokens}
         except (TypeError, ValueError, OverflowError):
-            return []
+            return {}
         if not wanted:
-            return []
+            return {}
         try:
             pending = self.service.pending_snapshot()
         except Exception:
-            return []
+            return {}
         existing_keys = self._learned_key_set()
-        seen: set = set()
-        entries: list[autopolicy.LearnedAllow] = []
+        entries: dict[int, autopolicy.LearnedAllow] = {}
         for info in pending:
             try:
                 token = int(info.token)
@@ -756,12 +1962,22 @@ class GatekeeperController(QObject):
                     label = app_info(path, args).name
             except Exception:
                 label = ""
+            peer = str(getattr(info, "peer", "") or "").strip()
             entry = autopolicy.learned_entry_for_connection(
-                conn, app_label=label
+                conn, app_label=label, peer=peer
             )
             if entry is None:
                 continue
-            if entry.key in existing_keys or entry.key in seen:
+            if entry.key in existing_keys:
+                continue
+            entries[token] = entry
+        return entries
+
+    def _learn_candidates_for_tokens(self, tokens) -> list[autopolicy.LearnedAllow]:
+        entries: list[autopolicy.LearnedAllow] = []
+        seen: set = set()
+        for entry in self._learn_candidates_by_token(tokens).values():
+            if entry.key in seen:
                 continue
             seen.add(entry.key)
             entries.append(entry)
@@ -781,7 +1997,7 @@ class GatekeeperController(QObject):
             return
         ordered = sorted(
             by_key.values(),
-            key=lambda e: (e.added_at, e.app_key, e.destination),
+            key=lambda e: (e.added_at, e.peer, e.app_key, e.destination),
         )
         if len(ordered) > _AUTO_LEARNED_LIMIT:
             ordered = ordered[-_AUTO_LEARNED_LIMIT:]
@@ -796,9 +2012,15 @@ class GatekeeperController(QObject):
         if enabled == self._mask:
             return
         self._mask = enabled
+        try:
+            self.worker.set_lookups_enabled(not enabled)
+        except Exception:
+            pass
         self.settings.setValue("privacy/mask", enabled)
         self.settings.sync()
         self.mask_changed.emit(enabled)
+        if self._agent_signal_enabled:
+            self._agent_write_status()
 
     def toggle_mask(self) -> None:
         self.set_mask(not self._mask)
@@ -930,12 +2152,14 @@ class GatekeeperController(QObject):
         # Core resolve only builds the rule and wakes AskRule threads; it
         # never blocks on gRPC, so it is safe on the GUI thread.
         token_list = list(tokens)
-        learn_entries: list[autopolicy.LearnedAllow] = []
+        candidates: dict[int, autopolicy.LearnedAllow] = {}
         if learn and action == ACTION_ALLOW and duration == DURATION_ONCE:
             try:
-                learn_entries = self._learn_candidates_for_tokens(token_list)
+                candidates = self._learn_candidates_by_token(token_list)
             except Exception:
                 LOG.exception("could not collect learned allow candidates")
+        if candidates:
+            self._provisional_learn.update(candidates)
         try:
             if ignore_stale:
                 res = self.service.resolve_pending(
@@ -947,19 +2171,42 @@ class GatekeeperController(QObject):
                 )
         except Exception as exc:
             LOG.exception("resolve_pending failed")
+            for key in candidates:
+                self._provisional_learn.pop(key, None)
+            for token in token_list:
+                try:
+                    self._early_learn_confirm.pop(int(token), None)
+                except (TypeError, ValueError, OverflowError):
+                    pass
             return OperationResult(False, str(exc))
         if res.ok:
+            self._agent_mark_resolved_result(
+                res, token_list, ignore_stale=ignore_stale
+            )
             # Remove the card/banner immediately; do not wait for the coalesced
             # timer or for the daemon RPC to finish returning.
             try:
                 self._refresh_pending()
             except Exception:
                 LOG.exception("error refreshing pending decisions")
-            if learn_entries:
+            if candidates:
                 try:
-                    self._record_learned(learn_entries)
+                    self._queue_learn_entries(
+                        candidates,
+                        token_list,
+                        res,
+                        ignore_stale=ignore_stale,
+                    )
                 except Exception:
-                    LOG.exception("could not record learned allow")
+                    LOG.exception("could not queue learned allow")
+        else:
+            for token in token_list:
+                try:
+                    self._early_learn_confirm.pop(int(token), None)
+                except (TypeError, ValueError, OverflowError):
+                    pass
+        for key in candidates:
+            self._provisional_learn.pop(key, None)
         return res
 
     def resolve_pending_groups(
@@ -973,31 +2220,11 @@ class GatekeeperController(QObject):
     ) -> OperationResult:
         """Resolve multiple matching pending groups with one shared rule."""
         groups_in = [list(group) for group in token_groups]
-        learn_entries: list[autopolicy.LearnedAllow] = []
-        if learn and action == ACTION_ALLOW and duration == DURATION_ONCE:
-            try:
-                seen: set = set()
-                for group_tokens in groups_in:
-                    for entry in self._learn_candidates_for_tokens(group_tokens):
-                        if entry.key in seen:
-                            continue
-                        seen.add(entry.key)
-                        learn_entries.append(entry)
-            except Exception:
-                LOG.exception("could not collect learned allow candidates")
         fn = getattr(self.service, "resolve_pending_groups", None)
-        try:
-            if callable(fn):
-                res = fn(
-                    groups_in,
-                    action,
-                    duration,
-                    scope=scope,
-                    ignore_stale=ignore_stale,
-                )
-            else:
-                # Compatibility fallback for lightweight test/controller
-                # stand-ins: sequential resolution (no cross-group sharing).
+        if not callable(fn):
+            # Compatibility fallback for lightweight test/controller
+            # stand-ins: sequential resolution (no cross-group sharing).
+            try:
                 results = []
                 for group_tokens in groups_in:
                     res = self.resolve_pending(
@@ -1009,34 +2236,88 @@ class GatekeeperController(QObject):
                         learn=learn,
                     )
                     if not res.ok:
-                        break
+                        return res
                     results.append(res)
-                else:
-                    res = OperationResult(
-                        True, rule=results[0].rule if results else None
+            except Exception as exc:
+                LOG.exception("resolve_pending_groups failed")
+                return OperationResult(False, str(exc))
+            combined = OperationResult(True, rule=results[0].rule if results else None)
+            combined.resolved_tokens = sum(
+                int(getattr(item, "resolved_tokens", 0) or 0)
+                for item in results
+            )
+            combined_ids: list[int] = []
+            for item in results:
+                ids = getattr(item, "resolved_token_ids", None)
+                if isinstance(ids, (list, tuple)):
+                    for token in ids:
+                        try:
+                            value = int(token)
+                        except (TypeError, ValueError, OverflowError):
+                            continue
+                        if value and value not in combined_ids:
+                            combined_ids.append(value)
+            if combined_ids:
+                combined.resolved_token_ids = combined_ids
+            combined.resolved_groups = len(results)
+            combined.rules = [item.rule for item in results if item.rule is not None]
+            return combined
+        candidates: dict[int, autopolicy.LearnedAllow] = {}
+        if learn and action == ACTION_ALLOW and duration == DURATION_ONCE:
+            try:
+                for group_tokens in groups_in:
+                    candidates.update(
+                        self._learn_candidates_by_token(group_tokens)
                     )
-                    res.resolved_tokens = sum(
-                        int(getattr(item, "resolved_tokens", 0))
-                        for item in results
-                    )
-                    res.resolved_groups = len(results)
-                    res.rules = [
-                        item.rule for item in results if item.rule is not None
-                    ]
-                    return res
+            except Exception:
+                LOG.exception("could not collect learned allow candidates")
+        all_tokens = [token for group_tokens in groups_in for token in group_tokens]
+        if candidates:
+            self._provisional_learn.update(candidates)
+        try:
+            res = fn(
+                groups_in,
+                action,
+                duration,
+                scope=scope,
+                ignore_stale=ignore_stale,
+            )
         except Exception as exc:
             LOG.exception("resolve_pending_groups failed")
+            for key in candidates:
+                self._provisional_learn.pop(key, None)
+            for token in all_tokens:
+                try:
+                    self._early_learn_confirm.pop(int(token), None)
+                except (TypeError, ValueError, OverflowError):
+                    pass
             return OperationResult(False, str(exc))
         if res.ok:
+            self._agent_mark_resolved_result(
+                res, all_tokens, ignore_stale=ignore_stale
+            )
             try:
                 self._refresh_pending()
             except Exception:
                 LOG.exception("error refreshing pending decisions")
-            if learn_entries:
+            if candidates:
                 try:
-                    self._record_learned(learn_entries)
+                    self._queue_learn_entries(
+                        candidates,
+                        all_tokens,
+                        res,
+                        ignore_stale=ignore_stale,
+                    )
                 except Exception:
-                    LOG.exception("could not record learned allow")
+                    LOG.exception("could not queue learned allow")
+        else:
+            for token in all_tokens:
+                try:
+                    self._early_learn_confirm.pop(int(token), None)
+                except (TypeError, ValueError, OverflowError):
+                    pass
+        for key in candidates:
+            self._provisional_learn.pop(key, None)
         return res
 
     # -- async rule operations --------------------------------------------

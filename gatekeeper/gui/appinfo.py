@@ -416,21 +416,46 @@ def _builtin_for(basename: str) -> Optional[Tuple[str, str, str]]:
     return None
 
 
+def _decode_text(value: object) -> str:
+    """Decode bytes-like paths/args safely without producing Python repr text."""
+    if value is None:
+        return ""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        try:
+            return bytes(value).decode("utf-8", "replace")
+        except Exception:
+            return ""
+    if isinstance(value, str):
+        return value
+    try:
+        return str(value)
+    except Exception:
+        return ""
+
+
 def _normalize_args(process_args: Sequence[str]) -> List[str]:
     if not process_args:
         return []
     try:
-        if isinstance(process_args, bytes):
-            process_args = process_args.decode("utf-8", "replace")
+        if isinstance(process_args, (bytes, bytearray, memoryview)):
+            process_args = bytes(process_args).decode("utf-8", "replace")
         if isinstance(process_args, str):
             try:
                 return shlex.split(process_args)
             except Exception:
                 return process_args.split()
-        return [str(a) if a is not None else "" for a in process_args]
+        out: List[str] = []
+        for item in process_args:
+            if isinstance(item, (bytes, bytearray, memoryview)):
+                out.append(_decode_text(item))
+            elif isinstance(item, (list, tuple)):
+                out.extend(_normalize_args(item))
+            else:
+                out.append(_decode_text(item))
+        return out
     except Exception:
         try:
-            return [str(process_args[0])] if process_args[0] else []
+            return [_decode_text(process_args[0])] if process_args[0] else []
         except Exception:
             return []
 
@@ -480,7 +505,7 @@ def app_info(process_path: str, process_args: Sequence[str] = ()) -> AppInfo:
     given (never rewritten to a realpath).
     """
     try:
-        given_path = process_path if isinstance(process_path, str) else str(process_path or "")
+        given_path = _decode_text(process_path)
         args = _normalize_args(process_args)
         effective_path = given_path
         if not effective_path.strip() and args:

@@ -57,9 +57,13 @@ from gatekeeper.rules import (  # noqa: E402
     rule_matches_fields,
 )
 from gatekeeper.services import (  # noqa: E402
+    LinuxService,
     SERVICE_BY_KEY,
+    _clean_ports,
     build_service_block_rule,
+    format_port_ranges,
     matching_service_rules,
+    ports_label,
     rule_matches_service,
 )
 
@@ -162,7 +166,7 @@ class RuleMatchingDispatchTests(unittest.TestCase):
             (OPERAND_PROCESS_ID, r"^42\d+$", self.fields),
             (OPERAND_USER_ID, r"^1000$", self.fields),
             (OPERAND_DEST_IP, r"^2001:db8::1$", self.fields),
-            (OPERAND_DEST_HOST, r"^www\.example\.com$", self.fields),
+            (OPERAND_DEST_HOST, r"^WWW\.Example\.COM$", self.fields),
             (OPERAND_DEST_PORT, r"^44[0-9]$", self.fields),
             (OPERAND_PROTOCOL, r"^tcp6$", self.fields),
         ]
@@ -610,6 +614,59 @@ class FakeService:
         }
 
 
+class ServicePortHelperTests(unittest.TestCase):
+    def test_malformed_ports_are_ignored(self):
+        malformed = [
+            "443",
+            "abc",
+            None,
+            [],
+            {},
+            float("inf"),
+            float("nan"),
+            -1,
+            0,
+            70000,
+            True,
+            443.5,
+            "631",
+            515,
+            9100,
+        ]
+        self.assertEqual(format_port_ranges(malformed), "443, 515, 631, 9100")
+        self.assertEqual(
+            format_port_ranges(["137", "138", "139", "bad", 445]),
+            "137–139, 445",
+        )
+        self.assertEqual(ports_label(["abc", None]), "port")
+        self.assertEqual(ports_label([443, "443", 443.0]), "port 443")
+        self.assertEqual(ports_label([443, 444]), "ports 443, 444")
+        self.assertEqual(format_port_ranges(None), "")
+        self.assertEqual(format_port_ranges(123), "")
+
+    def test_string_containers_are_not_treated_as_port_iterables(self):
+        for container in ("443", b"443", bytearray(b"443")):
+            with self.subTest(container=container):
+                self.assertEqual(_clean_ports(container), ())
+                self.assertEqual(format_port_ranges(container), "")
+                self.assertEqual(ports_label(container), "port")
+        self.assertEqual(_clean_ports((p for p in (443, 445, 443))), (443, 445))
+        self.assertEqual(
+            format_port_ranges(iter([80, 81, 82, 443])), "80–82, 443"
+        )
+        self.assertEqual(ports_label({443, 445}), "ports 443, 445")
+
+    def test_service_block_rule_ignores_bad_ports(self):
+        service = LinuxService(
+            "badports",
+            "Broken ports",
+            ("abc", None, float("inf"), 80, 70000, 443),
+            "test",
+        )
+        rule = build_service_block_rule(service)
+        self.assertEqual(rule.operator.data, "^(80|443)$")
+
+
 class ServicePresetTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -1028,14 +1085,18 @@ class LookupHelperAutoAllowTests(unittest.TestCase):
         self.assertTrue(predicate(), "condition not met before timeout")
 
     @staticmethod
-    def _which(name):
+    def _helper_path(name):
         return {"whois": "/usr/bin/whois", "getent": "/usr/bin/getent"}.get(name)
+
+    def _patch_helpers(self):
+        return mock.patch(
+            "gatekeeper.gui.controller._trusted_helper_path",
+            side_effect=self._helper_path,
+        )
 
     def test_disabled_resolver_creates_no_lookup_rules(self):
         controller = self._make_controller(whois_enabled=False)
-        with mock.patch(
-            "gatekeeper.gui.controller.shutil.which", side_effect=self._which
-        ):
+        with self._patch_helpers():
             controller._ensure_lookup_helpers_async()
             self._pump_until(lambda: not controller._lookup_helpers_inflight)
         self.assertEqual(self.service.get_rules(), [])
@@ -1043,9 +1104,7 @@ class LookupHelperAutoAllowTests(unittest.TestCase):
 
     def test_adds_visible_always_allow_rules_once(self):
         controller = self._make_controller()
-        with mock.patch(
-            "gatekeeper.gui.controller.shutil.which", side_effect=self._which
-        ):
+        with self._patch_helpers():
             controller._ensure_lookup_helpers_async()
             self._pump_until(lambda: len(self.service.get_rules()) == 2)
             self._pump_until(lambda: len(controller.rules) == 2)
@@ -1087,9 +1146,7 @@ class LookupHelperAutoAllowTests(unittest.TestCase):
         )
         existing.description = "User blocked whois"
         controller = self._make_controller(rules=[existing])
-        with mock.patch(
-            "gatekeeper.gui.controller.shutil.which", side_effect=self._which
-        ):
+        with self._patch_helpers():
             controller._ensure_lookup_helpers_async()
             self._pump_until(lambda: len(self.service.get_rules()) == 2)
             self._pump_until(lambda: len(controller.rules) == 2)
@@ -1117,9 +1174,7 @@ class LookupHelperAutoAllowTests(unittest.TestCase):
             return original_add(rule)
 
         self.service.add_rule = flaky_add
-        with mock.patch(
-            "gatekeeper.gui.controller.shutil.which", side_effect=self._which
-        ):
+        with self._patch_helpers():
             controller._ensure_lookup_helpers_async()
             self._pump_until(
                 lambda: len(self.service.get_rules()) == 2
@@ -1148,9 +1203,7 @@ class LookupHelperAutoAllowTests(unittest.TestCase):
             return original_add(rule)
 
         self.service.add_rule = blocking_add
-        with mock.patch(
-            "gatekeeper.gui.controller.shutil.which", side_effect=self._which
-        ):
+        with self._patch_helpers():
             controller._ensure_lookup_helpers_async()
             self.assertTrue(started.wait(2.0))
             # A reconnect/subscribe event arrives while the add is in flight.

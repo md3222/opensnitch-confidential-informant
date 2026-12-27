@@ -68,12 +68,16 @@ from .widgets import (
     ThemeTile,
     TreeSectionHeader,
     ProtectionBanner,
+    clear_icon_caches,
     clear_layout,
     format_elapsed,
     format_last_seen,
     make_badge,
+    masked_app_label,
     masked_rule_sentence,
     preserve_scroll,
+    connection_identity,
+    preferred_context_view,
     _sampled_rule_scope_label,
 )
 
@@ -185,11 +189,206 @@ def connection_like_for_view(view: ConnectionView):
     )
 
 
+def _context_destination_label(view: ConnectionView, mask: bool) -> str:
+    """Exact endpoint for context-menu labels (mask-aware)."""
+    if mask:
+        return "Hidden destination"
+    host = str(getattr(view, "remote_host", "") or "").strip()
+    if host in ("*", "0.0.0.0", "::", "?"):
+        host = str(getattr(view, "dst_host", "") or "").strip()
+    if not host:
+        return display_destination(view, False)
+    port = getattr(view, "remote_port", 0) or 0
+    return display_endpoint(host, port, False)
+
+
+def _pending_connections_for_groups(controller, pending_groups) -> list:
+    by_token = {}
+    for info in list(getattr(controller, "pending", []) or []):
+        try:
+            by_token[int(getattr(info, "token", 0) or 0)] = info
+        except Exception:
+            continue
+    connections = []
+    for group in pending_groups or []:
+        for raw_token in group or []:
+            try:
+                token = int(raw_token)
+            except (TypeError, ValueError):
+                continue
+            info = by_token.get(token)
+            if info is not None:
+                connections.append(info.connection)
+    return connections
+
+
+def _resolve_pending_for_block(
+    controller,
+    pending_groups,
+    action,
+    duration,
+    scope,
+    ignore_stale=True,
+):
+    try:
+        if len(pending_groups) == 1:
+            return controller.resolve_pending(
+                pending_groups[0],
+                action,
+                duration,
+                scope=scope,
+                ignore_stale=ignore_stale,
+            )
+        return controller.resolve_pending_groups(
+            pending_groups,
+            action,
+            duration,
+            scope=scope,
+            ignore_stale=ignore_stale,
+        )
+    except TypeError:
+        # Compatibility with lightweight controllers that do not accept
+        # ignore_stale.
+        if len(pending_groups) == 1:
+            return controller.resolve_pending(
+                pending_groups[0], action, duration, scope=scope
+            )
+        return controller.resolve_pending_groups(
+            pending_groups, action, duration, scope=scope
+        )
+
+
+_HANDLED_PENDING_CONFIRMATIONS: dict = {}
+
+
+def _all_result_rules(res) -> list:
+    rules = []
+    seen = set()
+    for item in [getattr(res, "rule", None), *(getattr(res, "rules", None) or ())]:
+        if item is None:
+            continue
+        key = id(item)
+        name = str(getattr(item, "name", "") or "")
+        key = name or key
+        if key in seen:
+            continue
+        seen.add(key)
+        rules.append(item)
+    return rules
+
+
+def _persistent_rules_from_result(res) -> list:
+    persistent = []
+    seen = set()
+    for rule in _all_result_rules(res):
+        duration = str(getattr(rule, "duration", "") or "")
+        if duration == DURATION_ONCE:
+            continue
+        name = str(getattr(rule, "name", "") or "")
+        key = name or id(rule)
+        if key in seen:
+            continue
+        seen.add(key)
+        persistent.append(rule)
+    return persistent
+
+
+def _handled_confirmations_bucket(controller) -> dict:
+    try:
+        bucket = getattr(controller, "_gk_pending_confirmations_handled", None)
+        if not isinstance(bucket, dict):
+            bucket = {}
+            setattr(controller, "_gk_pending_confirmations_handled", bucket)
+        return bucket
+    except Exception:
+        return _HANDLED_PENDING_CONFIRMATIONS.setdefault(id(controller), {})
+
+
+def _mark_pending_confirmations_handled(controller, rules) -> None:
+    names = []
+    for rule in rules or ():
+        name = str(getattr(rule, "name", "") or "")
+        if name and name not in names:
+            names.append(name)
+    if not names:
+        return
+    now = time.time()
+    bucket = _handled_confirmations_bucket(controller)
+    for name, expires in list(bucket.items()):
+        if expires <= now:
+            bucket.pop(name, None)
+    for name in names:
+        bucket[name] = now + 15.0
+
+
+def _pending_confirmation_handled(controller, rule) -> bool:
+    name = str(getattr(rule, "name", "") or "")
+    if not name:
+        return False
+    bucket = _handled_confirmations_bucket(controller)
+    if not bucket:
+        return False
+    expires = bucket.get(name)
+    if expires is None:
+        return False
+    if expires <= time.time():
+        bucket.pop(name, None)
+        return False
+    return True
+
+
+def _view_app_label(view: ConnectionView, mask: bool) -> str:
+    raw = view.app_name or friendly_app_name(view.app_path)
+    return masked_app_label(
+        raw,
+        getattr(view, "app_description", ""),
+        getattr(view, "app_path", ""),
+        mask,
+    )
+
+
+def _blocked_scope_message(controller, view: ConnectionView, scope: str) -> str:
+    mask = bool(getattr(controller, "mask", False))
+    app_name = _view_app_label(view, mask)
+    if scope == SCOPE_APP:
+        return f"Blocked {app_name} from using the internet"
+    endpoint = _context_destination_label(view, mask)
+    return f"Blocked {app_name} → {endpoint}"
+
+
+def _delete_rules_sequentially(controller, names, on_complete) -> None:
+    remaining = [str(name) for name in names if name]
+    errors = []
+
+    def step() -> None:
+        if not remaining:
+            on_complete(not errors, errors[0] if errors else "")
+            return
+        name = remaining.pop(0)
+
+        def deleted(res) -> None:
+            if not getattr(res, "ok", False):
+                errors.append(str(getattr(res, "error", None) or "unknown error"))
+            step()
+
+        try:
+            controller.delete_rule_async(name, deleted)
+        except Exception as exc:
+            errors.append(str(exc))
+            step()
+
+    step()
+
+
 def block_connection_view(controller, view: ConnectionView, scope: str, toast, on_changed=None) -> bool:
     """Create an Always Block permission for a live socket row (undoable).
 
     Pending AskRule requests matching the row are resolved with the same deny
-    decision so the frozen prompt disappears with the rule applied.
+    decision so the frozen prompt disappears with the rule applied.  If the
+    chosen endpoint scope cannot be represented for every matched pending
+    request (for example one request has no destination address), nothing is
+    resolved and a clear message is shown instead of silently widening the
+    block to the whole app.
     """
     if view.is_inbound or view.is_listening:
         _toast_message(
@@ -207,12 +406,17 @@ def block_connection_view(controller, view: ConnectionView, scope: str, toast, o
             7000,
         )
         return False
-    app_name = view.app_name or friendly_app_name(view.app_path)
-    mask = bool(getattr(controller, "mask", False))
-    dest_text = display_destination(view, mask)
     connection_like = connection_like_for_view(view)
     effective_scope = scope
     if effective_scope == SCOPE_ENDPOINT and not connection_like.dst_ip:
+        _toast_message(
+            toast,
+            "Can't block only this address because this connection has no destination address. Choose Block app instead.",
+            None,
+            7000,
+        )
+        return False
+    if effective_scope not in (SCOPE_APP, SCOPE_ENDPOINT):
         effective_scope = SCOPE_APP
     pending_groups = []
     fn = getattr(controller, "pending_group_tokens_for_view", None)
@@ -223,53 +427,29 @@ def block_connection_view(controller, view: ConnectionView, scope: str, toast, o
             pending_groups = []
     if pending_groups:
         if effective_scope == SCOPE_ENDPOINT:
-            try:
-                tokens = set(int(t) for t in pending_groups[0])
-                for info in getattr(controller, "pending", []) or []:
-                    if int(getattr(info, "token", 0) or 0) in tokens:
-                        if not str(
-                            getattr(info.connection, "dst_ip", "") or ""
-                        ).strip():
-                            effective_scope = SCOPE_APP
-                        break
-            except Exception:
-                pass
-        try:
-            if len(pending_groups) == 1:
-                res = controller.resolve_pending(
-                    pending_groups[0],
-                    "deny",
-                    DURATION_ALWAYS,
-                    scope=effective_scope,
-                    ignore_stale=True,
+            matched_connections = _pending_connections_for_groups(
+                controller, pending_groups
+            )
+            if any(
+                not str(getattr(conn, "dst_ip", "") or "").strip()
+                for conn in matched_connections
+            ):
+                _toast_message(
+                    toast,
+                    "Can't block only this address: a matching waiting request has no destination address. Choose Block app instead.",
+                    None,
+                    7000,
                 )
-            else:
-                res = controller.resolve_pending_groups(
-                    pending_groups,
-                    "deny",
-                    DURATION_ALWAYS,
-                    scope=effective_scope,
-                    ignore_stale=True,
-                )
-        except TypeError:
-            try:
-                if len(pending_groups) == 1:
-                    res = controller.resolve_pending(
-                        pending_groups[0],
-                        "deny",
-                        DURATION_ALWAYS,
-                        scope=effective_scope,
-                    )
-                else:
-                    res = controller.resolve_pending_groups(
-                        pending_groups,
-                        "deny",
-                        DURATION_ALWAYS,
-                        scope=effective_scope,
-                    )
-            except Exception as exc:
-                _toast_message(toast, f"Couldn't block: {exc}", None, 7000)
                 return False
+        try:
+            res = _resolve_pending_for_block(
+                controller,
+                pending_groups,
+                "deny",
+                DURATION_ALWAYS,
+                effective_scope,
+                ignore_stale=True,
+            )
         except Exception as exc:
             _toast_message(toast, f"Couldn't block: {exc}", None, 7000)
             return False
@@ -281,6 +461,57 @@ def block_connection_view(controller, view: ConnectionView, scope: str, toast, o
                 7000,
             )
             return False
+        result_rules = _all_result_rules(res)
+        # AskRule confirmations for these rules will arrive asynchronously;
+        # this block flow already shows the authoritative undo toast.
+        _mark_pending_confirmations_handled(controller, result_rules)
+        try:
+            resolved_tokens = int(getattr(res, "resolved_tokens", 0) or 0)
+        except (TypeError, ValueError):
+            resolved_tokens = 0
+        if resolved_tokens == 0 and not result_rules:
+            _toast_message(
+                toast,
+                "That request was already decided or cancelled — nothing changed.",
+                None,
+                5000,
+            )
+            if on_changed:
+                try:
+                    on_changed()
+                except Exception:
+                    pass
+            return True
+        persistent = _persistent_rules_from_result(res)
+        persistent_names = [
+            str(getattr(rule, "name", "") or "")
+            for rule in persistent
+            if getattr(rule, "name", None)
+        ]
+        undo = None
+        if persistent_names:
+            def undo():
+                def finished(ok, error):
+                    if on_changed:
+                        try:
+                            on_changed()
+                        except Exception:
+                            pass
+                    _toast_message(
+                        toast,
+                        "Block removed"
+                        if ok
+                        else f"Couldn't undo: {error or 'unknown error'}",
+                        None,
+                        4000 if ok else 7000,
+                    )
+
+                _delete_rules_sequentially(controller, persistent_names, finished)
+
+        msg = _blocked_scope_message(controller, view, effective_scope)
+        if not persistent_names and result_rules:
+            msg += " once"
+        _toast_message(toast, msg, undo, 10000)
         if on_changed:
             try:
                 on_changed()
@@ -302,13 +533,16 @@ def block_connection_view(controller, view: ConnectionView, scope: str, toast, o
                 7000,
             )
             return
-        rule = res.rule
+        persistent = _persistent_rules_from_result(res)
+        persistent_names = [
+            str(getattr(rule, "name", "") or "")
+            for rule in persistent
+            if getattr(rule, "name", None)
+        ]
         undo = None
-        if rule is not None:
-            rule_name = rule.name
-
+        if persistent_names:
             def undo():
-                def restored(res2):
+                def finished(ok, error):
                     if on_changed:
                         try:
                             on_changed()
@@ -317,18 +551,17 @@ def block_connection_view(controller, view: ConnectionView, scope: str, toast, o
                     _toast_message(
                         toast,
                         "Block removed"
-                        if res2.ok
-                        else f"Couldn't undo: {res2.error or 'unknown error'}",
+                        if ok
+                        else f"Couldn't undo: {error or 'unknown error'}",
                         None,
-                        4000 if res2.ok else 7000,
+                        4000 if ok else 7000,
                     )
 
-                controller.delete_rule_async(rule_name, restored)
+                _delete_rules_sequentially(controller, persistent_names, finished)
 
-        if effective_scope == SCOPE_APP:
-            msg = f"Blocked {app_name} from using the internet"
-        else:
-            msg = f"Blocked {app_name} → {dest_text}"
+        msg = _blocked_scope_message(controller, view, effective_scope)
+        if not persistent_names and _all_result_rules(res):
+            msg += " once"
         _toast_message(toast, msg, undo, 10000)
 
     controller.add_rule_from_connection_async(
@@ -340,6 +573,16 @@ def block_connection_view(controller, view: ConnectionView, scope: str, toast, o
     )
     return True
 
+def _exec_context_menu(menu, pos):
+    menu.setToolTipsVisible(True)
+    try:
+        return menu.exec_(pos)
+    finally:
+        try:
+            menu.deleteLater()
+        except Exception:
+            pass
+
 
 def show_connection_context_menu(parent, controller, view: ConnectionView, mask: bool, toast, pos, on_changed=None) -> bool:
     """Right-click menu for connection lines: quick Block app / destination."""
@@ -349,53 +592,67 @@ def show_connection_context_menu(parent, controller, view: ConnectionView, mask:
             "Info only — receiving connections cannot be blocked here"
         )
         action.setEnabled(False)
-    elif not view.app_path:
+        menu.addSeparator()
+        info = menu.addAction(
+            "Incoming traffic is governed by the system firewall, not app permissions"
+        )
+        info.setEnabled(False)
+        _exec_context_menu(menu, pos)
+        return False
+    if not view.app_path:
         action = menu.addAction(
             "System process — shown for information only"
         )
         action.setEnabled(False)
-    else:
-        app_name = view.app_name or friendly_app_name(view.app_path)
-        dest = display_destination(view, mask)
-        block_app = menu.addAction(
-            f"Block {app_name} from using the internet"
-        )
-        block_app.setToolTip(
-            "Create an Always Block permission for this app. Undo is available in the toast."
-        )
-        block_dest = None
-        if view.remote_host and view.remote_host not in ("*", "0.0.0.0", "::", "?"):
-            block_dest = menu.addAction(f"Block {app_name} → {dest}")
-            block_dest.setToolTip(
-                "Deny this app to this address, port and protocol. Future connections are blocked; an existing socket may linger until the app closes it. Undo is available in the toast."
-            )
         menu.addSeparator()
-        info = menu.addAction(
-            "Blocks future connections — existing sockets may linger until closed"
-        )
+        if view.is_inbound or view.is_listening:
+            info_text = (
+                "Incoming traffic is governed by the system firewall, "
+                "not app permissions"
+            )
+        else:
+            info_text = (
+                "This process is owned by the system or another user, so "
+                "Gatekeeper cannot create an app permission for it"
+            )
+        info = menu.addAction(info_text)
         info.setEnabled(False)
-        chosen = menu.exec_(pos)
-        if chosen is block_app:
-            block_connection_view(
-                controller, view, SCOPE_APP, toast, on_changed=on_changed
-            )
-            return True
-        if block_dest is not None and chosen is block_dest:
-            block_connection_view(
-                controller,
-                view,
-                SCOPE_ENDPOINT,
-                toast,
-                on_changed=on_changed,
-            )
-            return True
+        _exec_context_menu(menu, pos)
         return False
+    app_name = _view_app_label(view, mask)
+    dest = _context_destination_label(view, mask)
+    block_app = menu.addAction(
+        f"Block {app_name} from using the internet"
+    )
+    block_app.setToolTip(
+        "Create an Always Block permission for this app. Undo is available in the toast."
+    )
+    block_dest = None
+    if view.remote_host and view.remote_host not in ("*", "0.0.0.0", "::", "?"):
+        block_dest = menu.addAction(f"Block {app_name} → {dest}")
+        block_dest.setToolTip(
+            "Deny this app to this address, port and protocol. Future connections are blocked; an existing socket may linger until the app closes it. Undo is available in the toast."
+        )
     menu.addSeparator()
     info = menu.addAction(
-        "Incoming traffic is governed by the system firewall, not app permissions"
+        "Blocks future connections — existing sockets may linger until closed"
     )
     info.setEnabled(False)
-    menu.exec_(pos)
+    chosen = _exec_context_menu(menu, pos)
+    if chosen is block_app:
+        block_connection_view(
+            controller, view, SCOPE_APP, toast, on_changed=on_changed
+        )
+        return True
+    if block_dest is not None and chosen is block_dest:
+        block_connection_view(
+            controller,
+            view,
+            SCOPE_ENDPOINT,
+            toast,
+            on_changed=on_changed,
+        )
+        return True
     return False
 
 
@@ -416,10 +673,12 @@ class ActivityPage(QtWidgets.QWidget):
         self._filter = "all"
         self._search = ""
         self._selected_key = None
+        self._selected_view = None
         self._inspector_sig = None
         self._parked_keys: set = set()
         self._pending_cards: list[PendingCard] = []
         self._confirmed_shown: dict[str, float] = {}
+        self._recent_persistent_confirmations: dict = {}
         self._tree_overrides: dict[str, bool] = {}
         self._last_expanded: dict[str, bool] = {}
         self._group_keys: list[str] = []
@@ -597,6 +856,18 @@ class ActivityPage(QtWidgets.QWidget):
 
     def _on_mask_changed(self, _mask: bool) -> None:
         self._inspector_sig = None
+        if self._decision_dialog is not None:
+            try:
+                self._decision_dialog.set_mask(bool(self.controller.mask))
+                if hasattr(self._decision_dialog, "detail_signature"):
+                    self._decision_dialog._detail_sig = (
+                        self._decision_dialog.detail_signature(
+                            self._decision_dialog.group,
+                            bool(self.controller.mask),
+                        )
+                    )
+            except Exception:
+                pass
         self._rebuild_pending()
         self._rebuild_connections(force_inspector=True)
         self._update_auto_box()
@@ -611,10 +882,13 @@ class ActivityPage(QtWidgets.QWidget):
         state_fn = getattr(self.controller, "auto_state", None)
         state = state_fn() if callable(state_fn) else {}
         decisions = list((state or {}).get("decisions") or [])
+        mask = bool(getattr(self.controller, "mask", False))
         if not decisions:
             if self.auto_label.text():
                 self.auto_label.setText("")
-            if box.isVisible():
+            if self.auto_label.toolTip():
+                self.auto_label.setToolTip("")
+            if not box.isHidden():
                 box.setVisible(False)
             return
         last = decisions[-1]
@@ -625,10 +899,18 @@ class ActivityPage(QtWidgets.QWidget):
         try:
             path = str(getattr(conn, "process_path", "") or "")
             args = list(getattr(conn, "process_args", []) or [])
-            app_name = app_info(path, args).name if path else "App"
+            info = app_info(path, args) if path else None
+            app_name = info.name if info is not None else "App"
+            if mask:
+                app_name = masked_app_label(
+                    app_name,
+                    getattr(info, "description", "") if info is not None else "",
+                    path,
+                    True,
+                )
         except Exception:
             app_name = "App"
-        if bool(getattr(self.controller, "mask", False)):
+        if mask:
             dest = "Hidden destination"
         else:
             dest = str(
@@ -654,7 +936,7 @@ class ActivityPage(QtWidgets.QWidget):
             self.auto_label.setToolTip(text)
         if self.auto_label.text() != text:
             self.auto_label.setText(text)
-        if not box.isVisible():
+        if box.isHidden():
             box.setVisible(True)
 
     def _on_rules_changed(self, _rules) -> None:
@@ -675,14 +957,88 @@ class ActivityPage(QtWidgets.QWidget):
                     pass
             else:
                 try:
-                    self._decision_dialog.set_group(group)
+                    self._decision_dialog.set_group(
+                        group, mask=bool(self.controller.mask)
+                    )
+                except TypeError:
+                    try:
+                        self._decision_dialog.set_group(group)
+                    except Exception:
+                        pass
+                except Exception:
+                    pass
+                try:
+                    if hasattr(self._decision_dialog, "detail_signature"):
+                        self._decision_dialog._detail_sig = (
+                            self._decision_dialog.detail_signature(
+                                group, bool(self.controller.mask)
+                            )
+                        )
                 except Exception:
                     pass
         self._rebuild_pending()
         self._rebuild_connections()
 
+    def _refresh_pending_enrichment(self) -> None:
+        """Update pending cards/dialog in place when enrichment changes."""
+        mask = bool(getattr(self.controller, "mask", False))
+        now = time.time()
+        groups_by_key = {}
+        try:
+            groups_by_key = {
+                g.group_key: g for g in self.controller.pending_groups()
+            }
+        except Exception:
+            groups_by_key = {}
+        for card in list(self._pending_cards):
+            group = getattr(card, "group", None)
+            if group is None:
+                continue
+            current = groups_by_key.get(getattr(group, "group_key", None), group)
+            try:
+                sig = card.detail_signature(current, mask)
+            except Exception:
+                continue
+            if sig == getattr(card, "_detail_sig", None):
+                continue
+            try:
+                card.update_details(current, mask, now)
+            except Exception:
+                pass
+            try:
+                card._detail_sig = card.detail_signature(current, mask)
+            except Exception:
+                card._detail_sig = sig
+        dialog = self._decision_dialog
+        if dialog is not None and hasattr(dialog, "detail_signature"):
+            group = getattr(dialog, "group", None)
+            if group is not None:
+                key = getattr(dialog, "_group_key", None) or getattr(
+                    group, "group_key", None
+                )
+                current = groups_by_key.get(key, group)
+                try:
+                    sig = dialog.detail_signature(current, mask)
+                except Exception:
+                    sig = None
+                if sig != getattr(dialog, "_detail_sig", None):
+                    try:
+                        dialog._group_key = getattr(
+                            current, "group_key", key
+                        )
+                        dialog.update_current(current, mask)
+                    except Exception:
+                        pass
+                    try:
+                        dialog._detail_sig = (
+                            dialog.detail_signature(current, mask)
+                        )
+                    except Exception:
+                        dialog._detail_sig = sig
+
     def _on_snapshot(self, snap: Snapshot) -> None:
         self._snapshot = snap
+        self._refresh_pending_enrichment()
         self._rebuild_connections()
 
     def _tick(self) -> None:
@@ -692,6 +1048,7 @@ class ActivityPage(QtWidgets.QWidget):
                 card.update_elapsed(now)
             except RuntimeError:
                 pass
+        self._refresh_pending_enrichment()
         if self.controller.missed:
             self._update_missed()
 
@@ -700,26 +1057,33 @@ class ActivityPage(QtWidgets.QWidget):
         path = str(getattr(conn, "process_path", "") or "")
         args = list(getattr(conn, "process_args", []) or [])
         info = app_info(path, args) if path else app_info("", [])
-        parts = [info.name, info.description, path]
-        mask = self.controller.mask
-        if not mask:
-            try:
-                dest = self.controller.resolver.describe_connection(conn, False)
-            except Exception:
-                dest = ""
-            parts.extend(
-                [
-                    dest,
-                    str(getattr(conn, "dst_host", "") or ""),
-                    str(getattr(conn, "dst_ip", "") or ""),
-                    str(getattr(conn, "dst_port", "") or ""),
-                ]
+        mask = bool(self.controller.mask)
+        if mask:
+            safe_name = masked_app_label(
+                info.name,
+                getattr(info, "description", ""),
+                path,
+                True,
             )
-            try:
-                info2 = self.controller.resolver.lookup(str(getattr(conn, "dst_ip", "") or ""))
-                parts.extend([info2.owner, info2.country, info2.ptr_text, info2.asn])
-            except Exception:
-                pass
+            return [safe_name, "Hidden destination", "Hidden details"]
+        parts = [info.name, info.description, path, " ".join(args)]
+        try:
+            dest = self.controller.resolver.describe_connection(conn, False)
+        except Exception:
+            dest = ""
+        parts.extend(
+            [
+                dest,
+                str(getattr(conn, "dst_host", "") or ""),
+                str(getattr(conn, "dst_ip", "") or ""),
+                str(getattr(conn, "dst_port", "") or ""),
+            ]
+        )
+        try:
+            info2 = self.controller.resolver.lookup(str(getattr(conn, "dst_ip", "") or ""))
+            parts.extend([info2.owner, info2.country, info2.ptr_text, info2.asn])
+        except Exception:
+            pass
         return parts
 
     def _rebuild_pending(self) -> None:
@@ -749,8 +1113,8 @@ class ActivityPage(QtWidgets.QWidget):
         mask = bool(self.controller.mask)
         visible_keys = [g.group_key for g in visible_groups]
         existing = list(self._pending_cards)
-        if (
-            visible_groups
+        reuse_ok = (
+            bool(visible_groups)
             and len(existing) == len(visible_groups)
             and [getattr(card, "group", None).group_key for card in existing]
             == visible_keys
@@ -760,11 +1124,25 @@ class ActivityPage(QtWidgets.QWidget):
                 == (group.group_key in self._parked_keys)
                 for card, group in zip(existing, visible_groups)
             )
-        ):
+        )
+        if reuse_ok:
+            for card, group in zip(existing, visible_groups):
+                try:
+                    sig = card.detail_signature(group, mask)
+                except Exception:
+                    sig = None
+                if sig != getattr(card, "_detail_sig", None):
+                    reuse_ok = False
+                    break
+        if reuse_ok:
             # Retry counts / token lists changed for the same waiting groups:
             # update each card in place instead of destroying and recreating it.
             for card, group in zip(existing, visible_groups):
                 card.update_group(group)
+                try:
+                    card._detail_sig = card.detail_signature(group, mask)
+                except Exception:
+                    card._detail_sig = None
             self.pending_scroll.setVisible(True)
             self._update_missed()
             return
@@ -786,6 +1164,10 @@ class ActivityPage(QtWidgets.QWidget):
                     card.activated.connect(
                         lambda k=group.group_key: self.open_decision_dialog(k)
                     )
+                    try:
+                        card._detail_sig = card.detail_signature(group, mask)
+                    except Exception:
+                        card._detail_sig = None
                     self.pending_layout.addWidget(card)
                     self._pending_cards.append(card)
                 self.pending_layout.addStretch(1)
@@ -817,6 +1199,12 @@ class ActivityPage(QtWidgets.QWidget):
             info = app_info(path, args) if path else None
             app_name = info.name if info else "Background process"
             if mask:
+                app_name = masked_app_label(
+                    app_name,
+                    getattr(info, "description", "") if info else "",
+                    path,
+                    True,
+                )
                 dest = "Hidden destination"
             else:
                 try:
@@ -931,11 +1319,34 @@ class ActivityPage(QtWidgets.QWidget):
     def _on_pending_confirmed(self, rule) -> None:
         if rule is None:
             return
+        if _pending_confirmation_handled(self.controller, rule):
+            return
         now = time.time()
         name = str(getattr(rule, "name", "") or "")
         last = self._confirmed_shown.get(name, 0.0)
         if name and now - last < 1.5:
             return
+        try:
+            ident = app_identifier_for_rule(rule)
+        except Exception:
+            ident = ""
+        resp_key = (str(getattr(rule, "action", "") or ""), ident)
+        duration = str(getattr(rule, "duration", "") or "")
+        recent = self._recent_persistent_confirmations.get(resp_key)
+        if duration == DURATION_ONCE and recent is not None:
+            if now - recent.get("at", 0.0) <= 5.0:
+                # Companion one-time rule for a persistent decision: keep the
+                # persistent toast (with its working Undo) on screen.
+                return
+        if duration != DURATION_ONCE and recent is not None:
+            if now - recent.get("at", 0.0) <= 1.5:
+                names = recent.setdefault("names", [])
+                if name and name not in names:
+                    names.append(name)
+                recent["at"] = now
+                if name:
+                    self._confirmed_shown[name] = now
+                return
         if name:
             self._confirmed_shown[name] = now
             if len(self._confirmed_shown) > 100:
@@ -943,10 +1354,11 @@ class ActivityPage(QtWidgets.QWidget):
                 self._confirmed_shown = {
                     k: v for k, v in self._confirmed_shown.items() if v >= cutoff
                 }
-        ident = app_identifier_for_rule(rule)
-        app_name = friendly_app_name(ident) if ident else "App"
+        mask = bool(getattr(self.controller, "mask", False))
+        app_name = masked_app_label(
+            friendly_app_name(ident) if ident else "App", "", ident, mask
+        )
         action = rule.action
-        duration = rule.duration
         if action == "deny":
             if duration == DURATION_ALWAYS:
                 msg = f"Blocked {app_name} — Always"
@@ -962,21 +1374,32 @@ class ActivityPage(QtWidgets.QWidget):
             msg = f"Allowed {app_name} while it is open"
         undo = None
         if duration != DURATION_ONCE:
-            rule_copy = clone(rule)
+            names = [name] if name else []
+            entry = {"at": now, "names": names}
+            self._recent_persistent_confirmations[resp_key] = entry
+            if len(self._recent_persistent_confirmations) > 100:
+                self._recent_persistent_confirmations = {
+                    k: v
+                    for k, v in self._recent_persistent_confirmations.items()
+                    if now - v.get("at", 0.0) <= 5.0
+                }
 
             def undo():
-                def done(res2):
-                    if res2.ok:
+                if self._recent_persistent_confirmations.get(resp_key) is entry:
+                    self._recent_persistent_confirmations.pop(resp_key, None)
+
+                def done(ok, error):
+                    if ok:
                         _toast_message(self.toast, "Decision undone", None, 4000)
                     else:
                         _toast_message(
                             self.toast,
-                            f"Couldn't undo decision: {res2.error or 'unknown error'}",
+                            f"Couldn't undo decision: {error or 'unknown error'}",
                             None,
                             7000,
                         )
 
-                self.controller.delete_rule_async(rule_copy.name, done)
+                _delete_rules_sequentially(self.controller, list(names), done)
 
         _toast_message(self.toast, msg, undo, 10000)
 
@@ -986,31 +1409,84 @@ class ActivityPage(QtWidgets.QWidget):
         return self.controller.permission_status(view)
 
     def _view_haystack(self, view: ConnectionView, mask: bool) -> list:
-        parts = [view.app_name, view.app_description, view.app_path, view.proc_label]
-        if not mask:
-            parts.extend(
-                [
-                    view.destination.display_plain,
-                    view.destination.owner,
-                    view.destination.country,
-                    view.destination.asn,
-                    view.destination.ptr_text,
-                    view.remote_host,
-                    view.local_host,
-                    view.service_label,
-                    view.service_purpose,
-                ]
-            )
+        if mask:
+            return [
+                masked_app_label(
+                    view.app_name,
+                    getattr(view, "app_description", ""),
+                    getattr(view, "app_path", ""),
+                    True,
+                ),
+                str(view.proto or ""),
+                str(view.state or ""),
+                view.direction,
+                "Hidden destination",
+                "Hidden details",
+            ]
+        parts = [
+            view.app_name,
+            view.app_description,
+            view.app_path,
+            view.proc_label,
+            view.process_command,
+            str(view.process_pid or ""),
+            str(view.proto or ""),
+            str(view.state or ""),
+            view.direction,
+            view.destination.display_plain,
+            view.destination.owner,
+            view.destination.country,
+            view.destination.asn,
+            view.destination.ptr_text,
+            view.remote_host,
+            view.local_host,
+            view.service_label,
+            view.service_purpose,
+            str(view.process_user or ""),
+        ]
         return parts
+
+    def _close_inspector(self) -> None:
+        self._selected_key = None
+        self._selected_view = None
+        self._inspector_sig = None
+        try:
+            if self.inspector.view is not None or not self.inspector.isHidden():
+                self.inspector._on_close()
+            else:
+                self.inspector.setVisible(False)
+        except RuntimeError:
+            self.inspector.setVisible(False)
+
+    def _remap_selected_view(self, conns: list) -> None:
+        if self._selected_key is None:
+            return
+        if any(view.key == self._selected_key for view in conns):
+            return
+        previous = self._selected_view
+        if previous is None and getattr(self.inspector, "view", None) is not None:
+            previous = self.inspector.view
+        if previous is not None:
+            ident = connection_identity(previous)
+            for view in conns:
+                if connection_identity(view) == ident:
+                    self._selected_key = view.key
+                    self._selected_view = view
+                    self._inspector_sig = None
+                    return
+        self._close_inspector()
 
     def _rebuild_connections(self, force_inspector: bool = False) -> None:
         snap = self._snapshot
         mask = self.controller.mask
         conns = list(snap.connections) if snap is not None else []
+        self._remap_selected_view(conns)
         statuses = {view.key: self._status_for(view) for view in conns}
         counts = {
             "all": len(conns),
-            "waiting": len(self.controller.pending_groups()),
+            "waiting": sum(
+                1 for _v, (_lbl, k) in statuses.items() if k == "waiting"
+            ),
             "allowed": sum(1 for _v, (lbl, k) in statuses.items() if k == "allowed"),
             "blocked": sum(1 for _v, (lbl, k) in statuses.items() if k == "blocked"),
         }
@@ -1039,6 +1515,11 @@ class ActivityPage(QtWidgets.QWidget):
             if not _match_search(self._view_haystack(view, mask), self._search):
                 continue
             filtered.append(view)
+
+        if self._selected_key is not None and not any(
+            view.key == self._selected_key for view in filtered
+        ):
+            self._close_inspector()
 
         now = time.time()
         grouped: dict[str, list[ConnectionView]] = {}
@@ -1070,7 +1551,6 @@ class ActivityPage(QtWidgets.QWidget):
             self._filter,
             self._search,
             mask,
-            self._selected_key,
             bool(conns),
             bool(filtered),
             tuple((view.key, statuses[view.key]) for view in filtered),
@@ -1096,10 +1576,11 @@ class ActivityPage(QtWidgets.QWidget):
             and self._conn_structure_sig is not None
         ):
             latest = {view.key: view for view in filtered}
-            for key, row in self._rows_by_key.items():
+            for key, row in list(self._rows_by_key.items()):
                 view = latest.get(key)
                 if view is not None:
                     row.update_live(view, now)
+                    row.set_selected(key == self._selected_key)
             for group_key, header in self._headers_by_group.items():
                 views = grouped.get(group_key)
                 if views:
@@ -1131,7 +1612,6 @@ class ActivityPage(QtWidgets.QWidget):
             self._filter,
             self._search,
             mask,
-            self._selected_key,
             bool(conns),
             bool(filtered),
         )
@@ -1167,6 +1647,7 @@ class ActivityPage(QtWidgets.QWidget):
                             label, kind = statuses[view.key]
                             row.update_status(label, kind)
                             row.update_live(view, now)
+                            row.set_selected(view.key == self._selected_key)
                     else:
                         child_layout = self._child_layouts_by_group[group_key]
                         row_holder = self._child_holders_by_group.get(group_key)
@@ -1330,22 +1811,53 @@ class ActivityPage(QtWidgets.QWidget):
         if self._selected_key is not None:
             if selected_view is None:
                 # Keep the drawer only while the connection still exists.
-                self._selected_key = None
-                self._inspector_sig = None
-                self.inspector.setVisible(False)
-                self.inspector.view = None
+                self._close_inspector()
             else:
+                self._selected_view = selected_view
                 self._refresh_inspector(selected_view, force=force_inspector)
+        else:
+            self._selected_view = None
 
     def _inspector_signature(self, view: ConnectionView) -> tuple:
         label, kind = self._status_for(view)
+        mask = bool(self.controller.mask)
+        dest = view.destination
         return (
             view.key,
-            self.controller.mask,
+            mask,
             label,
             kind,
-            display_destination(view, self.controller.mask),
-            display_service(view, self.controller.mask),
+            view.app_name if not mask else "",
+            view.app_description if not mask else "",
+            view.app_path if not mask else "",
+            view.process_pid if not mask else None,
+            view.process_user if not mask else "",
+            view.process_command if not mask else "",
+            view.direction,
+            view.proto,
+            view.state,
+            view.is_inbound,
+            view.is_listening,
+            view.is_loopback,
+            view.is_remote_access,
+            view.local_host if not mask else "",
+            view.local_port if not mask else 0,
+            view.remote_host if not mask else "",
+            view.remote_port if not mask else 0,
+            display_destination(view, mask),
+            display_service(view, mask),
+            dest.host if not mask else "",
+            dest.plain if not mask else "",
+            dest.owner if not mask else "",
+            dest.country if not mask else "",
+            dest.country_code if not mask else "",
+            dest.asn if not mask else "",
+            dest.ptr_state if not mask else "",
+            dest.ptr_text if not mask else "",
+            dest.whois_state if not mask else "",
+            dest.whois_raw if not mask else "",
+            dest.category if not mask else "",
+            dest.category_label if not mask else "",
             len(self.controller.rules),
         )
 
@@ -1357,16 +1869,22 @@ class ActivityPage(QtWidgets.QWidget):
             self.inspector.update_live(view)
             return
         self._inspector_sig = sig
+        self._selected_view = view
         self.inspector.set_busy(self._inspector_busy, self._busy_view_key)
         self.inspector.set_connection(view)
 
     def _on_row_clicked(self, view: ConnectionView) -> None:
         self._selected_key = view.key
+        self._selected_view = view
+        for row in list(self._rows_by_key.values()):
+            try:
+                row.set_selected(row.view.key == self._selected_key)
+            except (RuntimeError, AttributeError):
+                pass
         self._inspector_sig = None
         self.inspector.set_busy(self._inspector_busy, self._busy_view_key)
         self.inspector.set_connection(view)
         self._inspector_sig = self._inspector_signature(view)
-        self._rebuild_connections()
 
     def _on_row_context_menu(self, view: ConnectionView, pos) -> None:
         show_connection_context_menu(
@@ -1381,8 +1899,13 @@ class ActivityPage(QtWidgets.QWidget):
 
     def _on_inspector_closed(self) -> None:
         self._selected_key = None
+        self._selected_view = None
         self._inspector_sig = None
-        self._rebuild_connections()
+        for row in list(self._rows_by_key.values()):
+            try:
+                row.set_selected(False)
+            except (RuntimeError, AttributeError):
+                pass
 
     def _on_inspector_decision(self, view: ConnectionView, action: str, duration: str, scope: str) -> None:
         if view.is_inbound:
@@ -1413,22 +1936,39 @@ class ActivityPage(QtWidgets.QWidget):
         # a DNS hostname); resolve them together with one de-duplicated rule.
         pending_groups = self.controller.pending_group_tokens_for_view(view)
         if pending_groups:
-            if len(pending_groups) == 1:
-                res = self.controller.resolve_pending(
-                    pending_groups[0],
-                    action,
-                    duration,
-                    scope=scope,
-                    ignore_stale=True,
+            if scope == SCOPE_ENDPOINT and any(
+                not str(getattr(conn, "dst_ip", "") or "").strip()
+                for conn in _pending_connections_for_groups(
+                    self.controller, pending_groups
                 )
-            else:
-                res = self.controller.resolve_pending_groups(
+            ):
+                finish_busy()
+                _toast_message(
+                    self.toast,
+                    "Can't limit this decision to one address: a matching waiting request has no destination address. Choose Whole app instead.",
+                    None,
+                    7000,
+                )
+                self._inspector_sig = None
+                self._rebuild_connections(force_inspector=True)
+                return
+            try:
+                res = _resolve_pending_for_block(
+                    self.controller,
                     pending_groups,
                     action,
                     duration,
-                    scope=scope,
+                    scope,
                     ignore_stale=True,
                 )
+            except Exception as exc:
+                finish_busy()
+                _toast_message(
+                    self.toast, f"Couldn't complete decision: {exc}", None, 7000
+                )
+                self._inspector_sig = None
+                self._rebuild_connections(force_inspector=True)
+                return
             finish_busy()
             if not res.ok:
                 _toast_message(
@@ -1437,6 +1977,18 @@ class ActivityPage(QtWidgets.QWidget):
                     None,
                     7000,
                 )
+            else:
+                try:
+                    resolved_tokens = int(getattr(res, "resolved_tokens", 0) or 0)
+                except (TypeError, ValueError):
+                    resolved_tokens = 0
+                if resolved_tokens == 0 and getattr(res, "rule", None) is None:
+                    _toast_message(
+                        self.toast,
+                        "That request was already decided or cancelled — nothing changed.",
+                        None,
+                        5000,
+                    )
             self._inspector_sig = None
             self._rebuild_connections(force_inspector=True)
             return
@@ -1454,8 +2006,6 @@ class ActivityPage(QtWidgets.QWidget):
             dst_port=view.remote_port or 0,
             protocol=view.proto or "",
         )
-        app_name = view.app_name
-
         def done(res):
             finish_busy()
             self._inspector_sig = None
@@ -1469,6 +2019,8 @@ class ActivityPage(QtWidgets.QWidget):
                 )
                 return
             rule = res.rule
+            mask = bool(getattr(self.controller, "mask", False))
+            app_name = _view_app_label(view, mask)
             if action == "deny":
                 if scope == SCOPE_APP:
                     msg = f"Blocked {app_name} from using the internet"
@@ -1503,6 +2055,30 @@ class ActivityPage(QtWidgets.QWidget):
         self.controller.add_rule_from_connection_async(
             connection_like, action, duration, scope, done
         )
+
+    def _refresh_visuals(self) -> None:
+        clear_icon_caches()
+        self._inspector_sig = None
+        self._conn_structure_sig = None
+        self._conn_context_sig = None
+        self._rebuild_pending()
+        for card in list(self._pending_cards):
+            try:
+                card.refresh_icons()
+            except Exception:
+                pass
+        self._rebuild_connections(force_inspector=True)
+        if self._decision_dialog is not None:
+            try:
+                self._decision_dialog.update_current()
+            except Exception:
+                pass
+
+    def refresh_theme(self) -> None:
+        self._refresh_visuals()
+
+    def refresh_favicons(self) -> None:
+        self._refresh_visuals()
 
 
 # ---------------------------------------------------------------------------
@@ -1545,8 +2121,10 @@ class NetworkPage(QtWidgets.QWidget):
             self._raw_snapshot = None
         self._snapshot = self._raw_snapshot
         self._rows: dict = {}
+        self._row_section: dict = {}
         self._section_row_keys: dict = {key: [] for key, _ in self.SECTIONS}
         self._selected_key = None
+        self._selected_view = None
         self._detail_sig = None
         self._filter_buttons: dict = {}
         self._section_frames: dict = {}
@@ -1554,10 +2132,14 @@ class NetworkPage(QtWidgets.QWidget):
         self._section_meta: dict = {}
         self._section_rows_layouts: dict = {}
         self._section_empty: dict = {}
+        self._column_labels: dict = {}
         self._stat_values: dict = {}
         self._stat_subs: dict = {}
         self._service_notes_card = None
         self._service_notes_label = None
+        self._dirty = False
+        self._responsive_compact = False
+        self._applying_responsive = False
         self._build_ui()
         self.controller.snapshot_changed.connect(self._on_snapshot)
         self.controller.mask_changed.connect(self._on_mask_changed)
@@ -1678,8 +2260,9 @@ class NetworkPage(QtWidgets.QWidget):
             col_header = QtWidgets.QHBoxLayout()
             col_header.setContentsMargins(8, 0, 8, 0)
             col_header.setSpacing(10)
-            for text, stretch in zip(
+            for text, column_key, stretch in zip(
                 ("PROCESS", "LOCAL", "REMOTE", "SERVICE", "OWNER / WHOIS", "STATE"),
+                ("process", "local", "remote", "service", "owner", "state"),
                 self.COLUMN_STRETCH,
             ):
                 col_label = QtWidgets.QLabel(text)
@@ -1687,6 +2270,11 @@ class NetworkPage(QtWidgets.QWidget):
                 col_label.setSizePolicy(
                     QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Preferred
                 )
+                if column_key == "process":
+                    # Align the header text with the process name text after
+                    # the row icon + spacing.
+                    col_label.setContentsMargins(26, 0, 0, 0)
+                self._column_labels[column_key] = col_label
                 col_header.addWidget(col_label, stretch)
             frame_layout.addLayout(col_header)
             rows_layout = QtWidgets.QVBoxLayout()
@@ -1748,34 +2336,45 @@ class NetworkPage(QtWidgets.QWidget):
         return "other"
 
     def _view_haystack(self, view: ConnectionView, mask: bool) -> list:
+        if mask:
+            return [
+                masked_app_label(
+                    view.app_name,
+                    getattr(view, "app_description", ""),
+                    getattr(view, "app_path", ""),
+                    True,
+                ),
+                str(view.proto or ""),
+                str(view.state or ""),
+                view.direction,
+                "Hidden destination",
+                "Hidden details",
+            ]
         parts = [
             view.app_name,
+            view.app_description,
             view.app_path,
             view.proc_label,
+            view.process_command,
             str(view.process_pid or ""),
-            str(view.process_user or ""),
             str(view.proto or ""),
             str(view.state or ""),
             view.direction,
+            str(view.process_user or ""),
+            view.local_host,
+            str(view.local_port or ""),
+            view.remote_host,
+            str(view.remote_port or ""),
+            view.destination.display_plain,
+            view.destination.owner,
+            view.destination.country,
+            view.destination.asn,
+            view.destination.ptr_text,
+            view.destination.category_label,
             view.service_label,
+            view.service_purpose,
+            view.dst_host,
         ]
-        if not mask:
-            parts.extend(
-                [
-                    view.local_host,
-                    str(view.local_port or ""),
-                    view.remote_host,
-                    str(view.remote_port or ""),
-                    view.destination.display_plain,
-                    view.destination.owner,
-                    view.destination.country,
-                    view.destination.asn,
-                    view.destination.ptr_text,
-                    view.destination.category_label,
-                    view.service_purpose,
-                    view.dst_host,
-                ]
-            )
         return parts
 
     def _find_view(self, key):
@@ -1839,6 +2438,7 @@ class NetworkPage(QtWidgets.QWidget):
             self._raw_snapshot = latest
             if not self._paused:
                 self._snapshot = latest
+        self._dirty = False
         self._update_view()
 
     def _toggle_pause(self) -> None:
@@ -1873,9 +2473,16 @@ class NetworkPage(QtWidgets.QWidget):
         if self._paused:
             return
         self._snapshot = snap
+        if not self.isVisible():
+            self._dirty = True
+            return
         self._update_view()
 
     def _on_mask_changed(self, _mask: bool) -> None:
+        self._detail_sig = None
+        # Always re-render rows/drawer, even while this page is hidden: stale
+        # raw labels/tooltips must not remain in the hidden widget tree.
+        self._dirty = False
         self._update_view()
 
     def _on_row_clicked(self, key) -> None:
@@ -1885,15 +2492,53 @@ class NetworkPage(QtWidgets.QWidget):
         view = self._find_view(key)
         if view is None:
             return
+        self._selected_view = view
         mask = bool(self.controller.mask)
         self._detail_sig = self._detail_signature(view, mask)
         self.detail.set_view(view, mask)
+        self._apply_responsive_layout()
+
+    def _close_detail(self) -> None:
+        try:
+            if self.detail.view is not None or not self.detail.isHidden():
+                self.detail._on_close()
+            else:
+                self.detail.setVisible(False)
+        except RuntimeError:
+            self.detail.setVisible(False)
 
     def _on_detail_closed(self) -> None:
         self._selected_key = None
+        self._selected_view = None
         self._detail_sig = None
         for row in self._rows.values():
             row.set_selected(False)
+        self._apply_responsive_layout()
+
+    def refresh_theme(self) -> None:
+        clear_icon_caches()
+        self._dirty = False
+        self._detail_sig = None
+        self._update_view()
+        try:
+            if self.detail.view is not None:
+                self.detail.refresh_theme()
+        except Exception:
+            pass
+
+    def refresh_favicons(self) -> None:
+        self.refresh_theme()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._dirty:
+            self.refresh_now()
+        else:
+            self._apply_responsive_layout()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_responsive_layout()
 
     def _on_row_context_menu(self, key, pos) -> None:
         view = self._find_view(key)
@@ -1970,17 +2615,35 @@ class NetworkPage(QtWidgets.QWidget):
             )
             self._set_label(self._stat_subs[key], subs.get(key, ""))
 
-    def _sync_section(self, section_key: str, views: list, mask: bool) -> None:
+    def _sync_section(
+        self,
+        section_key: str,
+        views: list,
+        mask: bool,
+        desired_section: dict | None = None,
+    ) -> None:
         rows_layout = self._section_rows_layouts[section_key]
         desired = [view.key for view in views]
         desired_set = set(desired)
+        desired_section = desired_section or {}
         for row_key in list(self._section_row_keys.get(section_key, [])):
-            if row_key not in desired_set:
-                row = self._rows.pop(row_key, None)
-                if row is not None:
-                    rows_layout.removeWidget(row)
-                    row.setParent(None)
-                    row.deleteLater()
+            if row_key in desired_set:
+                continue
+            row = self._rows.get(row_key)
+            if row is None:
+                continue
+            if self._row_section.get(row_key) != section_key:
+                continue
+            rows_layout.removeWidget(row)
+            row.setParent(None)
+            if row_key in desired_section:
+                # The row moved to another section; keep the widget so the
+                # destination section can re-parent it safely.
+                self._row_section.pop(row_key, None)
+            else:
+                self._rows.pop(row_key, None)
+                self._row_section.pop(row_key, None)
+                row.deleteLater()
         for index, view in enumerate(views):
             row = self._rows.get(view.key)
             if row is None:
@@ -1992,14 +2655,25 @@ class NetworkPage(QtWidgets.QWidget):
                 row.clicked.connect(self._on_row_clicked)
                 row.context_requested.connect(self._on_row_context_menu)
                 self._rows[view.key] = row
+                self._row_section[view.key] = section_key
                 rows_layout.insertWidget(index, row)
             else:
                 row.update_view(view, mask)
                 row.set_selected(view.key == self._selected_key)
-                current_index = rows_layout.indexOf(row)
-                if current_index != index:
-                    rows_layout.removeWidget(row)
+                if self._row_section.get(view.key) != section_key:
+                    old_section = self._row_section.get(view.key)
+                    old_layout = self._section_rows_layouts.get(old_section)
+                    if old_layout is not None:
+                        old_layout.removeWidget(row)
+                    row.setParent(None)
+                    self._row_section[view.key] = section_key
                     rows_layout.insertWidget(index, row)
+                    row.show()
+                else:
+                    current_index = rows_layout.indexOf(row)
+                    if current_index != index:
+                        rows_layout.removeWidget(row)
+                        rows_layout.insertWidget(index, row)
         self._section_row_keys[section_key] = desired
 
         count = len(views)
@@ -2021,6 +2695,27 @@ class NetworkPage(QtWidgets.QWidget):
         if empty.isHidden() == want_empty:
             empty.setVisible(want_empty)
 
+    def _apply_responsive_layout(self) -> None:
+        if getattr(self, "_applying_responsive", False):
+            return
+        if not hasattr(self, "detail") or not getattr(self, "_column_labels", None):
+            return
+        self._applying_responsive = True
+        try:
+            detail_open = not self.detail.isHidden()
+            compact = bool(detail_open and self.width() < 960)
+            self._responsive_compact = compact
+            for column_key in ("owner", "state"):
+                label = self._column_labels.get(column_key)
+                if label is not None and label.isHidden() != compact:
+                    label.setVisible(not compact)
+            for row in list(self._rows.values()):
+                row.set_compact(compact)
+            if hasattr(self.detail, "set_compact"):
+                self.detail.set_compact(compact)
+        finally:
+            self._applying_responsive = False
+
     def _update_detail(self, view: ConnectionView) -> None:
         mask = bool(self.controller.mask)
         sig = self._detail_signature(view, mask)
@@ -2035,6 +2730,28 @@ class NetworkPage(QtWidgets.QWidget):
         mask = bool(self.controller.mask)
         self._update_stats(snap, mask)
         all_views = list(getattr(snap, "connections", []) or []) if snap is not None else []
+
+        if self._selected_key is not None and not any(
+            view.key == self._selected_key for view in all_views
+        ):
+            previous = self._selected_view
+            replacement = None
+            if previous is not None:
+                ident = connection_identity(previous)
+                for view in all_views:
+                    if connection_identity(view) == ident:
+                        replacement = view
+                        break
+            if replacement is not None:
+                self._selected_key = replacement.key
+                self._selected_view = replacement
+                self._detail_sig = None
+            else:
+                self._selected_key = None
+                self._selected_view = None
+                self._detail_sig = None
+                self._close_detail()
+
         counts = {"all": len(all_views), "inbound": 0, "outbound": 0, "other": 0}
         for view in all_views:
             counts[self._section_for_view(view)] += 1
@@ -2076,36 +2793,60 @@ class NetworkPage(QtWidgets.QWidget):
                 v.remote_port or 0,
             )
         )
+        desired_section = {
+            view.key: section_key
+            for section_key, _title in self.SECTIONS
+            for view in sections[section_key]
+        }
+        for row_key in list(self._rows):
+            if row_key in desired_section:
+                continue
+            row = self._rows.pop(row_key)
+            old_section = self._row_section.pop(row_key, None)
+            old_layout = self._section_rows_layouts.get(old_section)
+            if old_layout is not None:
+                old_layout.removeWidget(row)
+            row.setParent(None)
+            row.deleteLater()
         for key, _title in self.SECTIONS:
             frame = self._section_frames[key]
             want_visible = self._filter in ("all", key)
             if frame.isHidden() == want_visible:
                 frame.setVisible(want_visible)
-            self._sync_section(key, sections[key], mask)
+            self._sync_section(key, sections[key], mask, desired_section)
 
-        visible_views = [v for key, _ in self.SECTIONS for v in sections[key]]
-        visible_keys = {v.key for v in visible_views}
+        visible_views = [
+            view
+            for key, _title in self.SECTIONS
+            if self._filter in ("all", key)
+            for view in sections[key]
+        ]
+        visible_keys = {view.key for view in visible_views}
         if self._selected_key is not None and self._selected_key not in visible_keys:
             self._selected_key = None
+            self._selected_view = None
             self._detail_sig = None
-            self.detail.setVisible(False)
-            self.detail.view = None
+            self._close_detail()
         if self._selected_key is not None:
             selected = next(
                 (v for v in visible_views if v.key == self._selected_key), None
             )
             if selected is not None:
+                self._selected_view = selected
                 self._update_detail(selected)
-        for row_key, row in self._rows.items():
+        for row_key, row in list(self._rows.items()):
             row.set_selected(row_key == self._selected_key)
 
         if self._service_notes_card is not None:
             notes = {}
             if not mask:
-                for view in all_views:
-                    label = (view.service_label or "").strip() or "Connection"
+                for view in visible_views:
+                    label = (view.service_label or "").strip()
+                    if not label:
+                        continue
                     purpose = (view.service_purpose or "").strip()
-                    notes.setdefault(label, purpose)
+                    if label not in notes or (not notes[label] and purpose):
+                        notes[label] = purpose
             if notes:
                 text = "\n".join(
                     f"{service}: {purpose}" if purpose and purpose != service else service
@@ -2120,6 +2861,7 @@ class NetworkPage(QtWidgets.QWidget):
                 self._set_label(self._service_notes_label, "")
                 if not self._service_notes_card.isHidden():
                     self._service_notes_card.setVisible(False)
+        self._apply_responsive_layout()
 
 
 # ---------------------------------------------------------------------------
@@ -2143,6 +2885,8 @@ class AppsPage(QtWidgets.QWidget):
         self._drawer_sig = None
         self._expanded_apps: set[str] = set()
         self._system_expanded = False
+        self._system_section = None
+        self._system_holder = None
         self._busy_apps: set[str] = set()
         self._build_ui()
         self.controller.snapshot_changed.connect(self._on_snapshot)
@@ -2299,12 +3043,31 @@ class AppsPage(QtWidgets.QWidget):
                         v.direction,
                         v.is_inbound,
                         v.is_listening,
+                        v.is_remote_access,
+                        v.app_name,
+                        v.process_user if not mask else "",
                         v.remote_host if not mask else "",
                         v.remote_port,
+                        self.controller.permission_status(v),
+                        tuple(
+                            sorted(
+                                (str(k), repr(val))
+                                for k, val in (getattr(v, "fields", {}) or {}).items()
+                            )
+                        ),
                     )
                     for v in a["live"]
                 ),
-                tuple((r.name, r.enabled, r.action, r.duration) for r in a["rules"]),
+                tuple(
+                    (
+                        r.name,
+                        r.enabled,
+                        r.action,
+                        r.duration,
+                        serialize(r),
+                    )
+                    for r in a["rules"]
+                ),
             )
             for a in apps
         )
@@ -2316,22 +3079,32 @@ class AppsPage(QtWidgets.QWidget):
         if data is None:
             self._selected_identifier = None
             self._drawer_sig = None
-            self.drawer.setVisible(False)
+            try:
+                self.drawer._on_close()
+            except Exception:
+                self.drawer.setVisible(False)
             return
         detail_sig = (
             data["key"],
             self.controller.mask,
+            data["name"],
             data["state"],
             data["pending_count"],
+            data.get("description", ""),
             tuple(
                 (
                     v.key,
                     display_destination(v, self.controller.mask),
+                    display_service(v, self.controller.mask),
                     v.direction,
+                    self.controller.permission_status(v),
                 )
                 for v in data["live"]
             ),
-            tuple((r.name, r.enabled, r.action, r.duration) for r in data["rules"]),
+            tuple(
+                (r.name, r.enabled, r.action, r.duration, serialize(r))
+                for r in data["rules"]
+            ),
         )
         if force or detail_sig != self._drawer_sig:
             self._drawer_sig = detail_sig
@@ -2349,6 +3122,18 @@ class AppsPage(QtWidgets.QWidget):
 
     def _on_mask(self, _mask) -> None:
         self._refresh_apps(force_render=True)
+
+    def refresh_theme(self) -> None:
+        clear_icon_caches()
+        self._last_apps_sig = None
+        self._refresh_apps(force_render=True)
+        try:
+            self.drawer.refresh_theme()
+        except Exception:
+            pass
+
+    def refresh_favicons(self) -> None:
+        self.refresh_theme()
 
     def _build_apps(self) -> list:
         controller = self.controller
@@ -2425,14 +3210,23 @@ class AppsPage(QtWidgets.QWidget):
         for key, entry in apps.items():
             ident = entry["identifier"]
             entry["state"] = controller.app_permission_state(ident) if ident else "waiting"
+            entry["mask"] = bool(mask)
+            raw_name = entry.get("name", "")
+            raw_desc = entry.get("description", "")
+            if mask:
+                entry["name"] = masked_app_label(
+                    raw_name, raw_desc, ident, True
+                )
+                if raw_desc:
+                    entry["description"] = "Hidden details"
             # Search
             parts = [
                 entry["name"],
                 entry["description"],
-                entry["identifier"],
                 *[rule_sentence(r) if not mask else masked_rule_sentence(r, mask) for r in entry["rules"]],
             ]
             if not mask:
+                parts.append(entry["identifier"])
                 for view in entry["live"]:
                     parts.extend(
                         [
@@ -2468,6 +3262,8 @@ class AppsPage(QtWidgets.QWidget):
             self._cards = {}
             self._children_by_key = {}
             self._children_sig_by_key = {}
+            self._system_section = None
+            self._system_holder = None
             if not apps:
                 if not self._search:
                     card, _empty = _empty_state_card(
@@ -2507,13 +3303,15 @@ class AppsPage(QtWidgets.QWidget):
                 for data in normal_apps:
                     add_app(data, self.list_layout)
                 if system_apps:
+                    system_expanded = self._system_expanded or bool(self._search)
                     section = TreeSectionHeader(
                         "System / background",
                         len(system_apps),
-                        expanded=self._system_expanded,
+                        expanded=system_expanded,
                     )
                     section.toggled.connect(self._on_system_toggled)
                     self.list_layout.addWidget(section)
+                    self._system_section = section
                     system_holder = QtWidgets.QWidget()
                     system_holder.setObjectName("AppTreeChildren")
                     system_layout = QtWidgets.QVBoxLayout(system_holder)
@@ -2521,8 +3319,9 @@ class AppsPage(QtWidgets.QWidget):
                     system_layout.setSpacing(4)
                     for data in system_apps:
                         add_app(data, system_layout)
-                    system_holder.setVisible(self._system_expanded)
+                    system_holder.setVisible(system_expanded)
                     self.list_layout.addWidget(system_holder)
+                    self._system_holder = system_holder
             self.list_layout.addStretch(1)
         finally:
             if holder is not None:
@@ -2700,8 +3499,6 @@ class AppsPage(QtWidgets.QWidget):
 
     def _on_connection_block_toggled(self, view: ConnectionView, checked: bool, check) -> None:
         check.setEnabled(False)
-        app_name = view.app_name or "App"
-        dest_text = display_destination(view, self.controller.mask)
         if checked:
             conn_like = self._connection_like_for_view(view)
             scope = (
@@ -2720,23 +3517,28 @@ class AppsPage(QtWidgets.QWidget):
                         7000,
                     )
                     return
-                rule = res.rule
+                mask_now = bool(getattr(self.controller, "mask", False))
+                app_name = _view_app_label(view, mask_now)
+                dest_text = display_destination(view, mask_now)
+                names = [
+                    str(getattr(rule, "name", "") or "")
+                    for rule in _persistent_rules_from_result(res)
+                    if getattr(rule, "name", None)
+                ]
                 undo = None
-                if rule is not None:
-                    rule_name = rule.name
-
+                if names:
                     def undo():
-                        def restored(res2):
+                        def finished(ok, error):
                             _toast_message(
                                 self.toast,
                                 "Connection block removed"
-                                if res2.ok
-                                else f"Couldn't undo: {res2.error or 'unknown error'}",
+                                if ok
+                                else f"Couldn't undo: {error or 'unknown error'}",
                                 None,
-                                4000 if res2.ok else 7000,
+                                4000 if ok else 7000,
                             )
 
-                        self.controller.delete_rule_async(rule_name, restored)
+                        _delete_rules_sequentially(self.controller, names, finished)
 
                 _toast_message(
                     self.toast, f"Blocked {app_name} → {dest_text}", undo, 10000
@@ -2782,6 +3584,9 @@ class AppsPage(QtWidgets.QWidget):
                 )
                 return
             rule_copy = clone(rule)
+            mask_now = bool(getattr(self.controller, "mask", False))
+            app_name = _view_app_label(view, mask_now)
+            dest_text = display_destination(view, mask_now)
 
             def undo():
                 def restored(res2):
@@ -2805,11 +3610,30 @@ class AppsPage(QtWidgets.QWidget):
             self._expanded_apps.remove(key)
         else:
             self._expanded_apps.add(key)
-        self._rebuild()
+        expanded = key in self._expanded_apps
+        card = self._cards.get(key)
+        children = self._children_by_key.get(key)
+        if card is None or children is None:
+            self._rebuild()
+            return
+        if expanded:
+            data = self._apps_by_id.get(key)
+            current_row_sig = next(
+                (row for row in (self._last_apps_sig or ()) if row and row[0] == key),
+                None,
+            )
+            if data is not None and self._children_sig_by_key.get(key) != current_row_sig:
+                self._refresh_app_children(data, current_row_sig)
+        card.set_expanded(expanded)
+        children.setVisible(expanded)
 
     def _on_system_toggled(self, expanded: bool) -> None:
         self._system_expanded = bool(expanded)
-        self._rebuild()
+        if self._system_section is None or self._system_holder is None:
+            self._rebuild()
+            return
+        self._system_section.set_expanded(self._system_expanded)
+        self._system_holder.setVisible(self._system_expanded)
 
     def _on_app_clicked(self, app_data: dict) -> None:
         key = app_data["key"]
@@ -2819,6 +3643,7 @@ class AppsPage(QtWidgets.QWidget):
 
     def _on_drawer_closed(self) -> None:
         self._selected_identifier = None
+        self._drawer_sig = None
 
     def _on_toggle_permission(self, rule, enabled: bool) -> None:
         _toggle_permission(
@@ -2842,6 +3667,7 @@ class AppsPage(QtWidgets.QWidget):
                 app_name = data["name"]
                 app_key = data["key"]
                 break
+        raw_app_name = app_name
         card = self._cards.get(app_key) if app_key is not None else None
         if card is not None:
             card.set_busy(True)
@@ -2863,12 +3689,16 @@ class AppsPage(QtWidgets.QWidget):
             result_previous = getattr(res, "previous_rules", None)
             if result_previous is not None:
                 previous_rules = [clone(r) for r in result_previous]
+            mask_now = bool(getattr(self.controller, "mask", False))
+            app_label = masked_app_label(
+                raw_app_name, "", identifier, mask_now
+            )
             if state == "allowed":
-                msg = f"Allowed {app_name} to use the internet"
+                msg = f"Allowed {app_label} to use the internet"
             elif state == "blocked":
-                msg = f"Blocked {app_name} from using the internet"
+                msg = f"Blocked {app_label} from using the internet"
             else:
-                msg = f"{app_name} will ask when it connects"
+                msg = f"{app_label} will ask when it connects"
             undo = None
             if previous_rules:
                 def undo():
@@ -2991,13 +3821,12 @@ class PermissionsPage(QtWidgets.QWidget):
             parts.append(rule.name)
         return parts
 
-    def _rebuild(self, *_args) -> None:
+    def _rebuild(self, *_args, force: bool = False) -> None:
         rules = list(self.controller.rules)
         mask = bool(self.controller.mask)
         sig = (mask, self._search, tuple(serialize(r) for r in rules))
-        if sig == self._last_render_sig:
+        if not force and sig == self._last_render_sig:
             return
-        self._last_render_sig = sig
         filtered = [r for r in rules if _match_search(self._rule_search_parts(r), self._search)]
         groups = [
             (
@@ -3029,56 +3858,75 @@ class PermissionsPage(QtWidgets.QWidget):
         holder = self.list_layout.parentWidget()
         if holder is not None:
             holder.setUpdatesEnabled(False)
-        clear_layout(self.list_layout)
-        if not rules:
-            card, _empty = _empty_state_card(
-                "No permissions yet.",
-                "When you allow or block an app on Activity, it appears here.",
-                "shield",
-            )
-            self.list_layout.addWidget(card, 0, Qt.AlignHCenter | Qt.AlignTop)
-        elif not filtered:
-            card, _empty = _empty_state_card(
-                "No permissions match your search.",
-                "Try a shorter search or clear the search box.",
-                "search",
-            )
-            self.list_layout.addWidget(card, 0, Qt.AlignHCenter | Qt.AlignTop)
-        else:
-            for heading, subtitle, items, muted in groups:
-                if not items:
-                    continue
-                items.sort(key=lambda r: masked_rule_sentence(r, mask).lower())
-                head = QtWidgets.QLabel(heading)
-                head.setObjectName("SectionTitle")
-                self.list_layout.addWidget(head)
-                sub = QtWidgets.QLabel(subtitle)
-                sub.setObjectName("MutedLabel")
-                sub.setWordWrap(True)
-                self.list_layout.addWidget(sub)
-                card = QtWidgets.QFrame()
-                card.setObjectName("Card")
-                card_layout = QtWidgets.QVBoxLayout(card)
-                card_layout.setContentsMargins(4, 4, 4, 4)
-                card_layout.setSpacing(2)
-                for rule in items:
-                    row = PermissionRow(rule, mask)
-                    row.toggle_requested.connect(self._on_toggle)
-                    row.delete_requested.connect(self._on_delete)
-                    card_layout.addWidget(row)
-                self.list_layout.addWidget(card)
-        self.list_layout.addStretch(1)
-        if holder is not None:
-            holder.setUpdatesEnabled(True)
+        try:
+            clear_layout(self.list_layout)
+            if not rules:
+                card, _empty = _empty_state_card(
+                    "No permissions yet.",
+                    "When you allow or block an app on Activity, it appears here.",
+                    "shield",
+                )
+                self.list_layout.addWidget(card, 0, Qt.AlignHCenter | Qt.AlignTop)
+            elif not filtered:
+                card, _empty = _empty_state_card(
+                    "No permissions match your search.",
+                    "Try a shorter search or clear the search box.",
+                    "search",
+                )
+                self.list_layout.addWidget(card, 0, Qt.AlignHCenter | Qt.AlignTop)
+            else:
+                for heading, subtitle, items, muted in groups:
+                    if not items:
+                        continue
+                    items.sort(key=lambda r: masked_rule_sentence(r, mask).lower())
+                    head = QtWidgets.QLabel(heading)
+                    head.setObjectName("SectionTitle")
+                    self.list_layout.addWidget(head)
+                    sub = QtWidgets.QLabel(subtitle)
+                    sub.setObjectName("MutedLabel")
+                    sub.setWordWrap(True)
+                    self.list_layout.addWidget(sub)
+                    card = QtWidgets.QFrame()
+                    card.setObjectName("Card")
+                    card_layout = QtWidgets.QVBoxLayout(card)
+                    card_layout.setContentsMargins(4, 4, 4, 4)
+                    card_layout.setSpacing(2)
+                    for rule in items:
+                        row = PermissionRow(rule, mask)
+                        row.toggle_requested.connect(self._on_toggle)
+                        row.delete_requested.connect(self._on_delete)
+                        card_layout.addWidget(row)
+                    self.list_layout.addWidget(card)
+            self.list_layout.addStretch(1)
+            self._last_render_sig = sig
+        finally:
+            if holder is not None:
+                holder.setUpdatesEnabled(True)
         preserve_scroll(self.scroll, scroll_pos)
 
     def _on_toggle(self, rule, enabled: bool) -> None:
         _toggle_permission(
-            self.controller, rule, enabled, self.toast, on_failure=self._rebuild
+            self.controller,
+            rule,
+            enabled,
+            self.toast,
+            on_failure=lambda: self._rebuild(force=True),
         )
 
     def _on_delete(self, rule) -> None:
-        _delete_permission(self.controller, rule, self.toast, on_failure=self._rebuild)
+        _delete_permission(
+            self.controller,
+            rule,
+            self.toast,
+            on_failure=lambda: self._rebuild(force=True),
+        )
+
+    def refresh_theme(self) -> None:
+        clear_icon_caches()
+        self._rebuild(force=True)
+
+    def refresh_favicons(self) -> None:
+        self.refresh_theme()
 
 
 # ---------------------------------------------------------------------------
@@ -3101,16 +3949,29 @@ class SettingsPage(QtWidgets.QWidget):
         self._service_tiles: dict = {}
         self._theme_tiles: dict = {}
         self._build_ui()
-        self.controller.status_changed.connect(self._update_status)
-        self.controller.rules_changed.connect(self._on_rules_changed)
-        if hasattr(self.controller, "auto_state_changed"):
-            self.controller.auto_state_changed.connect(self._on_auto_state_changed)
-        if hasattr(self.controller, "mask_changed"):
-            self.controller.mask_changed.connect(self._on_auto_mask_changed)
-        self._update_status(self.controller.status)
+        for signal_name, slot in (
+            ("status_changed", self._update_status),
+            ("rules_changed", self._on_rules_changed),
+            ("auto_state_changed", self._on_auto_state_changed),
+            ("mask_changed", self._on_auto_mask_changed),
+        ):
+            try:
+                signal = getattr(self.controller, signal_name, None)
+                if signal is not None and hasattr(signal, "connect"):
+                    signal.connect(slot)
+            except Exception:
+                pass
+        self._update_status(self._status_dict())
         self._sync_service_checks()
         self._sync_theme_tiles()
         self._sync_auto_ui()
+
+    def _status_dict(self) -> dict:
+        try:
+            status = getattr(self.controller, "status", None)
+        except Exception:
+            status = None
+        return status if isinstance(status, dict) else {}
 
     def _section_card(self, title: str) -> tuple:
         card = QtWidgets.QFrame()
@@ -3256,11 +4117,11 @@ class SettingsPage(QtWidgets.QWidget):
             "Standard system processes (DNS, time sync, network setup, updates)"
         )
         self.auto_standard_check.setToolTip(
-            "Curated OS network processes only — for example systemd-resolved, "
-            "systemd-timesyncd, NetworkManager, dhcpcd, chronyd, avahi-daemon, "
-            "cupsd or package managers. The executable must be in a standard "
-            "system directory, owned by root and not group/other-writable. "
-            "Browsers and regular apps are never included."
+            "Curated OS network daemons and update helpers only — for example "
+            "systemd-resolved, systemd-timesyncd, NetworkManager, dhcpcd, "
+            "chronyd, avahi-daemon, cupsd or fwupd. The executable must be in a "
+            "standard system directory, owned by root and not "
+            "group/other-writable. Browsers and regular apps are never included."
         )
         self.auto_standard_check.toggled.connect(
             lambda checked: self._on_auto_child_toggled(
@@ -3431,6 +4292,22 @@ class SettingsPage(QtWidgets.QWidget):
             tile.setChecked(tid == normalized)
             tile.blockSignals(False)
 
+    def refresh_theme_previews(self) -> None:
+        for tile in list(self._theme_tiles.values()):
+            try:
+                tile.refresh_preview()
+            except Exception:
+                pass
+
+    def _refresh_theme_previews(self) -> None:
+        self.refresh_theme_previews()
+
+    def refresh_theme_tiles(self) -> None:
+        self.refresh_theme_previews()
+
+    def refresh_theme(self) -> None:
+        self.refresh_theme_previews()
+
     def _on_theme_selected(self, theme_id: str) -> None:
         theme_id = theme.normalize_theme(theme_id)
         tile = self._theme_tiles.get(theme_id)
@@ -3463,26 +4340,60 @@ class SettingsPage(QtWidgets.QWidget):
         auto_enabled = getattr(self, "auto_enabled_check", None)
         if auto_enabled is None:
             return
+        supported = callable(getattr(self.controller, "auto_state", None)) and callable(
+            getattr(self.controller, "set_auto_config", None)
+        )
+        if not supported:
+            for check in (
+                self.auto_enabled_check,
+                self.auto_loopback_check,
+                self.auto_standard_check,
+                self.auto_learn_check,
+            ):
+                check.blockSignals(True)
+                check.setChecked(False)
+                check.blockSignals(False)
+                check.setEnabled(False)
+            for btn in (self.auto_clear_log_btn, self.auto_forget_btn):
+                btn.setEnabled(False)
+            self.auto_summary.setText(
+                "Automatic decisions are not available for this controller."
+            )
+            return
         if not isinstance(state, dict) or not state:
             state = self._auto_state()
         config = state.get("config")
         if config is None:
-            config = getattr(self.controller, "auto_config", None)
-        if config is None:
-            return
+            try:
+                config = getattr(self.controller, "auto_config", None)
+            except Exception:
+                config = None
         decisions = list(state.get("decisions") or [])
         learned = list(state.get("learned") or [])
-        enabled = bool(getattr(config, "enabled", False))
+        enabled = bool(getattr(config, "enabled", False)) if config is not None else False
         checks = (
             (self.auto_enabled_check, enabled),
-            (self.auto_loopback_check, bool(getattr(config, "allow_loopback", True))),
+            (
+                self.auto_loopback_check,
+                bool(getattr(config, "allow_loopback", False))
+                if config is not None
+                else False,
+            ),
             (
                 self.auto_standard_check,
-                bool(getattr(config, "allow_standard_processes", True)),
+                bool(getattr(config, "allow_standard_processes", False))
+                if config is not None
+                else False,
             ),
-            (self.auto_learn_check, bool(getattr(config, "learn", False))),
+            (
+                self.auto_learn_check,
+                bool(getattr(config, "learn", False))
+                if config is not None
+                else False,
+            ),
         )
         for check, value in checks:
+            check.setEnabled(True)
             if check.isChecked() != value:
                 check.blockSignals(True)
                 check.setChecked(value)
@@ -3518,9 +4429,19 @@ class SettingsPage(QtWidgets.QWidget):
                 try:
                     path = str(getattr(conn, "process_path", "") or "")
                     args = list(getattr(conn, "process_args", []) or [])
-                    app_name = app_info(path, args).name if path else "App"
+                    info = app_info(path, args) if path else None
+                    app_name = info.name if info is not None else "App"
                 except Exception:
+                    path = ""
+                    info = None
                     app_name = "App"
+                if mask:
+                    app_name = masked_app_label(
+                        app_name,
+                        getattr(info, "description", "") if info is not None else "",
+                        path,
+                        True,
+                    )
                 if mask:
                     dest = "Hidden destination"
                 else:
@@ -3556,12 +4477,17 @@ class SettingsPage(QtWidgets.QWidget):
                         port = 0
                     if port:
                         dest = f"{dest}:{port}"
-                label = (
+                app_path_value = str(getattr(entry, "app_path", "") or "").strip()
+                raw_label = (
                     str(getattr(entry, "app_label", "") or "").strip()
-                    or str(getattr(entry, "app_path", "") or "").strip()
+                    or app_path_value
                     or "App"
                 )
-                shown.append(f"{label} → {dest}")
+                if mask:
+                    raw_label = masked_app_label(
+                        raw_label, "", app_path_value or raw_label, True
+                    )
+                shown.append(f"{raw_label} → {dest}")
             more = (
                 f" (+{len(learned) - len(shown)} more)"
                 if len(learned) > len(shown)
@@ -3582,12 +4508,28 @@ class SettingsPage(QtWidgets.QWidget):
 
     def _on_auto_mask_changed(self, _mask: bool) -> None:
         self._sync_auto_ui()
+        self._update_status(self._status_dict())
 
     def _on_auto_enabled_toggled(self, checked: bool) -> None:
         fn = getattr(self.controller, "set_auto_config", None)
+        ok = True
         if callable(fn):
-            fn(enabled=bool(checked))
+            try:
+                fn(enabled=bool(checked))
+            except Exception:
+                ok = False
+        else:
+            ok = False
         self._sync_auto_ui()
+        if not ok:
+            if self.toast:
+                _toast_message(
+                    self.toast,
+                    "Automatic decisions are not available",
+                    None,
+                    5000,
+                )
+            return
         if self.toast:
             if checked:
                 _toast_message(
@@ -3607,20 +4549,31 @@ class SettingsPage(QtWidgets.QWidget):
     def _on_auto_child_toggled(self, field: str, checked: bool) -> None:
         fn = getattr(self.controller, "set_auto_config", None)
         if callable(fn):
-            fn(**{field: bool(checked)})
+            try:
+                fn(**{field: bool(checked)})
+            except Exception:
+                pass
         self._sync_auto_ui()
 
     def _on_clear_auto_log(self) -> None:
         fn = getattr(self.controller, "clear_auto_decisions", None)
         if callable(fn):
-            fn()
+            try:
+                fn()
+            except Exception:
+                pass
         self._sync_auto_ui()
         if self.toast:
             _toast_message(self.toast, "Automatic-decision log cleared", None, 3000)
 
     def _on_forget_learned(self) -> None:
         fn = getattr(self.controller, "forget_learned", None)
-        removed = int(fn() or 0) if callable(fn) else 0
+        removed = 0
+        if callable(fn):
+            try:
+                removed = int(fn() or 0)
+            except Exception:
+                removed = 0
         self._sync_auto_ui()
         if self.toast:
             if removed:
@@ -3633,36 +4586,62 @@ class SettingsPage(QtWidgets.QWidget):
             else:
                 _toast_message(self.toast, "No learned allows to forget", None, 3000)
 
-    def _update_about(self) -> None:
+    def _update_about(self, status: dict | None = None) -> None:
         from .. import __version__
 
-        connected = bool(self.controller.status.get("connected"))
-        version_getter = getattr(self.controller, "daemon_version", None)
-        try:
-            service_version = (
-                str(version_getter() or "").strip() if callable(version_getter) else ""
-            )
-        except Exception:
-            service_version = ""
-        if service_version:
-            service_text = f"OpenSnitch {service_version}"
+        status = status if isinstance(status, dict) else self._status_dict()
+        connected = bool(status.get("connected"))
+        mask = bool(getattr(self.controller, "mask", False))
+        if mask:
+            service_text = "Hidden details"
+            socket_text = "Hidden details"
         else:
-            service_text = "OpenSnitch connected" if connected else "not connected"
+            version_getter = getattr(self.controller, "daemon_version", None)
+            try:
+                service_version = (
+                    str(version_getter() or "").strip()
+                    if callable(version_getter)
+                    else ""
+                )
+            except Exception:
+                service_version = ""
+            if service_version:
+                service_text = f"OpenSnitch {service_version}"
+            else:
+                service_text = "OpenSnitch connected" if connected else "not connected"
+            try:
+                socket_text = str(
+                    getattr(self.controller, "socket_uri", "") or "not available"
+                )
+            except Exception:
+                socket_text = "not available"
         self.about_label.setText(
             f"Gatekeeper {__version__} · protection service: {service_text}\n"
-            f"Socket: {self.controller.socket_uri}"
+            f"Socket: {socket_text}"
         )
 
     def _on_rules_changed(self, _rules) -> None:
-        self._update_status(self.controller.status)
+        self._update_status(self._status_dict())
         self._sync_service_checks()
 
     def _sync_service_checks(self) -> None:
-        blocked = self.controller.blocked_service_keys()
+        getter = getattr(self.controller, "blocked_service_keys", None)
+        blocked = set()
+        if callable(getter):
+            try:
+                blocked = set(getter() or ())
+            except Exception:
+                blocked = set()
+        supported = callable(getattr(self.controller, "set_service_block_async", None))
         for key, check in getattr(self, "service_checks", {}).items():
             check.blockSignals(True)
             check.setChecked(key in blocked)
             check.blockSignals(False)
+            if not supported:
+                # Keep permanently unsupported stubs visibly read-only; the
+                # temporary disable during an in-flight click is re-enabled by
+                # the completion callback before this runs.
+                check.setEnabled(False)
             tile = getattr(self, "_service_tiles", {}).get(key)
             if tile is not None:
                 tile.sync_checked()
@@ -3672,6 +4651,19 @@ class SettingsPage(QtWidgets.QWidget):
         if service is None:
             return
         check = self.service_checks.get(key)
+        fn = getattr(self.controller, "set_service_block_async", None)
+        if not callable(fn):
+            if check is not None:
+                check.setEnabled(False)
+            self._sync_service_checks()
+            if self.toast:
+                _toast_message(
+                    self.toast,
+                    "Service blocks are not available for this controller",
+                    None,
+                    5000,
+                )
+            return
         if check is not None:
             check.setEnabled(False)
 
@@ -3741,7 +4733,19 @@ class SettingsPage(QtWidgets.QWidget):
             if self.toast:
                 _toast_message(self.toast, msg, undo, 10000)
 
-        self.controller.set_service_block_async(key, bool(checked), done)
+        try:
+            fn(key, bool(checked), done)
+        except Exception as exc:
+            if check is not None:
+                check.setEnabled(True)
+            self._sync_service_checks()
+            if self.toast:
+                _toast_message(
+                    self.toast,
+                    f"Couldn't update {service.name}: {exc}",
+                    None,
+                    7000,
+                )
 
     def _restore_service_rules_sequentially(self, rules: list, index: int) -> None:
         if index >= len(rules):
@@ -3765,7 +4769,9 @@ class SettingsPage(QtWidgets.QWidget):
 
         self.controller.restore_rule_async(rules[index], restored)
 
-    def _update_status(self, status: dict) -> None:
+    def _update_status(self, status: dict | None = None) -> None:
+        status = status if isinstance(status, dict) else self._status_dict()
+        mask = bool(getattr(self.controller, "mask", False))
         connected = bool(status.get("connected"))
         fw = bool(status.get("firewall_running"))
         protected = connected and fw
@@ -3794,24 +4800,64 @@ class SettingsPage(QtWidgets.QWidget):
                 "(opensnitchd). Apps are not being checked right now. Gatekeeper will "
                 "never claim protection is on while disconnected."
             )
+        if not protected:
+            # Restore protection (which restarts/attaches) must remain clickable
+            # when disconnected unless the surrounding UI disables it.
+            self.toggle_btn.setEnabled(True)
         self.status_pill.style().unpolish(self.status_pill)
         self.status_pill.style().polish(self.status_pill)
         name = str(status.get("name") or "").strip()
         node_version = str(status.get("version") or "").strip()
-        daemon_version = self.controller.daemon_version()
-        bits = [
-            f"Connected: {'yes' if connected else 'no'}",
-            f"Firewall running: {'yes' if fw else 'no'}",
-            f"OpenSnitch daemon version: {daemon_version or 'not reported'}",
-            f"Node: {(name or 'unknown')} {node_version}".strip(),
-            f"Socket: {self.controller.socket_uri}",
-            f"Permissions: {len(self.controller.rules)}",
-        ]
-        snap = self.controller.snapshot
-        if snap is not None:
-            bits.append(f"OpenSnitch processes: {snap.osn_status}")
+        version_getter = getattr(self.controller, "daemon_version", None)
+        try:
+            daemon_version = (
+                str(version_getter() or "").strip()
+                if callable(version_getter)
+                else ""
+            )
+        except Exception:
+            daemon_version = ""
+        try:
+            socket_uri = str(getattr(self.controller, "socket_uri", "") or "")
+        except Exception:
+            socket_uri = ""
+        try:
+            rule_count = len(getattr(self.controller, "rules", None) or [])
+        except Exception:
+            rule_count = 0
+        try:
+            snap = getattr(self.controller, "snapshot", None)
+        except Exception:
+            snap = None
         config = str(status.get("config") or "").strip()
-        if config:
-            bits.append("Daemon config:\n" + config[:2000])
+        if mask:
+            bits = [
+                f"Connected: {'yes' if connected else 'no'}",
+                f"Firewall running: {'yes' if fw else 'no'}",
+                "OpenSnitch daemon version: Hidden details",
+                "Node: Hidden details",
+                "Socket: Hidden details",
+                f"Permissions: {rule_count}",
+            ]
+            if snap is not None:
+                bits.append("OpenSnitch processes: Hidden details")
+            if config:
+                bits.append("Daemon config: Hidden details")
+        else:
+            bits = [
+                f"Connected: {'yes' if connected else 'no'}",
+                f"Firewall running: {'yes' if fw else 'no'}",
+                f"OpenSnitch daemon version: {daemon_version or 'not reported'}",
+                f"Node: {(name or 'unknown')} {node_version}".strip(),
+                f"Socket: {socket_uri or 'not available'}",
+                f"Permissions: {rule_count}",
+            ]
+            if snap is not None:
+                bits.append(
+                    "OpenSnitch processes: "
+                    + str(getattr(snap, "osn_status", "") or "unknown")
+                )
+            if config:
+                bits.append("Daemon config:\n" + config[:2000])
         self.status_details.setText("\n".join(bits))
-        self._update_about()
+        self._update_about(status)

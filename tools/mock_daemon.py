@@ -23,13 +23,16 @@ import argparse
 import collections
 import ipaddress
 import json
+import math
 import os
 import queue
 import shlex
 import sys
 import threading
 import time
+import unicodedata
 from typing import Callable, Optional, Sequence
+from urllib.parse import unquote, urlsplit
 
 # Allow running this file directly without setting PYTHONPATH.
 if __package__ in (None, ""):
@@ -44,7 +47,6 @@ from gatekeeper.proto_bridge import (
     ACTION_DENY,
     DURATION_ALWAYS,
     DURATION_ONCE,
-    DURATION_UNTIL_RESTART,
     OPERAND_PROCESS_PATH,
     UI_DURATIONS,
     clone,
@@ -54,6 +56,7 @@ from gatekeeper.proto_bridge import (
 )
 
 DEFAULT_SOCKET_URI = "unix:///tmp/gk-test.sock"
+REAL_OSUI_SOCKET_PATH = "/tmp/osui.sock"
 
 APP_PATHS = {
     "firefox": "/usr/lib/firefox/firefox",
@@ -822,6 +825,22 @@ class MockDaemon:
             threading.Thread(target=_wait_done, daemon=True).start()
         return future
 
+    def _unique_rule_name_locked(self, base: str) -> str:
+        """Emulate OpenSnitch setUniqueName() for persisted AskRule results."""
+        name = str(base or "")
+        if name not in self.rules:
+            return name
+        suffix = 2
+        while f"{name}-{suffix}" in self.rules:
+            suffix += 1
+        return f"{name}-{suffix}"
+
+    def _persist_ask_rule_locked(self, rule):
+        stored = clone(rule)
+        stored.name = self._unique_rule_name_locked(stored.name)
+        self.rules[stored.name] = clone(stored)
+        return clone(stored)
+
     def _ask_done(self, future) -> None:
         rule = None
         error = None
@@ -837,14 +856,13 @@ class MockDaemon:
                 and getattr(rule, "duration", "") != DURATION_ONCE
                 and getattr(rule, "name", "")
             ):
-                self.rules[rule.name] = clone(rule)
-                updated = clone(rule)
+                updated = self._persist_ask_rule_locked(rule)
             self._cond.notify_all()
         if rule is not None:
             self._print(f"[ask] resolved rule:\n{rule}")
             if updated is not None:
                 self._print(
-                    f"[ask] added {rule.name!r} to daemon rules "
+                    f"[ask] added {updated.name!r} to daemon rules "
                     f"(duration={rule.duration!r})"
                 )
             else:
@@ -913,6 +931,112 @@ def _parse_ask_command(tokens: Sequence[str]):
     )
 
 
+def _validate_socket_path_text(path: str) -> None:
+    if not path:
+        return
+    if any(unicodedata.category(ch) == "Cc" for ch in path):
+        raise ValueError("Control character in unix socket path")
+    try:
+        path.encode("utf-8", "strict")
+    except UnicodeEncodeError as exc:
+        raise ValueError("Unix socket path is not valid UTF-8") from exc
+
+
+def _decode_uri_component(value: str) -> str:
+    try:
+        decoded = unquote(value, encoding="utf-8", errors="strict")
+    except (UnicodeError, ValueError) as exc:
+        raise ValueError("Invalid percent-encoded UTF-8 in unix socket URI") from exc
+    _validate_socket_path_text(decoded)
+    return decoded
+
+
+def _socket_path_for_cli(socket_uri: str) -> str:
+    """Extract the filesystem path from the unix URI forms gRPC accepts.
+
+    Malformed percent escapes, non-UTF-8 bytes and control characters
+    (especially a percent-encoded NUL, which gRPC would truncate at) raise
+    ValueError so the caller fails closed.  Never hand an unvalidated path to
+    a raw-path fallback.
+    """
+    uri = (socket_uri or "").strip()
+    if not uri:
+        return ""
+    if uri.startswith("/"):
+        raw = uri.split("#", 1)[0].split("?", 1)[0]
+        return _decode_uri_component(raw)
+    try:
+        parts = urlsplit(uri)
+    except Exception as exc:
+        raise ValueError("Invalid unix socket URI") from exc
+    if parts.scheme.lower() != "unix":
+        return ""
+    path = _decode_uri_component(parts.path or "")
+    if not path:
+        # Handle percent-encoded absolute paths placed in the authority
+        # component (for example unix://%2Ftmp%2Fosui.sock).
+        netloc = _decode_uri_component(parts.netloc or "")
+        if netloc:
+            path = netloc
+    if not path:
+        return ""
+    # Defense in depth: after percent-decoding a previously encoded ? or #
+    # could hide the real path from the comparison below.
+    path = path.split("#", 1)[0].split("?", 1)[0]
+    _validate_socket_path_text(path)
+    return path
+
+
+def _normalized_socket_variants(path: str) -> list[str]:
+    variants: list[str] = []
+    current = path
+    for _ in range(3):
+        if not current:
+            break
+        if current not in variants:
+            _validate_socket_path_text(current)
+            variants.append(current)
+        decoded = _decode_uri_component(current)
+        if decoded == current:
+            break
+        current = decoded
+    if current and current not in variants:
+        _validate_socket_path_text(current)
+        variants.append(current)
+    return variants
+
+
+def _is_real_osui_socket(socket_uri: str) -> bool:
+    try:
+        path = _socket_path_for_cli(socket_uri)
+    except Exception:
+        # Invalid encodings or control bytes can be interpreted differently
+        # (or truncated at NUL) by gRPC; treat them as unsafe.
+        return True
+    if not path:
+        return False
+    try:
+        variants = _normalized_socket_variants(path)
+    except Exception:
+        return True
+    try:
+        target_abs = os.path.normcase(os.path.abspath(REAL_OSUI_SOCKET_PATH))
+        target_real = os.path.normcase(os.path.realpath(target_abs))
+    except Exception:
+        return True
+    for variant in variants:
+        try:
+            absolute = os.path.normcase(os.path.abspath(variant))
+            real = os.path.normcase(os.path.realpath(absolute))
+        except Exception:
+            # If normalization/realpath fails we cannot prove this is not the
+            # live socket; fail closed.
+            return True
+        if absolute == target_abs or real == target_real:
+            return True
+    return False
+
+
 def run_cli(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Mock OpenSnitch daemon for Gatekeeper testing"
@@ -921,6 +1045,11 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         "--socket",
         default=DEFAULT_SOCKET_URI,
         help=f"Gatekeeper UI unix socket URI (default: {DEFAULT_SOCKET_URI})",
+    )
+    parser.add_argument(
+        "--allow-real-socket",
+        action="store_true",
+        help=f"allow connecting to the live OpenSnitch socket ({REAL_OSUI_SOCKET_PATH})",
     )
     parser.add_argument(
         "--ping-every",
@@ -945,6 +1074,24 @@ def run_cli(argv: Optional[Sequence[str]] = None) -> int:
         help="exit when stdin reaches EOF (default: keep running)",
     )
     args = parser.parse_args(argv)
+
+    if _is_real_osui_socket(args.socket) and not args.allow_real_socket:
+        print(
+            "Error: refusing to connect to the live OpenSnitch socket "
+            f"{REAL_OSUI_SOCKET_PATH}; pass --allow-real-socket to override",
+            file=sys.stderr,
+        )
+        return 2
+    for flag, value in (
+        ("--ping-every", args.ping_every),
+        ("--ask-every", args.ask_every),
+    ):
+        if not math.isfinite(value) or value < 0:
+            print(
+                f"Error: {flag} must be a finite non-negative number of seconds",
+                file=sys.stderr,
+            )
+            return 2
 
     daemon = MockDaemon(
         socket_uri=args.socket,

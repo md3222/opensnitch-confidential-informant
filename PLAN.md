@@ -1,5 +1,12 @@
 # Gatekeeper — OpenSnitch replacement UI plan
 
+> **Historical planning document.** This file records the original design and
+> phase plan; see [`README.md`](README.md) for current behavior. It predates two
+> shipped features that are reflected in notes below: the **off-by-default,
+> opt-in Automatic decisions** setting for explicitly selected safe classes and
+> the **Network** live-sockets page. Where older wording here conflicts with
+> current behavior, README and the tests are authoritative.
+
 Working title: **Gatekeeper** (placeholder). Goal: a consumer-friendly Linux application firewall frontend that replaces the stock OpenSnitch UI while keeping `opensnitchd` as the root firewall/enforcement engine.
 
 ## Non-negotiables
@@ -8,7 +15,7 @@ Working title: **Gatekeeper** (placeholder). Goal: a consumer-friendly Linux app
 - Default view should make sense to an average, non-technical user.
 - Live connection view with process, endpoints, port service + plain-English purpose, async WHOIS/PTR lookup, and privacy mask.
 - Click a connection or pending request to create an **instant, explicit** allow/block permission.
-- **No timed auto-block, countdown, timeout, or automatic decision.** A pending `AskRule` connection stays frozen until the user explicitly clicks Allow/Accept or Deny/Block.
+- **No countdown, timeout, default decision, or timed automatic decision.** A pending `AskRule` connection stays frozen until the user explicitly clicks Allow/Accept or Deny/Block. Automatic decisions are **off by default and strictly opt-in**: only explicitly enabled safe classes (loopback, curated standard system processes, and/or exact app+destination pairs learned from the user's own Allow once clicks) may receive a one-time Allow with a visible log — never a saved rule and never on a timer.
 - When the user returns, show an unmistakable **red exclamation point** indicator until pending decisions are answered: tray icon overlay, taskbar attention, window title/banner, and pending queue.
 - Preserve existing rules and daemon config; provide rollback to the stock UI.
 - Protect essential connectivity apps and active remote-access sessions during all testing/cutover.
@@ -49,7 +56,7 @@ Working title: **Gatekeeper** (placeholder). Goal: a consumer-friendly Linux app
   - Use a generous gRPC worker pool so multiple pending prompts, `Notifications`, `Ping`, and `Subscribe` do not starve.
   - Only an explicit click writes the chosen `Rule` and sets the event.
   - If the RPC context is cancelled, remove the prompt and return `None`; do not manufacture a decision.
-- No countdown, progress bar, snooze, expiry, default button on timer, or automatic allow/deny while the user is away.
+- No countdown, progress bar, snooze, expiry, default button on timer, or timed automatic allow/deny while the user is away. (The only exception is the explicit off-by-default opt-in safe-class Automatic decisions feature described above; it still never uses a timer and never creates a saved rule.)
 - Group repeated requests from the same app/destination ("Firefox has tried 4 times — still waiting"), but keep each frozen RPC accounted for.
 - If the app gives up, move it to "No longer waiting"/"Missed requests" without creating or deleting any permission.
 - If the UI process dies or restarts, pending gRPC calls are gone; start with an empty queue and never answer stale prompts. Warn clearly if quitting with pending requests.
@@ -88,7 +95,8 @@ Working title: **Gatekeeper** (placeholder). Goal: a consumer-friendly Linux app
 ### Layout (~1200x720, usable at 1024x640 and 1366x768)
 
 - Header: Protection On/Off, search, privacy mask eye/button, overflow → **Advanced mode** / Settings.
-- Sidebar: **Activity**, **Apps**, **Permissions**, **Settings**.
+- Sidebar: **Activity**, **Network**, **Apps**, **Permissions**, **Settings** (the Network page was added after the original plan as a self-contained Netwatch-style live sockets view).
+- **Network** (added post-plan): interface/connection stats, Inbound/Outbound/UDP socket sections, process/endpoint/service/owner columns, filter/search, Pause/Resume/Refresh, privacy mask, read-only detail drawer, and right-click app/destination Block with undo.
 - **Activity** (default home):
   - Pending requests pinned at top under red `!` banner ("1 app is waiting for your answer").
   - Live incoming/outgoing connection list (reuse netwatch data): app icon/name, plain destination ("Google — United States"), service/purpose, state, last seen.
@@ -115,9 +123,9 @@ Working title: **Gatekeeper** (placeholder). Goal: a consumer-friendly Linux app
   - No default autofocus action that could trigger accidentally; keyboard shortcuts A / Shift+A / B with care.
   - Show elapsed "Waiting since ...", never remaining time.
   - "What is this?" reveals technical details on demand.
-- **Privacy mask**: hides hostnames, IPs, owners, history behind "Hidden destination"; decisions still usable; never changes permissions. TUI mask behavior should match.
+- **Privacy mask**: hides hostnames, IPs/ports, owners, ASNs, service details, raw process paths/commands, process PIDs/identifiers, history/auto-decision labels, rule operands, and Advanced-mode raw tables plus the read-only daemon config view behind "Hidden destination"/"Hidden details"; suppresses new WHOIS/PTR lookups/cache writes while enabled; PTR/enrichment updates refresh rows normally when unmasked; decisions still usable; never changes permissions. This is display/privacy hygiene, not encryption of OS-level socket/process state. The optional external Netwatch TUI (not bundled) shares the masking model (`m`).
 - **Protection off / engine down**: honest "Protection is off — [Restart protection] [Details]"; never claim protection if daemon disconnected.
-- **Advanced mode**: raw IP/port/ASN/WHOIS tables, regex/rule editor, import/export, history/bandwidth charts, network profiles, inbound rules (later with admin confirmation).
+- **Advanced mode**: raw IP/port/ASN/WHOIS tables, daemon config read-only, regex/rule editor, import/export, history/bandwidth charts, network profiles, inbound rules (later with admin confirmation); raw tables/config masked when privacy mask is on.
 
 ### Accessibility / KDE integration
 
@@ -158,12 +166,14 @@ Working title: **Gatekeeper** (placeholder). Goal: a consumer-friendly Linux app
   - `/etc/opensnitchd/default-config.json`
   - `/etc/opensnitchd/system-fw.json`
   - `/etc/opensnitchd/rules/`
-  - `~/.config/opensnitch/settings.conf`
-  - `~/.config/autostart/opensnitch_ui.desktop`
+  - `${XDG_CONFIG_HOME:-~/.config}/opensnitch/settings.conf`
+  - `${XDG_CONFIG_HOME:-~/.config}/autostart/opensnitch_ui.desktop` (and a pre-existing `.disabled` entry if present)
+- Gatekeeper's generated autostart carries `X-Gatekeeper-Managed=true` so repeated cutovers never treat it as pre-existing; rollback restores only genuine foreign backups and keeps a pre-existing `.disabled` entry disabled.
+- Reinstalling after an `XDG_DATA_HOME` change retains all installed path entries and pre-existing backups in the install state so rollback removes every artifact and restores original files. Legacy state cleanup is limited to user data home and never deletes system package icons.
 - Do not stop/restart `opensnitchd` or edit nftables/UFW directly.
 - Rehearse local start/stop with stock UI disabled, verify socket ownership/mode, daemon reconnect, existing rules visible, no config changes.
 - Live rule tests only on harmless targets, never on essential connectivity apps, SSH, or remote-access sessions. Explicitly verify allow, block, delete, persistence, and rollback.
-- Rollback: stop custom UI, restore old autostart entry, start `/usr/bin/opensnitch-ui`, confirm daemon reconnects and existing rules remain.
+- Rollback: stop custom UI, restore old autostart entry (preserving any pre-existing disabled stock entry as disabled), restore configs/settings when explicitly requested **before** starting the stock UI, start `/usr/bin/opensnitch-ui`, confirm daemon reconnects and existing rules remain. Rules are backed up and hash/inventory-verified but never restored automatically; custom `GATEKEEPER_SOCKET` values are refused because the stock UI binds `unix:///tmp/osui.sock`.
 - If daemon is down or UI cannot connect: show honest "Protection is off" and offer restart/details; never imply protection is on.
 
 ## Top pitfalls
@@ -181,6 +191,6 @@ Working title: **Gatekeeper** (placeholder). Goal: a consumer-friendly Linux app
 
 ## Agent inputs incorporated
 
-- **UX agent:** frozen "Waiting for your decision" model; red `!` across tray/taskbar/window/title; grouped retries; three-layer progressive disclosure; Apps/Activity/Permissions; "Allow once / Always allow / Block"; "Decide later"; no auto-actions; plain language.
+- **UX agent:** frozen "Waiting for your decision" model; red `!` across tray/taskbar/window/title; grouped retries; three-layer progressive disclosure; Apps/Activity/Permissions; "Allow once / Always allow / Block"; "Decide later"; no timed/default auto-actions (later extended with the opt-in safe-class Automatic decisions setting above); plain language.
 - **Architecture agent:** fresh gRPC UIServicer; pass-through `ClientConfig`; avoid stock UI's silent `DefaultAction` overwrite; daemon owns rules; exact Notification actions and reply awaiting; no-timeout Event-based AskRule; worker pool sizing; worker/thread bridge; socket permissions; rollback/test strategy.
 - **Research agent:** Little Snitch/LuLu/GlassWire/Simplewall/TinyWall patterns; System essentials onboarding to prevent prompt floods; default whole-app scope with optional site/exact scope; "Watch only" mode; avoid stock OpenSnitch UI complexity/timed-deny bug; Wayland/tray/notification caveats; incoming rules need nftables; privacy caching of WHOIS.

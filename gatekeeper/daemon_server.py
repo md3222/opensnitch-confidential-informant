@@ -32,12 +32,13 @@ from typing import Callable, Iterable, Optional
 
 import grpc
 
+from .appident import app_identity_key
 from .proto_bridge import (
     ACTIONS,
     DURATION_ONCE,
-    DURATION_TIMED,
     UI_DURATIONS,
     clone,
+    is_valid_go_duration,
     ui_pb2,
     ui_pb2_grpc,
 )
@@ -155,6 +156,9 @@ class _PendingEntry:
     async_event: object | None = None
     loop: object | None = None
     missed_recorded: bool = False
+    context_done: bool = False
+    reserved_name: str = ""
+    reservation_released: bool = False
 
 
 @dataclass
@@ -388,7 +392,8 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
         self._primary_peer: str | None = None
         self._pending: dict[int, _PendingEntry] = {}
         self._missed: list[MissedInfo] = []
-        self._reserved_rule_names: set[str] = set()
+        self._reserved_rule_names: set[tuple[str, str]] = set()
+        self._reserved_rule_counts: dict[tuple[str, str], int] = {}
         self._next_token = 1
         self._next_stream_id = 1
         self._last_notification_id = 0
@@ -522,9 +527,20 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
                 ),
             }
 
-    def get_rules(self, peer: str | None = None) -> list:
+    def get_rules(self, peer: str | None = None) -> list | None:
         with self._lock:
-            p = self._select_peer_locked(peer)
+            if peer is not None:
+                # Explicit peer reads fail closed: an absent, offline or
+                # not-yet-subscribed node must not look like a valid empty
+                # rule list (auto policy would treat that as "no Block rules").
+                try:
+                    node = self._nodes.get(peer)
+                except TypeError:
+                    node = None
+                if node is None or not node.online or not node.subscribed:
+                    return None
+                return [clone(r) for r in node.rules]
+            p = self._select_peer_locked(None)
             if p is None:
                 return []
             return [clone(r) for r in self._nodes[p].rules]
@@ -573,10 +589,10 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
                 node.last_seen = now
         payload = {"peer": peer, "time": now, "id": int(request.id)}
         try:
-            if hasattr(request, "HasField") and request.HasField("stats"):
-                payload["stats"] = clone(request.stats)
-                payload["daemon_version"] = str(request.stats.daemon_version)
-            elif getattr(request, "stats", None) is not None:
+            has_stats = bool(
+                hasattr(request, "HasField") and request.HasField("stats")
+            )
+            if has_stats:
                 payload["stats"] = clone(request.stats)
                 payload["daemon_version"] = str(request.stats.daemon_version)
         except Exception:
@@ -710,6 +726,11 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
             close_event.set()
             self._finish_stream(node, stream_id)
 
+    def _ask_context_active(self, entry, context) -> bool:
+        if entry is not None and getattr(entry, "context_done", False):
+            return False
+        return self._context_active(context)
+
     def _context_active(self, context) -> bool:
         try:
             is_active = getattr(context, "is_active", None)
@@ -828,6 +849,43 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
 
     # -- rule operations ---------------------------------------------------
 
+    def _reserve_rule_name_locked(
+        self, peer: str, name: str, count: int = 1
+    ) -> None:
+        name = str(name or "")
+        if not name or count <= 0:
+            return
+        key = (str(peer or ""), name)
+        self._reserved_rule_counts[key] = (
+            self._reserved_rule_counts.get(key, 0) + int(count)
+        )
+        self._reserved_rule_names.add(key)
+
+    def _release_rule_name_locked(
+        self, peer: str, name: str, count: int = 1
+    ) -> None:
+        name = str(name or "")
+        if not name:
+            return
+        key = (str(peer or ""), name)
+        remaining = self._reserved_rule_counts.get(key, 0) - int(count)
+        if remaining > 0:
+            self._reserved_rule_counts[key] = remaining
+        else:
+            self._reserved_rule_counts.pop(key, None)
+            self._reserved_rule_names.discard(key)
+
+    def _release_entry_reservation_locked(self, entry) -> None:
+        if entry is None or getattr(entry, "reservation_released", False):
+            return
+        entry.reservation_released = True
+        name = str(getattr(entry, "reserved_name", "") or "")
+        if not name and getattr(entry, "decision", None) is not None:
+            name = str(getattr(entry.decision, "name", "") or "")
+        if name:
+            peer = str(getattr(entry, "peer", "") or "")
+            self._release_rule_name_locked(peer, name)
+
     def _update_rule_cache_locked(self, peer: str, rule, *, replace: bool = True) -> None:
         node = self._nodes.get(peer)
         if node is None:
@@ -867,8 +925,10 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
             return OperationResult(False, "Rule has no name")
         if getattr(rule, "action", "") not in ACTIONS:
             return OperationResult(False, f"Unsupported action: {getattr(rule, 'action', '')!r}")
-        allowed_durations = UI_DURATIONS + (DURATION_TIMED if allow_timed else ())
-        if rule.duration not in allowed_durations:
+        duration_ok = rule.duration in UI_DURATIONS
+        if not duration_ok and allow_timed:
+            duration_ok = is_valid_go_duration(rule.duration)
+        if not duration_ok:
             return OperationResult(False, f"Unsupported duration: {rule.duration!r}")
         payload = clone(rule)
         notif = ui_pb2.Notification(type=ui_pb2.CHANGE_RULE, rules=[payload])
@@ -877,14 +937,29 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
         if target is None:
             return OperationResult(False, "Protection engine is not connected")
         with self._rule_lock_for(target, payload.name):
-            res = self.send_notification(notif, peer=target)
-            if not res.ok:
-                return res
             with self._lock:
-                self._update_rule_cache_locked(target, payload)
-                payload_info = self._rules_payload_locked(target)
-            self._emit("rules_changed", payload_info)
-            return OperationResult(True, rule=clone(payload))
+                if (target, payload.name) in self._reserved_rule_names:
+                    return OperationResult(
+                        False,
+                        f"Permission name {payload.name!r} is reserved by a pending decision",
+                    )
+                self._reserve_rule_name_locked(target, payload.name)
+            reserved = True
+            try:
+                res = self.send_notification(notif, peer=target)
+                if not res.ok:
+                    return res
+                with self._lock:
+                    self._update_rule_cache_locked(target, payload)
+                    payload_info = self._rules_payload_locked(target)
+                    self._release_rule_name_locked(target, payload.name)
+                    reserved = False
+                self._emit("rules_changed", payload_info)
+                return OperationResult(True, rule=clone(payload))
+            finally:
+                if reserved:
+                    with self._lock:
+                        self._release_rule_name_locked(target, payload.name)
 
     @staticmethod
     def _rule_name(rule_or_name) -> str:
@@ -968,16 +1043,23 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
     @staticmethod
     def _connection_identity(connection) -> str:
         path = str(getattr(connection, "process_path", "") or "").strip()
-        if path:
-            return path
         try:
+            raw_args = getattr(connection, "process_args", []) or []
             args = [
-                str(a)
-                for a in (getattr(connection, "process_args", []) or [])
-                if str(a)
+                a.decode("utf-8", "replace") if isinstance(a, bytes) else str(a)
+                for a in raw_args
+                if a is not None and a != b"" and a != ""
             ]
         except Exception:
             args = []
+        if path:
+            # Distinguish different scripts/inline code hosted by the same
+            # interpreter (bash/python/node/java) while keeping ordinary apps
+            # keyed by path exactly as before.
+            try:
+                return app_identity_key(path, args) or path
+            except Exception:
+                return path
         if args:
             return " ".join(args)
         # ui_pb2.Connection has no process_command field; derive it from args
@@ -1069,8 +1151,20 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
                 if entry.missed_recorded:
                     return
                 entry.missed_recorded = True
-            if rule_name:
-                self._reserved_rule_names.discard(rule_name)
+                had_reservation = bool(
+                    entry.reserved_name
+                    or (
+                        entry.decision is not None
+                        and getattr(entry.decision, "name", "")
+                    )
+                )
+                self._release_entry_reservation_locked(entry)
+                if rule_name and not had_reservation:
+                    self._release_rule_name_locked(
+                        str(getattr(entry, "peer", "") or peer or ""), rule_name
+                    )
+            elif rule_name:
+                self._release_rule_name_locked(peer, rule_name)
             self._missed.append(
                 MissedInfo(
                     token=token,
@@ -1086,17 +1180,38 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
             missed_payload = [clone(m.connection) for m in self._missed]
         self._emit("missed_changed", missed_payload)
 
+    def _abort_pending_ask(
+        self, entry, token, peer, connection, group_key
+    ) -> None:
+        """Cancel an AskRule that cannot wait, including race-decided entries.
+
+        If resolve_pending already popped the entry and attached a decision
+        just before the RPC was cancelled, ``_cancel_pending_ask`` has nothing
+        left to remove.  Record the missed request and release the reserved
+        name exactly once, matching the async cancellation path.
+        """
+        with self._lock:
+            entry.context_done = True
+        self._cancel_pending_ask(token)
+        if entry.decision is not None and not entry.cancelled:
+            self._record_missed_cancelled(
+                entry,
+                token,
+                peer,
+                connection,
+                group_key,
+                str(getattr(entry.decision, "name", "") or ""),
+            )
+
     def _ask_finalize(self, entry, token, peer, connection, group_key, context):
         with self._lock:
             decided = entry.decision is not None and not entry.cancelled
             rule = clone(entry.decision) if decided else None
         if rule is None:
             with self._lock:
-                self._reserved_rule_names.discard(
-                    str(getattr(entry, "decision", None).name) if entry.decision is not None else ""
-                )
+                self._release_entry_reservation_locked(entry)
             return None
-        if not self._context_active(context):
+        if not self._ask_context_active(entry, context):
             # Decision was made but the daemon cancelled the RPC before we
             # could return it.  Do not persist/update UI; record as missed.
             self._record_missed_cancelled(
@@ -1119,8 +1234,9 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
                 self._emit("rules_changed", payload_info)
         with self._lock:
             # For persistent rules the cache now contains the name; for
-            # one-shot rules the name was never persisted.
-            self._reserved_rule_names.discard(rule.name)
+            # one-shot rules the name was never persisted.  Release this
+            # entry's reservation (shared once rules use a per-entry count).
+            self._release_entry_reservation_locked(entry)
         # Confirm only after the RPC was verified active; the UI uses this to
         # show the success toast/undo instead of assuming the daemon applied it.
         self._emit(
@@ -1135,17 +1251,31 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
             return None
         token, entry, peer, connection, group_key = registered
 
+        def on_context_done(*_args):
+            with self._lock:
+                entry.context_done = True
+            self._cancel_pending_ask(token)
+
         callback_registered = False
         try:
-            callback_registered = bool(
-                context.add_callback(lambda: self._cancel_pending_ask(token))
-            )
+            add_callback = getattr(context, "add_callback", None)
+            if callable(add_callback):
+                callback_registered = bool(add_callback(on_context_done))
         except Exception:
             callback_registered = False
-        if not callback_registered or not self._context_active(context):
+        try:
+            add_done_callback = getattr(context, "add_done_callback", None)
+            if callable(add_done_callback):
+                add_done_callback(on_context_done)
+                callback_registered = True
+        except Exception:
+            pass
+        if not callback_registered or not self._ask_context_active(entry, context):
             # The RPC was already cancelled before/while registering the
             # callback; clean up immediately rather than waiting forever.
-            self._cancel_pending_ask(token)
+            self._abort_pending_ask(
+                entry, token, peer, connection, group_key
+            )
             return None
 
         # The core requirement: wait indefinitely for an explicit decision.
@@ -1170,16 +1300,23 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
         With ``ignore_stale=True`` tokens that were cancelled/moved between
         reading and resolving are skipped instead of failing the whole batch.
         """
+        if isinstance(tokens, (str, bytes, bytearray)):
+            return OperationResult(False, "Invalid pending token")
         try:
             token_list = sorted({int(t) for t in tokens})
         except (TypeError, ValueError, OverflowError):
             return OperationResult(False, "Invalid pending token")
         with self._lock:
+            if self._shutting_down:
+                return OperationResult(False, "Gatekeeper is shutting down")
             if ignore_stale:
                 token_list = [t for t in token_list if t in self._pending]
                 if not token_list:
                     result = OperationResult(True, rule=None)
                     result.resolved_tokens = 0
+                    result.resolved_token_ids = []
+                    result.resolved_groups = 0
+                    result.rules = []
                     return result
             elif not token_list or any(t not in self._pending for t in token_list):
                 return OperationResult(False, "That request is no longer waiting")
@@ -1195,11 +1332,20 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
             peer = first.peer
             node = self._nodes.get(peer)
             existing_names = [r.name for r in node.rules] if node else []
-            # Include names already promised to other in-flight decisions:
-            # AskRule threads update the rule cache only after their RPC
-            # returns, so two quick decisions for the same app would otherwise
-            # generate the same rule name.
-            existing_names = sorted(set(existing_names) | self._reserved_rule_names)
+            # Include names already promised to in-flight decisions for this
+            # peer only: AskRule threads update the rule cache only after
+            # their RPC returns, so two quick decisions for the same app would
+            # otherwise generate the same rule name, while unrelated peers
+            # must not block or suffix each other's names.
+            reserved_here = {
+                name for (reserved_peer, name) in self._reserved_rule_names
+                if reserved_peer == peer
+            }
+            existing_names = sorted(set(existing_names) | reserved_here)
+            ordered_entries = sorted(entries, key=lambda e: (e.created, e.token))
+            assigned: list[tuple[_PendingEntry, object]] = []
+            unique_rules: list = []
+            name_counts: dict[str, int] = {}
             try:
                 rule = build_rule(
                     first.connection,
@@ -1208,13 +1354,51 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
                     scope=scope,
                     existing_names=existing_names,
                 )
+                if duration == DURATION_ONCE:
+                    # One-time rules are not persisted by the daemon, so every
+                    # entry in the group may share the same response rule.
+                    for entry in ordered_entries:
+                        assigned.append((entry, clone(rule)))
+                    name_counts[rule.name] = name_counts.get(rule.name, 0) + len(
+                        ordered_entries
+                    )
+                    unique_rules.append(clone(rule))
+                else:
+                    # Daemon rules.Add() runs for every AskRule result and
+                    # setUniqueName() renames duplicates, which would persist
+                    # hidden duplicate rules.  Give only the first entry the
+                    # persistent rule; every other entry gets a distinct
+                    # one-time rule with the same action/scope.
+                    all_names = list(existing_names) + [rule.name]
+                    assigned.append((ordered_entries[0], clone(rule)))
+                    name_counts[rule.name] = 1
+                    unique_rules.append(clone(rule))
+                    for entry in ordered_entries[1:]:
+                        once_rule = build_rule(
+                            entry.connection,
+                            action,
+                            DURATION_ONCE,
+                            scope=scope,
+                            existing_names=all_names,
+                        )
+                        all_names.append(once_rule.name)
+                        assigned.append((entry, clone(once_rule)))
+                        name_counts[once_rule.name] = (
+                            name_counts.get(once_rule.name, 0) + 1
+                        )
+                        unique_rules.append(clone(once_rule))
             except ValueError as exc:
                 return OperationResult(False, str(exc))
-            self._reserved_rule_names.add(rule.name)
+            except Exception as exc:
+                LOG.exception("resolve_pending failed while building rules")
+                return OperationResult(False, str(exc))
+            for name, count in name_counts.items():
+                self._reserve_rule_name_locked(peer, name, count)
             removed = []
-            for entry in entries:
+            for entry, entry_rule in assigned:
                 self._pending.pop(entry.token, None)
-                entry.decision = clone(rule)
+                entry.decision = clone(entry_rule)
+                entry.reserved_name = entry_rule.name
                 entry.resolved = True
                 self._wake_entry(entry)
                 removed.append(self._pending_info(entry))
@@ -1223,8 +1407,13 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
                 "pending_removed",
                 {"token": info.token, "reason": "decided", "entry": info, "missed": False},
             )
-        result = OperationResult(True, rule=rule)
+        result = OperationResult(
+            True, rule=clone(assigned[0][1]) if assigned else None
+        )
         result.resolved_tokens = len(removed)
+        result.resolved_token_ids = sorted({info.token for info in removed})
+        result.resolved_groups = 1
+        result.rules = unique_rules
         return result
 
     def resolve_pending_groups(
@@ -1252,14 +1441,18 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
             return OperationResult(False, f"Unsupported duration: {duration!r}")
         if scope not in SCOPES:
             return OperationResult(False, f"Unsupported scope: {scope!r}")
+        if isinstance(token_groups, (str, bytes, bytearray)):
+            return OperationResult(False, "Invalid pending group list")
         try:
-            raw_groups = [list(group) for group in token_groups]
-        except TypeError:
+            raw_groups = []
+            for group in token_groups:
+                if isinstance(group, (str, bytes, bytearray)):
+                    return OperationResult(False, "Invalid pending token")
+                raw_groups.append(list(group))
+        except (TypeError, ValueError, OverflowError):
             return OperationResult(False, "Invalid pending group list")
 
         removed = []
-        group_rules = []
-        new_names: list[str] = []
         with self._lock:
             if self._shutting_down:
                 return OperationResult(False, "Gatekeeper is shutting down")
@@ -1269,7 +1462,7 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
             for raw_tokens in raw_groups:
                 try:
                     token_list = sorted({int(t) for t in raw_tokens})
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     return OperationResult(False, "Invalid pending token")
                 if not token_list:
                     if ignore_stale:
@@ -1300,6 +1493,7 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
             if not group_entries_list:
                 result = OperationResult(True, rule=None)
                 result.resolved_tokens = 0
+                result.resolved_token_ids = []
                 result.resolved_groups = 0
                 result.rules = []
                 return result
@@ -1316,20 +1510,50 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
                 )
             peer = next(iter(peers))
             node = self._nodes.get(peer)
-            existing_names = [r.name for r in node.rules] if node else []
-            existing_names = sorted(
-                set(existing_names) | self._reserved_rule_names
-            )
+            all_names = [r.name for r in node.rules] if node else []
+            reserved_here = {
+                name for (reserved_peer, name) in self._reserved_rule_names
+                if reserved_peer == peer
+            }
+            all_names = sorted(set(all_names) | reserved_here)
             built_by_sig = {}
+            assignments: list[tuple[_PendingEntry, object]] = []
+            unique_rules: list = []
+            seen_unique_names: set[str] = set()
+            name_counts: dict[str, int] = {}
+
+            def add_rule(entry, rule):
+                assignments.append((entry, rule))
+                name_counts[rule.name] = name_counts.get(rule.name, 0) + 1
+                if rule.name not in seen_unique_names:
+                    seen_unique_names.add(rule.name)
+                    unique_rules.append(clone(rule))
+
+            def add_once_rule(entry):
+                once_rule = build_rule(
+                    entry.connection,
+                    action,
+                    DURATION_ONCE,
+                    scope=scope,
+                    existing_names=all_names,
+                )
+                all_names.append(once_rule.name)
+                add_rule(entry, clone(once_rule))
+                return once_rule
+
+            resolved_groups = 0
             try:
-                for token_list, entries in group_entries_list:
-                    first = min(entries, key=lambda e: (e.created, e.token))
+                for _token_list, entries in group_entries_list:
+                    ordered_entries = sorted(
+                        entries, key=lambda e: (e.created, e.token)
+                    )
+                    first = ordered_entries[0]
                     rule = build_rule(
                         first.connection,
                         action,
                         duration,
                         scope=scope,
-                        existing_names=existing_names,
+                        existing_names=all_names,
                     )
                     sig = (
                         rule.action,
@@ -1340,38 +1564,52 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
                     shared = built_by_sig.get(sig)
                     if shared is None:
                         built_by_sig[sig] = rule
-                        existing_names.append(rule.name)
-                        self._reserved_rule_names.add(rule.name)
-                        new_names.append(rule.name)
-                        shared = rule
-                    group_rules.append((entries, shared))
+                        all_names.append(rule.name)
+                        if duration == DURATION_ONCE:
+                            for entry in ordered_entries:
+                                add_rule(entry, clone(rule))
+                        else:
+                            # Only one delivered entry per unique rule gets
+                            # the persistent rule; every other entry gets a
+                            # distinct one-time rule so the daemon never
+                            # persists hidden renamed duplicates.
+                            add_rule(ordered_entries[0], clone(rule))
+                            for entry in ordered_entries[1:]:
+                                add_once_rule(entry)
+                    elif duration == DURATION_ONCE:
+                        # Shared one-time rule: daemon does not persist it, so
+                        # equivalent groups may reuse the same response rule.
+                        for entry in ordered_entries:
+                            add_rule(entry, clone(shared))
+                    else:
+                        for entry in ordered_entries:
+                            add_once_rule(entry)
+                    resolved_groups += 1
             except ValueError as exc:
-                for name in new_names:
-                    self._reserved_rule_names.discard(name)
                 return OperationResult(False, str(exc))
             except Exception as exc:
-                for name in new_names:
-                    self._reserved_rule_names.discard(name)
                 LOG.exception("resolve_pending_groups failed while building rules")
                 return OperationResult(False, str(exc))
-            for entries, rule in group_rules:
-                for entry in entries:
-                    self._pending.pop(entry.token, None)
-                    entry.decision = clone(rule)
-                    entry.resolved = True
-                    self._wake_entry(entry)
-                    removed.append(self._pending_info(entry))
-            unique_rules = [clone(rule) for rule in built_by_sig.values()]
+            for name, count in name_counts.items():
+                self._reserve_rule_name_locked(peer, name, count)
+            for entry, entry_rule in assignments:
+                self._pending.pop(entry.token, None)
+                entry.decision = clone(entry_rule)
+                entry.reserved_name = entry_rule.name
+                entry.resolved = True
+                self._wake_entry(entry)
+                removed.append(self._pending_info(entry))
         for info in removed:
             self._emit(
                 "pending_removed",
                 {"token": info.token, "reason": "decided", "entry": info, "missed": False},
             )
         result = OperationResult(
-            True, rule=clone(group_rules[0][1]) if group_rules else None
+            True, rule=clone(assignments[0][1]) if assignments else None
         )
         result.resolved_tokens = len(removed)
-        result.resolved_groups = len(group_rules)
+        result.resolved_token_ids = sorted({info.token for info in removed})
+        result.resolved_groups = resolved_groups
         result.rules = unique_rules
         return result
 
@@ -1410,6 +1648,7 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
             waiter.error = "Gatekeeper is shutting down"
             waiter.event.set()
         self._reserved_rule_names.clear()
+        self._reserved_rule_counts.clear()
         for entry in entries:
             info = PendingInfo(
                 token=entry.token,
@@ -1458,32 +1697,29 @@ class AsyncGatekeeperService(GatekeeperService):
 
         def on_done(_ctx=None):
             # Covers cancellation paths that do not cancel this coroutine.
+            with self._lock:
+                entry.context_done = True
             self._cancel_pending_ask(token)
 
         try:
             context.add_done_callback(on_done)
         except Exception:
             pass
-        if not self._context_active(context):
-            self._cancel_pending_ask(token)
+        if not self._ask_context_active(entry, context):
+            self._abort_pending_ask(
+                entry, token, peer, connection, group_key
+            )
             return None
         try:
             await async_event.wait()
         except asyncio.CancelledError:
-            self._cancel_pending_ask(token)
             # resolve_pending may have popped the entry and set a decision
             # just before cancellation arrived; _ask_finalize will not run in
             # that case, so release the reserved name and record the missed
             # request here.
-            if entry.decision is not None and not entry.cancelled:
-                self._record_missed_cancelled(
-                    entry,
-                    token,
-                    peer,
-                    connection,
-                    group_key,
-                    str(getattr(entry.decision, "name", "") or ""),
-                )
+            self._abort_pending_ask(
+                entry, token, peer, connection, group_key
+            )
             raise
         return self._ask_finalize(
             entry, token, peer, connection, group_key, context

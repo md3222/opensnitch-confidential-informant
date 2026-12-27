@@ -23,10 +23,13 @@ from gatekeeper.daemon_server import (  # noqa: E402
     GatekeeperService,
     OperationResult,
 )
+from gatekeeper.gui import favicons  # noqa: E402
 from gatekeeper.gui.controller import CoreBridge, GatekeeperController  # noqa: E402
 from gatekeeper.gui.main_window import (  # noqa: E402
     MainWindow,
     _SUMMARY_NOTIFICATION_KEY,
+    _TRAY_FALLBACK_BODY,
+    _TRAY_FALLBACK_TITLE,
 )
 from gatekeeper.gui.theme import apply_theme  # noqa: E402
 
@@ -126,6 +129,21 @@ class NotificationAndBypassTests(unittest.TestCase):
         apply_theme(cls.app)
 
     def setUp(self):
+        library = getattr(favicons, "_DEFAULT_LIBRARY", None)
+        stop = getattr(library, "stop", None)
+        if callable(stop):
+            try:
+                stop()
+            except Exception:
+                pass
+        for target, attribute, replacement in (
+            (favicons, "preload", lambda: None),
+            (favicons.FaviconLibrary, "start_background_load", lambda self: None),
+            (favicons.FaviconLibrary, "icon_bytes_for_host", lambda self, host: None),
+        ):
+            patcher = mock.patch.object(target, attribute, replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.tempdir = tempfile.TemporaryDirectory()
         self.addCleanup(self.tempdir.cleanup)
         self.settings = QSettings(
@@ -178,8 +196,8 @@ class NotificationAndBypassTests(unittest.TestCase):
                 message="tray.showMessage fallback was not called",
             )
         title, body = show.call_args[0][:2]
-        self.assertEqual(title, "Test title")
-        self.assertEqual(body, "Test body")
+        self.assertEqual(title, _TRAY_FALLBACK_TITLE)
+        self.assertEqual(body, _TRAY_FALLBACK_BODY)
         self.assertNotIn(("group",), self.window._notification_generations)
 
     def test_worker_without_notification_id_falls_back_to_tray_message(self):
@@ -200,10 +218,429 @@ class NotificationAndBypassTests(unittest.TestCase):
                 message="tray fallback was not called when notify-send printed no id",
             )
         title, body = show.call_args[0][:2]
-        self.assertEqual(title, "Test title")
-        self.assertEqual(body, "Test body")
+        self.assertEqual(title, _TRAY_FALLBACK_TITLE)
+        self.assertEqual(body, _TRAY_FALLBACK_BODY)
         self.assertNotIn(("group",), self.window._notification_generations)
         self.assertNotIn(("group",), self.window._active_notifications)
+
+    def test_failed_replacement_closes_old_notification_and_cleans_tracking(self):
+        key = ("replace-fail",)
+        for mode in ("popen_error", "empty_stdout"):
+            with self.subTest(mode=mode):
+                show = mock.Mock()
+                self.window.tray.showMessage = show
+                self.window._active_notifications[key] = 123
+                self.window._notification_generations[key] = 7
+                self.window._notification_signatures[key] = ("old",)
+                closed = []
+                if mode == "popen_error":
+                    popen_ctx = mock.patch(
+                        "gatekeeper.gui.main_window.subprocess.Popen",
+                        side_effect=OSError("notify-send vanished"),
+                    )
+                else:
+                    finish = threading.Event()
+                    finish.set()
+                    popen_ctx = mock.patch(
+                        "gatekeeper.gui.main_window.subprocess.Popen",
+                        return_value=_FakeProcess("", finish_event=finish),
+                    )
+                with popen_ctx, mock.patch.object(
+                    self.window, "_close_notification_id", side_effect=closed.append
+                ):
+                    self.window._spawn_notification(
+                        ["notify-send", "--", "title", "secret.example.com"],
+                        key,
+                    )
+                    _wait_until(
+                        self.app,
+                        lambda: 123 in closed and show.called,
+                        message=f"old notification was not closed on {mode}",
+                    )
+                self.assertNotIn(key, self.window._active_notifications)
+                self.assertNotIn(key, self.window._notification_generations)
+                self.assertNotIn(key, self.window._notification_signatures)
+                shown = " ".join(str(part) for part in show.call_args[0][:2])
+                self.assertIn(_TRAY_FALLBACK_TITLE, shown)
+                self.assertIn(_TRAY_FALLBACK_BODY, shown)
+                self.assertNotIn("secret.example.com", shown)
+
+    def test_summary_renotifies_in_place_when_paused_count_changes(self):
+        key_a, key_b = ("summary-a",), ("summary-b",)
+        groups = [
+            SimpleNamespace(group_key=key_a, tokens=[1], count=1),
+            SimpleNamespace(group_key=key_b, tokens=[2], count=1),
+        ]
+        fake = SimpleNamespace(
+            pending=[object(), object()],
+            pending_groups=lambda: list(groups),
+            mask=False,
+            resolver=SimpleNamespace(
+                describe_connection=lambda conn, verbose=False: "example.com"
+            ),
+        )
+        first_id = threading.Event()
+        first_id.set()
+        first_finish = threading.Event()
+        proc1 = _FakeProcess("456\n", first_id, first_finish)
+        second_id = threading.Event()
+        second_id.set()
+        second_finish = threading.Event()
+        proc2 = _FakeProcess("789\n", second_id, second_finish)
+        self.window.controller = fake
+        self.window._notified_groups = {key_a, key_b}
+        self.window._summary_group_keys = {key_a, key_b}
+        self.window._active_notifications[_SUMMARY_NOTIFICATION_KEY] = 123
+        self.window._notification_generations[_SUMMARY_NOTIFICATION_KEY] = 1
+        try:
+            with mock.patch(
+                "gatekeeper.gui.main_window.group_pending", return_value=groups
+            ), mock.patch(
+                "gatekeeper.gui.main_window.QApplication.platformName",
+                return_value="xcb",
+            ), mock.patch(
+                "gatekeeper.gui.main_window.shutil.which",
+                side_effect=lambda name: (
+                    f"/usr/bin/{name}" if name == "notify-send" else None
+                ),
+            ), mock.patch(
+                "gatekeeper.gui.main_window.subprocess.Popen",
+                side_effect=[proc1, proc2],
+            ) as popen:
+                self.window._flush_pending_notifications()
+                _wait_until(
+                    self.app,
+                    lambda: self.window._active_notifications.get(
+                        _SUMMARY_NOTIFICATION_KEY
+                    )
+                    == 456,
+                    message="initial summary notification was not tracked",
+                )
+                first_args = popen.call_args_list[0][0][0]
+                self.assertIn("-r", first_args)
+                self.assertIn("123", first_args)
+                self.assertIn("2 paused connections", first_args[-1])
+
+                fake.pending = [object(), object(), object()]
+                self.window._flush_pending_notifications()
+                _wait_until(
+                    self.app,
+                    lambda: self.window._active_notifications.get(
+                        _SUMMARY_NOTIFICATION_KEY
+                    )
+                    == 789,
+                    message="updated summary notification was not tracked",
+                )
+                second_args = popen.call_args_list[1][0][0]
+                self.assertIn("-r", second_args)
+                self.assertIn("456", second_args)
+                self.assertIn("2 decisions are waiting", second_args[-1])
+                self.assertIn("3 paused connections", second_args[-1])
+                first_finish.set()
+                second_finish.set()
+                _pump(self.app, 40)
+        finally:
+            self.window.controller = self.original_controller
+            first_finish.set()
+            second_finish.set()
+
+    def test_single_group_retries_update_body_in_place(self):
+        key = ("retry-group",)
+        connection = SimpleNamespace(
+            process_path="/usr/bin/firefox",
+            process_args=[],
+            dst_host="example.com",
+        )
+        group = SimpleNamespace(
+            group_key=key,
+            tokens=[1],
+            count=1,
+            representative=SimpleNamespace(connection=connection),
+        )
+        fake = SimpleNamespace(
+            pending=[object()],
+            pending_groups=lambda: [group],
+            mask=False,
+            resolver=SimpleNamespace(
+                describe_connection=lambda conn, verbose=False: "example.com"
+            ),
+        )
+        first_id = threading.Event()
+        first_id.set()
+        first_finish = threading.Event()
+        proc1 = _FakeProcess("111\n", first_id, first_finish)
+        second_id = threading.Event()
+        second_id.set()
+        second_finish = threading.Event()
+        proc2 = _FakeProcess("222\n", second_id, second_finish)
+        self.window.controller = fake
+        self.window._notified_groups = set()
+        self.window._notification_signatures.clear()
+        try:
+            with mock.patch(
+                "gatekeeper.gui.main_window.group_pending", return_value=[group]
+            ), mock.patch(
+                "gatekeeper.gui.main_window.app_info",
+                return_value=SimpleNamespace(name="Firefox"),
+            ), mock.patch(
+                "gatekeeper.gui.main_window.QApplication.platformName",
+                return_value="xcb",
+            ), mock.patch(
+                "gatekeeper.gui.main_window.shutil.which",
+                side_effect=lambda name: (
+                    f"/usr/bin/{name}" if name == "notify-send" else None
+                ),
+            ), mock.patch(
+                "gatekeeper.gui.main_window.subprocess.Popen",
+                side_effect=[proc1, proc2],
+            ) as popen:
+                self.window._flush_pending_notifications()
+                _wait_until(
+                    self.app,
+                    lambda: self.window._active_notifications.get(key) == 111,
+                    message="initial single notification was not tracked",
+                )
+                first_args = popen.call_args_list[0][0][0]
+                self.assertIn("wants to connect to example.com", first_args[-1])
+                self.assertNotIn("-r", first_args)
+
+                group.count = 3
+                group.tokens = [1, 2, 3]
+                fake.pending = [object(), object(), object()]
+                self.window._flush_pending_notifications()
+                _wait_until(
+                    self.app,
+                    lambda: self.window._active_notifications.get(key) == 222,
+                    message="retry notification was not tracked",
+                )
+                second_args = popen.call_args_list[1][0][0]
+                self.assertIn("-r", second_args)
+                self.assertIn("111", second_args)
+                self.assertIn("has tried 3 times", second_args[-1])
+                first_finish.set()
+                second_finish.set()
+                _pump(self.app, 40)
+        finally:
+            self.window.controller = self.original_controller
+            first_finish.set()
+            second_finish.set()
+
+    def test_debounce_timer_not_restarted_by_continuous_pending_changes(self):
+        group = SimpleNamespace(group_key=("debounce",), tokens=[1], count=1)
+        fake = SimpleNamespace(
+            pending=[object()],
+            pending_groups=lambda: [group],
+            mask=False,
+            resolver=SimpleNamespace(
+                describe_connection=lambda conn, verbose=False: "example.com"
+            ),
+        )
+        self.window.controller = fake
+        orig_refresh = self.window._refresh_tray_and_title
+        orig_telemetry = self.window._update_telemetry_labels
+        self.window._refresh_tray_and_title = mock.Mock()
+        self.window._update_telemetry_labels = mock.Mock()
+        timer = self.window._pending_notification_timer
+        timer.setInterval(300)
+        fired = []
+        timer.timeout.connect(lambda: fired.append(time.monotonic()))
+        try:
+            with mock.patch(
+                "gatekeeper.gui.main_window.group_pending", return_value=[group]
+            ):
+                self.window._on_pending_changed([object()], [])
+                self.assertTrue(timer.isActive())
+                _pump(self.app, 60)
+                remaining_before = timer.remainingTime()
+                self.assertGreater(remaining_before, 100)
+                self.window._on_pending_changed([object()], [])
+                remaining_after = timer.remainingTime()
+                # A restarted timer would jump back near the full 300ms.
+                self.assertLess(remaining_after, remaining_before + 20)
+                self.assertLess(remaining_after, 290)
+                _wait_until(
+                    self.app,
+                    lambda: bool(fired),
+                    timeout=1.5,
+                    message="debounced notification flush did not fire",
+                )
+                self.assertFalse(timer.isActive())
+        finally:
+            timer.stop()
+            self.window.controller = self.original_controller
+            self.window._refresh_tray_and_title = orig_refresh
+            self.window._update_telemetry_labels = orig_telemetry
+
+    def test_mask_change_hides_toast_and_tray_fallback_never_leaks_destination(self):
+        self.window.show_toast(
+            "Firefox connected to secret.example.com", None, 10000
+        )
+        self.assertFalse(self.window.toast.isHidden())
+        with mock.patch.object(self.window, "_close_notification_id"):
+            self.window._on_mask_changed(True)
+        self.assertTrue(self.window.toast.isHidden())
+        self.assertEqual(self.window.mask_btn.text(), "Privacy mask: On")
+
+        show = mock.Mock()
+        self.window.tray.showMessage = show
+        group = SimpleNamespace(
+            group_key=("masked-group",),
+            tokens=[1],
+            count=1,
+            representative=SimpleNamespace(
+                connection=SimpleNamespace(
+                    process_path="/usr/bin/firefox", process_args=[]
+                )
+            ),
+        )
+        fake = SimpleNamespace(
+            pending=[object()],
+            pending_groups=lambda: [group],
+            mask=True,
+            resolver=SimpleNamespace(
+                describe_connection=lambda conn, verbose=False: "secret.example.com"
+            ),
+        )
+        self.window.controller = fake
+        try:
+            with mock.patch(
+                "gatekeeper.gui.main_window.QApplication.platformName",
+                return_value="xcb",
+            ), mock.patch(
+                "gatekeeper.gui.main_window.shutil.which",
+                side_effect=lambda name: (
+                    f"/usr/bin/{name}" if name == "notify-send" else None
+                ),
+            ), mock.patch(
+                "gatekeeper.gui.main_window.app_info",
+                return_value=SimpleNamespace(name="Firefox"),
+            ), mock.patch(
+                "gatekeeper.gui.main_window.subprocess.Popen",
+                side_effect=OSError("notify-send vanished"),
+            ):
+                self.window._notify_pending_groups([group], 1, 1)
+                _wait_until(
+                    self.app,
+                    lambda: show.called,
+                    message="tray fallback was not shown",
+                )
+            title, body = show.call_args[0][:2]
+            self.assertEqual(title, _TRAY_FALLBACK_TITLE)
+            self.assertEqual(body, _TRAY_FALLBACK_BODY)
+            self.assertNotIn("secret.example.com", f"{title}\n{body}")
+        finally:
+            self.window.controller = self.original_controller
+
+    def test_masked_single_notification_hides_app_details_and_destination(self):
+        connection = SimpleNamespace(
+            process_path="/usr/bin/python3",
+            process_args=[b"/home/user/private-secret.py"],
+            dst_host="secret.example.com",
+        )
+        group = SimpleNamespace(
+            group_key=("masked-app",),
+            tokens=[1],
+            count=1,
+            representative=SimpleNamespace(connection=connection),
+        )
+        fake = SimpleNamespace(
+            pending=[object()],
+            pending_groups=lambda: [group],
+            mask=True,
+            resolver=SimpleNamespace(
+                describe_connection=lambda conn, verbose=False: "secret.example.com"
+            ),
+        )
+        self.window.controller = fake
+        try:
+            with mock.patch(
+                "gatekeeper.gui.main_window.QApplication.platformName",
+                return_value="xcb",
+            ), mock.patch(
+                "gatekeeper.gui.main_window.shutil.which",
+                side_effect=lambda name: (
+                    f"/usr/bin/{name}" if name == "notify-send" else None
+                ),
+            ), mock.patch(
+                "gatekeeper.gui.main_window.app_info",
+                side_effect=AssertionError("app_info must not be called under mask"),
+            ), mock.patch.object(
+                self.window, "_spawn_notification"
+            ) as spawn:
+                self.window._notify_pending_groups([group], 1, 1)
+                spawn.assert_called_once()
+                args, _key = spawn.call_args[0][:2]
+            body = args[-1]
+            self.assertIn("Hidden app", body)
+            self.assertIn("Hidden destination", body)
+            self.assertNotIn("private-secret.py", body)
+            self.assertNotIn("/usr/bin/python3", body)
+            self.assertNotIn("secret.example.com", body)
+            self.assertNotIn("Python", body)
+        finally:
+            self.window.controller = self.original_controller
+
+    def test_toggling_mask_reissues_notification_without_app_details(self):
+        key = ("toggle-mask",)
+        connection = SimpleNamespace(
+            process_path="/usr/bin/java",
+            process_args=["-jar", "/opt/secret-app.jar"],
+            dst_host="secret.example.com",
+        )
+        group = SimpleNamespace(
+            group_key=key,
+            tokens=[1],
+            count=1,
+            representative=SimpleNamespace(connection=connection),
+        )
+        fake = SimpleNamespace(
+            pending=[object()],
+            missed=[],
+            pending_groups=lambda: [group],
+            mask=False,
+            resolver=SimpleNamespace(
+                describe_connection=lambda conn, verbose=False: "secret.example.com"
+            ),
+        )
+        self.window.controller = fake
+        self.window._notified_groups = {key}
+        self.window._active_notifications[key] = 77
+        self.window._notification_generations[key] = 5
+        self.window._notification_signatures[key] = ("old",)
+        fake.mask = True
+        try:
+            with mock.patch.object(
+                self.window, "_close_notification_id"
+            ), mock.patch(
+                "gatekeeper.gui.main_window.QApplication.platformName",
+                return_value="xcb",
+            ), mock.patch(
+                "gatekeeper.gui.main_window.shutil.which",
+                side_effect=lambda name: (
+                    "/usr/bin/notify-send" if name == "notify-send" else None
+                ),
+            ), mock.patch(
+                "gatekeeper.gui.main_window.group_pending",
+                return_value=[group],
+            ), mock.patch(
+                "gatekeeper.gui.main_window.app_info",
+                side_effect=AssertionError("app_info must not be called under mask"),
+            ), mock.patch.object(
+                self.window, "_spawn_notification"
+            ) as spawn:
+                self.window._on_mask_changed(True)
+                self.window._pending_notification_timer.stop()
+                self.window._flush_pending_notifications()
+                spawn.assert_called_once()
+                args, _key = spawn.call_args[0][:2]
+            body = args[-1]
+            self.assertIn("Hidden app", body)
+            self.assertIn("Hidden destination", body)
+            self.assertNotIn("secret-app.jar", body)
+            self.assertNotIn("/opt/secret-app.jar", body)
+            self.assertNotIn("secret.example.com", body)
+        finally:
+            self.window.controller = self.original_controller
 
     def test_late_id_for_resolved_group_is_closed_immediately(self):
         id_event = threading.Event()

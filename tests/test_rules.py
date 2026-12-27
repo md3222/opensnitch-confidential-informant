@@ -877,6 +877,336 @@ class HardeningRegressionTests(unittest.TestCase):
             True,
         )
 
+    def test_regex_rejects_multiple_unbounded_and_excessive_optionals(self):
+        import time as _time
+
+        dangerous = (
+            "^.*a.*a.*a.*a.*b$",
+            "^" + "a?" * 12 + "$",
+            "^" + "a{0,1}" * 10 + "$",
+            "^(a?)(b?)(c?)(d?)(e?)$",
+            "^" + "a+" * 3 + "$",
+        )
+        for pattern in dangerous:
+            with self.subTest(pattern=pattern[:40]):
+                self.assertFalse(rules_mod._regex_pattern_safe(pattern))
+                started = _time.monotonic()
+                self.assertIs(
+                    rules_mod._regex_search(pattern, "a" * 400 + "!"), False
+                )
+                self.assertLess(_time.monotonic() - started, 0.1)
+
+        safe_patterns = (
+            regexp_domain_pattern("example.com"),
+            r"^(.*\.)?example\.com$",
+            r"^/opt/.*\.appimage$",
+            r"^/usr/(bin|lib)/(firefox|thunderbird)$",
+            r"^https?://(www\.)?example\.com$",
+        )
+        for pattern in safe_patterns:
+            with self.subTest(safe=pattern):
+                self.assertTrue(rules_mod._regex_pattern_safe(pattern))
+
+    def test_regex_finite_repeated_nullable_variable_and_safe_separators(self):
+        import time as _time
+
+        dangerous = (
+            r"^(a?){30}b$",
+            r"^(a?){100}b$",
+            r"^(?:a?){100}b$",
+            r"^(?:a{0,1000}){4}b$",
+            r"^a{0,1000}a{0,1000}b$",
+            r"^a{0,1000}a{0,1000}a{0,1000}a{0,1000}b$",
+            r"^(?:a{1,1000}){30}b$",
+            r"^(?:a{0,1000}b){5}$",
+        )
+        for pattern in dangerous:
+            with self.subTest(dangerous=pattern):
+                started = _time.monotonic()
+                self.assertFalse(rules_mod._regex_pattern_safe(pattern))
+                self.assertIs(
+                    rules_mod._regex_search(pattern, "a" * 400 + "!"), False
+                )
+                self.assertLess(_time.monotonic() - started, 0.2)
+
+        safe_patterns = (
+            r"^\d+(\.\d+){3}$",
+            r"^https?://([^/]+\.)?example\.com(?:/.*)?$",
+            r"^(\.\d+){3}$",
+            r"^(?:\d+\.){3}\d+$",
+            r"^a{0,1000}b$",
+        )
+        for pattern in safe_patterns:
+            with self.subTest(safe=pattern):
+                self.assertTrue(rules_mod._regex_pattern_safe(pattern))
+        self.assertTrue(
+            rules_mod._regex_search(r"^\d+(\.\d+){3}$", "192.168.1.1")
+        )
+        self.assertFalse(
+            rules_mod._regex_search(r"^\d+(\.\d+){3}$", "192.168.1")
+        )
+        url_pattern = r"^https?://([^/]+\.)?example\.com(?:/.*)?$"
+        self.assertTrue(
+            rules_mod._regex_search(url_pattern, "https://cdn.example.com/path")
+        )
+        self.assertFalse(
+            rules_mod._regex_search(url_pattern, "http://evil.com/example.com")
+        )
+        self.assertFalse(
+            rules_mod._regex_search(url_pattern, "https://example.com.evil.net")
+        )
+
+        from gatekeeper.services import (
+            LINUX_SERVICES,
+            MAJOR_SERVICES,
+            service_domain_pattern,
+            service_port_pattern,
+        )
+
+        for service in MAJOR_SERVICES:
+            pattern = service_domain_pattern(service)
+            self.assertTrue(rules_mod._regex_pattern_safe(pattern), pattern)
+        for service in LINUX_SERVICES:
+            pattern = service_port_pattern(service)
+            self.assertTrue(rules_mod._regex_pattern_safe(pattern), pattern)
+
+    def test_sensitive_dest_host_preserves_case_for_simple_and_regexp(self):
+        simple = ui_pb2.Rule(
+            name="host-sensitive",
+            enabled=True,
+            action=ACTION_ALLOW,
+            duration=DURATION_ALWAYS,
+        )
+        simple.operator.type = RULE_TYPE_SIMPLE
+        simple.operator.operand = OPERAND_DEST_HOST
+        simple.operator.data = "Example.COM"
+        simple.operator.sensitive = True
+        self.assertIs(
+            rule_matches_fields(simple, {"dst_host": "Example.COM"}), True
+        )
+        self.assertIs(
+            rule_matches_fields(simple, {"dst_host": "example.com"}), False
+        )
+        self.assertIs(
+            rule_matches_fields(simple, {"dst_host": "EXAMPLE.COM"}), False
+        )
+        simple.operator.sensitive = False
+        self.assertIs(
+            rule_matches_fields(simple, {"dst_host": "EXAMPLE.COM"}), True
+        )
+
+        regexp = ui_pb2.Rule(
+            name="host-regexp-sensitive",
+            enabled=True,
+            action=ACTION_ALLOW,
+            duration=DURATION_ALWAYS,
+        )
+        regexp.operator.type = RULE_TYPE_REGEXP
+        regexp.operator.operand = OPERAND_DEST_HOST
+        regexp.operator.data = r"^Example\.COM$"
+        regexp.operator.sensitive = True
+        self.assertIs(
+            rule_matches_fields(regexp, {"dst_host": "Example.COM"}), True
+        )
+        self.assertIs(
+            rule_matches_fields(regexp, {"dst_host": "example.com"}), False
+        )
+        regexp.operator.sensitive = False
+        self.assertIs(
+            rule_matches_fields(regexp, {"dst_host": "example.com"}), True
+        )
+
+    def test_cc_tld_fallback_fails_closed_for_unknown_second_level_suffixes(self):
+        with mock.patch.object(rules_mod, "_psl_loaded", True), mock.patch.object(
+            rules_mod, "_psl_exact", frozenset()
+        ), mock.patch.object(
+            rules_mod, "_psl_wildcard", frozenset()
+        ), mock.patch.object(
+            rules_mod, "_psl_exception", frozenset()
+        ), mock.patch.object(
+            rules_mod, "_registrable_from_psl_file", return_value=None
+        ), mock.patch.object(
+            rules_mod, "_registrable_from_libpsl", return_value=None
+        ), mock.patch.object(
+            rules_mod, "_libpsl_public_suffix", return_value=None
+        ):
+            for host in ("foo.re.kr", "foo.asso.fr", "foo.go.th"):
+                with self.subTest(host=host):
+                    self.assertEqual(base_domain(host), host)
+                    rule = build_rule(
+                        firefox_connection(dst_host=host),
+                        ACTION_ALLOW,
+                        DURATION_ALWAYS,
+                        scope=SCOPE_DOMAIN,
+                    )
+                    host_ops = [
+                        op
+                        for op in flatten_operators(rule.operator)
+                        if op.operand == OPERAND_DEST_HOST
+                    ]
+                    self.assertEqual(len(host_ops), 1)
+                    self.assertEqual(host_ops[0].type, RULE_TYPE_SIMPLE)
+                    self.assertEqual(host_ops[0].data, host)
+                    fields = {
+                        "process_path": "/usr/lib/firefox/firefox",
+                        "dst_host": host,
+                    }
+                    self.assertIs(rule_matches_fields(rule, fields), True)
+                    sibling = host.split(".", 1)[1]
+                    self.assertIs(
+                        rule_matches_fields(
+                            rule,
+                            {
+                                "process_path": "/usr/lib/firefox/firefox",
+                                "dst_host": "other." + sibling,
+                            },
+                        ),
+                        False,
+                    )
+            self.assertEqual(base_domain("example.com"), "example.com")
+            self.assertEqual(base_domain("www.example.com"), "example.com")
+            self.assertEqual(base_domain("example.co.uk"), "example.co.uk")
+            self.assertEqual(
+                base_domain("www.example.co.uk"), "example.co.uk"
+            )
+            self.assertEqual(base_domain("www.example.de"), "example.de")
+            co_uk_rule = build_rule(
+                firefox_connection(dst_host="api.example.co.uk"),
+                ACTION_ALLOW,
+                DURATION_ALWAYS,
+                scope=SCOPE_DOMAIN,
+            )
+            host_ops = [
+                op
+                for op in flatten_operators(co_uk_rule.operator)
+                if op.operand == OPERAND_DEST_HOST
+            ]
+            self.assertEqual(host_ops[0].type, RULE_TYPE_REGEXP)
+            self.assertEqual(
+                host_ops[0].data, regexp_domain_pattern("example.co.uk")
+            )
+
+    def test_two_label_cctld_psl_resolution_precedes_fail_closed_fallback(self):
+        def fake_registrable(host):
+            if host in {"example.fr", "example.jp", "asso.fr"}:
+                return host
+            return None
+
+        def fake_public_suffix(host):
+            if host == "asso.fr":
+                return True
+            if host in {"example.fr", "example.jp"}:
+                return False
+            return None
+
+        with mock.patch.object(rules_mod, "_psl_loaded", True), mock.patch.object(
+            rules_mod, "_psl_exact", frozenset()
+        ), mock.patch.object(
+            rules_mod, "_psl_wildcard", frozenset()
+        ), mock.patch.object(
+            rules_mod, "_psl_exception", frozenset()
+        ), mock.patch.object(
+            rules_mod,
+            "_registrable_from_psl_file",
+            side_effect=fake_registrable,
+        ), mock.patch.object(
+            rules_mod, "_registrable_from_libpsl", return_value=None
+        ), mock.patch.object(
+            rules_mod, "_libpsl_public_suffix", side_effect=fake_public_suffix
+        ):
+            for host in ("example.fr", "example.jp"):
+                with self.subTest(host=host):
+                    self.assertEqual(
+                        rules_mod._base_domain_with_confidence(host),
+                        (host, True),
+                    )
+                    rule = build_rule(
+                        firefox_connection(dst_host=host),
+                        ACTION_ALLOW,
+                        DURATION_ALWAYS,
+                        scope=SCOPE_DOMAIN,
+                    )
+                    host_ops = [
+                        op
+                        for op in flatten_operators(rule.operator)
+                        if op.operand == OPERAND_DEST_HOST
+                    ]
+                    self.assertEqual(len(host_ops), 1)
+                    self.assertEqual(host_ops[0].type, RULE_TYPE_REGEXP)
+                    self.assertEqual(
+                        host_ops[0].data, regexp_domain_pattern(host)
+                    )
+                    fields = {
+                        "process_path": "/usr/lib/firefox/firefox",
+                        "dst_host": "api." + host,
+                    }
+                    self.assertIs(rule_matches_fields(rule, fields), True)
+                    self.assertIs(
+                        rule_matches_fields(
+                            rule, {**fields, "dst_host": "bad" + host}
+                        ),
+                        False,
+                    )
+
+            self.assertEqual(
+                rules_mod._base_domain_with_confidence("asso.fr"),
+                ("asso.fr", False),
+            )
+            suffix_rule = build_rule(
+                firefox_connection(dst_host="asso.fr"),
+                ACTION_ALLOW,
+                DURATION_ALWAYS,
+                scope=SCOPE_DOMAIN,
+            )
+            suffix_ops = [
+                op
+                for op in flatten_operators(suffix_rule.operator)
+                if op.operand == OPERAND_DEST_HOST
+            ]
+            self.assertEqual(len(suffix_ops), 1)
+            self.assertEqual(suffix_ops[0].type, RULE_TYPE_SIMPLE)
+            self.assertEqual(suffix_ops[0].data, "asso.fr")
+
+    def test_ipv6_endpoint_scope_canonicalizes_destination_address(self):
+        cases = (
+            (
+                "2001:0DB8:0000:0000:0000:0000:0000:0001",
+                "2001:db8::1",
+                "tcp6",
+            ),
+            ("[2001:DB8::1]", "2001:db8::1", "tcp6"),
+            ("::ffff:93.184.216.34", "93.184.216.34", "tcp"),
+            ("[::ffff:5db8:d822]", "93.184.216.34", "tcp"),
+        )
+        for raw_ip, expected_ip, expected_proto in cases:
+            with self.subTest(raw_ip=raw_ip):
+                conn = firefox_connection(
+                    dst_ip=raw_ip,
+                    dst_host="",
+                    dst_port=443,
+                    protocol="tcp",
+                )
+                rule = build_rule(
+                    conn,
+                    ACTION_ALLOW,
+                    DURATION_ALWAYS,
+                    scope=SCOPE_ENDPOINT,
+                )
+                ops = {
+                    op.operand: op.data
+                    for op in flatten_operators(rule.operator)
+                }
+                self.assertEqual(ops[OPERAND_DEST_IP], expected_ip)
+                self.assertEqual(ops[OPERAND_PROTOCOL], expected_proto)
+                self.assertIn(slug(expected_ip), rule.name)
+                fields = {
+                    "process_path": "/usr/lib/firefox/firefox",
+                    "dst_ip": expected_ip,
+                    "dst_port": 443,
+                    "protocol": expected_proto,
+                }
+                self.assertIs(rule_matches_fields(rule, fields), True)
+
     def test_libpsl_only_public_suffix_detection_prevents_overbroad_domains(self):
         if rules_mod._libpsl_public_suffix("foo.kawasaki.jp") is None:
             self.skipTest("libpsl is not available on this system")

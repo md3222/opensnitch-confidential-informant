@@ -9,7 +9,9 @@ single instance lock that we must not inherit.
 from __future__ import annotations
 
 import contextlib
+from fractions import Fraction
 import io
+import re
 import sys
 
 # The system OpenSnitch package lives in dist-packages.  Make imports work even
@@ -74,6 +76,57 @@ DURATION_ALWAYS = "always"
 # Gatekeeper never offers them as choices and never generates them itself.
 DURATION_TIMED = ("30s", "5m", "15m", "30m", "1h")
 UI_DURATIONS = (DURATION_ONCE, DURATION_UNTIL_RESTART, DURATION_ALWAYS)
+
+
+# Go time.ParseDuration syntax (what OpenSnitch uses for rule durations), split
+# into numeric+unit tokens.  Kept in proto_bridge so the rules/source scans for
+# UI-generated timed durations stay clean.
+_DURATION_UNIT_NANOSECONDS = {
+    "ns": 1,
+    "us": 1000,
+    "\u00b5s": 1000,
+    "\u03bcs": 1000,
+    "ms": 1_000_000,
+    "s": 1_000_000_000,
+    "m": 60_000_000_000,
+    "h": 3_600_000_000_000,
+}
+_GO_MAX_DURATION_NS = (1 << 63) - 1
+_GO_DURATION_RE = re.compile(
+    r"(?:(?:\d+(?:\.\d*)?|\.\d+)(?:ns|us|\u00b5s|\u03bcs|ms|s|m|h))+"
+)
+_GO_DURATION_TOKEN_RE = re.compile(
+    r"(\d+(?:\.\d*)?|\.\d+)(ns|us|\u00b5s|\u03bcs|ms|s|m|h)"
+)
+
+
+def is_valid_go_duration(value) -> bool:
+    """True for a positive Go-style duration such as ``10m`` or ``2h30m``."""
+    if not isinstance(value, str) or not value:
+        return False
+    if value == "0":
+        return True
+    if not _GO_DURATION_RE.fullmatch(value):
+        return False
+    tokens = _GO_DURATION_TOKEN_RE.findall(value)
+    if not tokens:
+        return False
+    consumed = "".join(number + unit for number, unit in tokens)
+    if consumed != value:
+        return False
+    max_ns = Fraction(_GO_MAX_DURATION_NS)
+    total = Fraction(0)
+    for number, unit in tokens:
+        try:
+            token_ns = Fraction(number) * _DURATION_UNIT_NANOSECONDS[unit]
+        except (ValueError, ZeroDivisionError, KeyError):
+            return False
+        if token_ns < 0 or token_ns > max_ns:
+            return False
+        total += token_ns
+        if total > max_ns:
+            return False
+    return total >= 0
 
 
 def clone(message):

@@ -27,12 +27,20 @@ from .widgets import (
 
 LOG = logging.getLogger("gatekeeper.ui")
 _SUMMARY_NOTIFICATION_KEY = ("__summary__",)
+# Tray fallback notifications cannot be closed or replaced reliably across
+# desktops, so their text must never contain destinations that the privacy mask
+# could later hide.
+_TRAY_FALLBACK_TITLE = "Gatekeeper — decision waiting"
+_TRAY_FALLBACK_BODY = (
+    "A connection is waiting for your answer. Open Gatekeeper to review and decide."
+)
 
 
 class MainWindow(QtWidgets.QMainWindow):
     notification_activated = pyqtSignal(object)
     notification_spawn_failed = pyqtSignal(object, object, object)
     notification_closed = pyqtSignal(object, object, object)
+    favicons_loaded = pyqtSignal()
 
     def __init__(
         self,
@@ -47,6 +55,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.socket_uri = socket_uri
         self.settings = controller.settings
         self._force_quit = False
+        self._handling_palette_change = False
+        self._palette_changed_connection = None
+        self._theme_changed_connection = None
+        self._palette_changed_connected = False
+        self._theme_changed_connected = False
+        self._favicon_loaded_callback = None
+        self._global_signals_cleaned = False
         self._notified_groups: set = set()
         self._pending_groups_count = 0
         self._status = controller.status
@@ -55,6 +70,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._notification_generations: dict = {}
         self._notification_seq = 0
         self._summary_group_keys: set = set()
+        self._notification_signatures: dict = {}
         self._notifications_dirty = False
         self._pending_notification_timer = QtCore.QTimer(self)
         self._pending_notification_timer.setSingleShot(True)
@@ -76,6 +92,7 @@ class MainWindow(QtWidgets.QMainWindow):
             pass
         self._build_ui()
         self._build_tray()
+        self._apply_responsive_header()
         self.controller.status_changed.connect(self._on_status_changed)
         self.controller.pending_changed.connect(self._on_pending_changed)
         self.controller.mask_changed.connect(self._on_mask_changed)
@@ -92,6 +109,83 @@ class MainWindow(QtWidgets.QMainWindow):
         self._on_mask_changed(controller.mask)
         self._update_telemetry_labels(getattr(controller, "snapshot", None))
         self._on_auto_state_changed()
+        # Connect after the initial UI state is populated so a callback that
+        # fires immediately (library already loaded) has fully built pages.
+        self.favicons_loaded.connect(self._on_favicons_loaded)
+        self._favicon_loaded_callback = self._notify_favicons_loaded
+        try:
+            favicons.add_loaded_callback(self._favicon_loaded_callback)
+        except Exception:
+            self._favicon_loaded_callback = None
+        try:
+            self._palette_changed_connection = self.app.paletteChanged.connect(
+                self._on_palette_changed
+            )
+            self._palette_changed_connected = True
+        except Exception:
+            self._palette_changed_connection = None
+            self._palette_changed_connected = False
+        if hasattr(self.app, "themeChanged"):
+            try:
+                self._theme_changed_connection = self.app.themeChanged.connect(
+                    self._on_palette_changed
+                )
+                self._theme_changed_connected = True
+            except Exception:
+                self._theme_changed_connection = None
+                self._theme_changed_connected = False
+
+    def _disconnect_global_signals(self) -> None:
+        """Drop global app/favicon registrations so closed windows can GC.
+
+        Called only on real shutdown/force-quit, never when hiding to tray.
+        """
+        if getattr(self, "_global_signals_cleaned", False):
+            return
+        self._global_signals_cleaned = True
+        self._handling_palette_change = False
+        app = getattr(self, "app", None)
+        for attr_name, signal_name, connected_attr in (
+            (
+                "_palette_changed_connection",
+                "paletteChanged",
+                "_palette_changed_connected",
+            ),
+            (
+                "_theme_changed_connection",
+                "themeChanged",
+                "_theme_changed_connected",
+            ),
+        ):
+            connection = getattr(self, attr_name, None)
+            was_connected = bool(getattr(self, connected_attr, False))
+            setattr(self, attr_name, None)
+            setattr(self, connected_attr, False)
+            if app is None or not was_connected:
+                continue
+            try:
+                signal = getattr(app, signal_name, None)
+                if signal is None:
+                    continue
+                if connection is not None:
+                    signal.disconnect(connection)
+                else:
+                    signal.disconnect(self._on_palette_changed)
+            except Exception:
+                LOG.debug(
+                    "could not disconnect %s signal", signal_name, exc_info=True
+                )
+        callback = getattr(self, "_favicon_loaded_callback", None)
+        self._favicon_loaded_callback = None
+        if callback is not None:
+            remove = getattr(favicons, "remove_loaded_callback", None)
+            if callable(remove):
+                try:
+                    remove(callback)
+                except Exception:
+                    LOG.debug(
+                        "could not remove favicon loaded callback", exc_info=True
+                    )
 
     # -- construction ------------------------------------------------------
 
@@ -111,6 +205,7 @@ class MainWindow(QtWidgets.QMainWindow):
         hl.setSpacing(8)
         brand_icon = QtWidgets.QLabel()
         brand_icon.setPixmap(icons.tray_icon(0, True).pixmap(26, 26))
+        self.brand_icon = brand_icon
         hl.addWidget(brand_icon)
         brand_col = QtWidgets.QVBoxLayout()
         brand_col.setContentsMargins(0, 0, 0, 0)
@@ -336,6 +431,147 @@ class MainWindow(QtWidgets.QMainWindow):
                 action.setIcon(icons.search_icon(self._chrome_color("muted"), 16))
         except Exception:
             pass
+        try:
+            brand = getattr(self, "brand_icon", None)
+            if brand is not None:
+                brand.setPixmap(icons.tray_icon(0, True).pixmap(26, 26))
+        except Exception:
+            pass
+        try:
+            self._last_dot_color = None
+        except Exception:
+            pass
+
+    @staticmethod
+    def _call_first(obj, names, *args):
+        """Call the first available refresh method defensively."""
+        if obj is None:
+            return False
+        for name in names:
+            fn = getattr(obj, name, None)
+            if callable(fn):
+                try:
+                    fn(*args)
+                    return True
+                except Exception:
+                    LOG.debug("refresh method %s failed", name, exc_info=True)
+        return False
+
+    def _refresh_theme_views(self, favicons_loaded: bool = False) -> None:
+        """Re-render painted badges and drawers for theme/favicon changes.
+
+        Theme changes invoke each page's ``refresh_theme()`` hook; favicon scan
+        completion invokes ``refresh_favicons()``.  Legacy private rebuild
+        methods remain as defensive fallbacks for older page objects/tests.
+        """
+        activity = getattr(self, "activity_page", None)
+        if activity is not None:
+            if favicons_loaded:
+                called = self._call_first(activity, ("refresh_favicons",))
+                if not called:
+                    called = self._call_first(activity, ("refresh_theme",))
+            else:
+                called = self._call_first(
+                    activity, ("refresh_theme", "refresh_favicons")
+                )
+            if not called:
+                try:
+                    activity._rebuild_pending()
+                except Exception:
+                    pass
+                try:
+                    activity._rebuild_connections(force_inspector=True)
+                except Exception:
+                    pass
+        apps = getattr(self, "apps_page", None)
+        if apps is not None:
+            if favicons_loaded:
+                called = self._call_first(apps, ("refresh_favicons",))
+                if not called:
+                    called = self._call_first(apps, ("refresh_theme",))
+            else:
+                called = self._call_first(
+                    apps, ("refresh_theme", "refresh_favicons")
+                )
+            if not called:
+                try:
+                    apps._refresh_apps(force_render=True)
+                except Exception:
+                    pass
+                try:
+                    apps._refresh_open_drawer(force=True)
+                except Exception:
+                    pass
+            drawer = getattr(apps, "drawer", None)
+            if favicons_loaded:
+                self._call_first(
+                    drawer, ("refresh_favicons", "refresh_theme", "refresh")
+                )
+            else:
+                self._call_first(drawer, ("refresh_theme", "refresh"))
+        network = getattr(self, "network_page", None)
+        if network is not None:
+            if favicons_loaded:
+                called = self._call_first(network, ("refresh_favicons",))
+                if not called:
+                    called = self._call_first(network, ("refresh_theme",))
+            else:
+                called = self._call_first(
+                    network, ("refresh_theme", "refresh_favicons")
+                )
+            if not called:
+                try:
+                    if hasattr(network, "_detail_sig"):
+                        network._detail_sig = None
+                except Exception:
+                    pass
+                try:
+                    network._update_view()
+                except Exception:
+                    pass
+            detail = getattr(network, "detail", None)
+            if favicons_loaded:
+                self._call_first(
+                    detail, ("refresh_favicons", "refresh_theme", "refresh")
+                )
+            else:
+                self._call_first(detail, ("refresh_theme", "refresh"))
+        permissions = getattr(self, "permissions_page", None)
+        if permissions is not None:
+            if favicons_loaded:
+                called = self._call_first(permissions, ("refresh_favicons",))
+                if not called:
+                    called = self._call_first(permissions, ("refresh_theme",))
+            else:
+                called = self._call_first(
+                    permissions, ("refresh_theme", "refresh_favicons")
+                )
+            if not called:
+                try:
+                    permissions._rebuild()
+                except Exception:
+                    pass
+
+    def _refresh_theme_previews(self, theme_id: str | None = None) -> None:
+        settings_page = getattr(self, "settings_page", None)
+        if settings_page is None:
+            return
+        if theme_id is not None:
+            fn = getattr(settings_page, "set_theme", None)
+            if callable(fn):
+                try:
+                    fn(theme_id)
+                except Exception:
+                    pass
+        self._call_first(
+            settings_page,
+            (
+                "refresh_theme_previews",
+                "_refresh_theme_previews",
+                "refresh_theme_tiles",
+                "refresh",
+            ),
+        )
 
     def _on_theme_changed(self, theme_id: str) -> None:
         theme_id = theme.normalize_theme(theme_id)
@@ -343,26 +579,91 @@ class MainWindow(QtWidgets.QMainWindow):
             theme.apply_theme(self.app, theme_id)
         except Exception:
             LOG.exception("theme apply failed")
+        try:
+            clear = getattr(theme, "clear_preview_cache", None)
+            if callable(clear):
+                clear()
+        except Exception:
+            pass
         self._refresh_chrome_icons()
-        try:
-            self.settings_page.set_theme(theme_id)
-        except Exception:
-            pass
-        # Painted badges ring against the theme surface; refresh the live views.
-        try:
-            self.activity_page._rebuild_pending()
-            self.activity_page._rebuild_connections(force_inspector=True)
-        except Exception:
-            pass
-        try:
-            self.network_page._update_view()
-        except Exception:
-            pass
+        self._refresh_theme_previews(theme_id)
+        self._refresh_theme_views()
         try:
             self._on_status_changed(self._status)
         except Exception:
             pass
-        self.update()
+        try:
+            self.update()
+            central = self.centralWidget()
+            if central is not None:
+                central.update()
+        except Exception:
+            pass
+
+    def _on_palette_changed(self, *_args) -> None:
+        """Keep custom-painted chrome/icons in sync with auto palette changes."""
+        if getattr(self, "_global_signals_cleaned", False):
+            return
+        if getattr(self, "_handling_palette_change", False):
+            return
+        if getattr(self.app, "_gatekeeper_applying_theme", False):
+            return
+        self._handling_palette_change = True
+        try:
+            try:
+                if theme.active_theme() == theme.THEME_AUTO:
+                    theme.apply_theme(self.app, theme.THEME_AUTO)
+            except Exception:
+                LOG.debug("palette theme reapply failed", exc_info=True)
+            try:
+                clear = getattr(theme, "clear_preview_cache", None)
+                if callable(clear):
+                    clear()
+            except Exception:
+                pass
+            try:
+                self._refresh_theme_previews()
+            except Exception:
+                LOG.debug("palette preview refresh failed", exc_info=True)
+            try:
+                self._refresh_chrome_icons()
+            except Exception:
+                pass
+            try:
+                self._refresh_theme_views()
+            except Exception:
+                pass
+            try:
+                self._on_status_changed(self._status)
+            except Exception:
+                pass
+            try:
+                self.update()
+                central = self.centralWidget()
+                if central is not None:
+                    central.update()
+            except Exception:
+                pass
+        finally:
+            self._handling_palette_change = False
+
+    def _notify_favicons_loaded(self) -> None:
+        if getattr(self, "_global_signals_cleaned", False):
+            return
+        try:
+            self.favicons_loaded.emit()
+        except RuntimeError:
+            pass
+
+    def _on_favicons_loaded(self) -> None:
+        """Repaint views after the background favicon scan finishes."""
+        if getattr(self, "_global_signals_cleaned", False):
+            return
+        self._refresh_theme_views(favicons_loaded=True)
+        try:
+            self.update()
+        except Exception:
+            pass
 
     # -- live telemetry ----------------------------------------------------
 
@@ -521,6 +822,10 @@ class MainWindow(QtWidgets.QMainWindow):
         super().resizeEvent(event)
         self._apply_responsive_header()
 
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._apply_responsive_header()
+
     def _apply_responsive_header(self) -> None:
         """Keep the single-row header usable at 1024px-wide windows."""
         try:
@@ -528,13 +833,11 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:
             return
         if hasattr(self, "brand_sub"):
-            want_sub = width >= 1060
-            if self.brand_sub.isVisible() != want_sub:
-                self.brand_sub.setVisible(want_sub)
+            # isVisible() is False for every child before the window is shown,
+            # so set visibility unconditionally instead of comparing it.
+            self.brand_sub.setVisible(width >= 1060)
         if hasattr(self, "telemetry_label"):
-            want_telemetry = width >= 1160
-            if self.telemetry_label.isVisible() != want_telemetry:
-                self.telemetry_label.setVisible(want_telemetry)
+            self.telemetry_label.setVisible(width >= 1160)
         if hasattr(self, "search"):
             want_search = 220 if width >= 1080 else 182
             if self.search.width() != want_search or self.search.maximumWidth() != want_search:
@@ -582,8 +885,17 @@ class MainWindow(QtWidgets.QMainWindow):
     def show_toast(self, text: str, undo_callback=None, duration_ms: int = 10000) -> None:
         self.toast.show_message(text, undo_callback=undo_callback, duration_ms=duration_ms)
 
+    def _is_masked(self) -> bool:
+        """Whether the privacy mask is active (controller or UI state)."""
+        try:
+            if bool(getattr(self, "_mask_state", False)):
+                return True
+            return bool(getattr(self.controller, "mask", False))
+        except Exception:
+            return bool(getattr(self, "_mask_state", False))
+
     def _on_alert(self, payload: object, kind: str) -> None:
-        if self.controller.mask:
+        if self._is_masked():
             self.show_toast(
                 "Alert from the protection service (details hidden by privacy mask)",
                 None,
@@ -608,13 +920,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.mask_btn.setText("Privacy mask: On" if mask else "Privacy mask: Off")
         self.mask_btn.blockSignals(False)
         if changed:
-            # Notification bodies include destinations unless the mask is on.
-            # Close the old ones and re-issue them with the new wording.
+            # Notification bodies and toasts can include destinations unless
+            # the mask is on. Hide the live toast, close old notifications and
+            # re-issue them with the new wording.
+            toast = getattr(self, "toast", None)
+            if toast is not None:
+                try:
+                    toast.hide()
+                except Exception:
+                    pass
             self._close_all_notifications()
             if self.controller.pending_groups():
                 self._on_pending_changed(
                     self.controller.pending, self.controller.missed
                 )
+        try:
+            self._on_status_changed(self._status)
+        except Exception:
+            LOG.debug("status refresh after mask change failed", exc_info=True)
 
     def _on_mask_button_clicked(self) -> None:
         self.controller.set_mask(self.mask_btn.isChecked())
@@ -640,7 +963,10 @@ class MainWindow(QtWidgets.QMainWindow):
         settings_page = getattr(self, "settings_page", None)
         toggle_btn = getattr(settings_page, "toggle_btn", None)
         if toggle_btn is not None:
-            toggle_btn.setEnabled(enabled)
+            # Settings' toggle becomes "Restore protection" when disconnected
+            # and restarts opensnitchd; keep it usable in that state and only
+            # lock it while a bypass transition is in flight.
+            toggle_btn.setEnabled(not self._bypass_in_flight)
 
     def _apply_local_interception_state(self, enabled: bool) -> None:
         """Reflect an acknowledged interception change immediately."""
@@ -697,19 +1023,38 @@ class MainWindow(QtWidgets.QMainWindow):
             self.sidebar_status.setObjectName(sidebar_obj)
             self.sidebar_status.style().unpolish(self.sidebar_status)
             self.sidebar_status.style().polish(self.sidebar_status)
-        version_getter = getattr(self.controller, "daemon_version", None)
-        try:
-            version = str(version_getter() or "").strip() if callable(version_getter) else ""
-        except Exception:
-            version = ""
+        masked = self._is_masked()
+        version = ""
+        if not masked:
+            version_getter = getattr(self.controller, "daemon_version", None)
+            try:
+                version = (
+                    str(version_getter() or "").strip()
+                    if callable(version_getter)
+                    else ""
+                )
+            except Exception:
+                version = ""
         if state == "protected":
             dot_color = "green"
-            daemon_text = f"OpenSnitch {version}".strip() if version else "OpenSnitch connected"
+            if masked:
+                daemon_text = "OpenSnitch connected · Hidden details"
+            else:
+                daemon_text = (
+                    f"OpenSnitch {version}".strip()
+                    if version
+                    else "OpenSnitch connected"
+                )
         elif state == "bypassed":
             dot_color = "amber"
-            daemon_text = (
-                f"OpenSnitch {version} · paused" if version else "OpenSnitch connected · paused"
-            )
+            if masked:
+                daemon_text = "OpenSnitch connected · paused · Hidden details"
+            else:
+                daemon_text = (
+                    f"OpenSnitch {version} · paused"
+                    if version
+                    else "OpenSnitch connected · paused"
+                )
         else:
             dot_color = "gray"
             daemon_text = "Not connected"
@@ -767,6 +1112,31 @@ class MainWindow(QtWidgets.QMainWindow):
             return len(getattr(group, "tokens", None) or ())
         except Exception:
             return 0
+
+    def _resolve_bypass_tokens(self, tokens):
+        """Resolve released tokens once, always preserving learn=False.
+
+        Lightweight controller stand-ins in tests/older integrations may not
+        accept ``learn`` or ``ignore_stale``; drop only unsupported keyword
+        arguments, preferring to keep ``learn=False`` whenever it is accepted.
+        """
+        attempts = (
+            {"ignore_stale": True, "learn": False},
+            {"learn": False},
+            {"ignore_stale": True},
+            {},
+        )
+        last_exc = None
+        for kwargs in attempts:
+            try:
+                return self.controller.resolve_pending(
+                    tokens, "allow", DURATION_ONCE, scope="app", **kwargs
+                )
+            except TypeError as exc:
+                last_exc = exc
+        if last_exc is not None:
+            raise last_exc
+        return None
 
     def _set_bypass(self, enabled: bool) -> None:
         """One-step bypass: pause interception first, then release waiting requests."""
@@ -878,35 +1248,11 @@ class MainWindow(QtWidgets.QMainWindow):
                     if not tokens:
                         continue
                     try:
-                        try:
-                            try:
-                                result = self.controller.resolve_pending(
-                                    tokens,
-                                    "allow",
-                                    DURATION_ONCE,
-                                    scope="app",
-                                    ignore_stale=True,
-                                    learn=False,
-                                )
-                            except TypeError:
-                                # Compatibility with lightweight controller
-                                # stand-ins that don't accept learn= or
-                                # ignore_stale.  Bypass never feeds learning:
-                                # it is a temporary pause, not an approval.
-                                result = self.controller.resolve_pending(
-                                    tokens,
-                                    "allow",
-                                    DURATION_ONCE,
-                                    scope="app",
-                                    ignore_stale=True,
-                                )
-                        except TypeError:
-                            result = self.controller.resolve_pending(
-                                tokens,
-                                "allow",
-                                DURATION_ONCE,
-                                scope="app",
-                            )
+                        # Compatibility with lightweight controller stand-ins
+                        # that don't accept learn= or ignore_stale.  Bypass
+                        # never feeds learning: it is a temporary pause, not
+                        # an approval.
+                        result = self._resolve_bypass_tokens(tokens)
                     except Exception as exc:
                         result = None
                         err = str(exc)
@@ -1145,11 +1491,37 @@ class MainWindow(QtWidgets.QMainWindow):
         self._refresh_tray_and_title()
         if groups:
             self._notifications_dirty = True
-            self._pending_notification_timer.start()
+            # Do not restart an active debounce timer on every pending update:
+            # continuous events must not postpone the first notification
+            # indefinitely.  Updates are picked up when the timer flushes.
+            if not self._pending_notification_timer.isActive():
+                self._pending_notification_timer.start()
         else:
             self._pending_notification_timer.stop()
             self._notifications_dirty = False
         self._update_telemetry_labels()
+
+    @classmethod
+    def _summary_signature(cls, groups, frozen: int, mask: bool) -> tuple:
+        entries = tuple(
+            sorted(
+                (
+                    (g.group_key, cls._group_connection_count(g))
+                    for g in groups
+                ),
+                key=lambda item: repr(item[0]),
+            )
+        )
+        return (entries, len(groups), int(frozen), bool(mask))
+
+    @classmethod
+    def _single_signature(cls, group, frozen: int, mask: bool) -> tuple:
+        return (
+            group.group_key,
+            cls._group_connection_count(group),
+            int(frozen),
+            bool(mask),
+        )
 
     def _flush_pending_notifications(self) -> None:
         self._notifications_dirty = False
@@ -1164,18 +1536,40 @@ class MainWindow(QtWidgets.QMainWindow):
         self._close_stale_notifications(current_keys)
         new_groups = [g for g in groups if g.group_key not in self._notified_groups]
         self._notified_groups = current_keys
+        mask = self._is_masked()
         summary_active = self._notification_active(_SUMMARY_NOTIFICATION_KEY)
         if len(groups) > 1:
-            summary_stale = summary_active and self._summary_group_keys != current_keys
-            if not summary_active or summary_stale or new_groups:
+            summary_sig = self._summary_signature(groups, len(pending), mask)
+            with self._notification_lock:
+                stored_sig = self._notification_signatures.get(
+                    _SUMMARY_NOTIFICATION_KEY
+                )
+            summary_changed = bool(
+                summary_active and stored_sig != summary_sig
+            )
+            summary_stale = bool(
+                summary_active and self._summary_group_keys != current_keys
+            )
+            if (
+                not summary_active
+                or summary_stale
+                or summary_changed
+                or new_groups
+            ):
                 if not self.isActiveWindow():
                     QApplication.alert(self, 0)
                 self._notify_pending_groups(groups, len(groups), len(pending))
         elif len(groups) == 1:
             group = groups[0]
             new_keys = {g.group_key for g in new_groups}
-            if group.group_key in new_keys or not self._notification_active(
-                group.group_key
+            single_sig = self._single_signature(group, len(pending), mask)
+            with self._notification_lock:
+                stored_sig = self._notification_signatures.get(group.group_key)
+            signature_changed = bool(stored_sig != single_sig)
+            if (
+                group.group_key in new_keys
+                or not self._notification_active(group.group_key)
+                or signature_changed
             ):
                 if not self.isActiveWindow():
                     QApplication.alert(self, 0)
@@ -1255,22 +1649,45 @@ class MainWindow(QtWidgets.QMainWindow):
             return str(args[0]), ""
         return "Gatekeeper — decision waiting", ""
 
+    def _show_tray_fallback(self) -> None:
+        """Show a generic tray notification that cannot leak destinations.
+
+        Tray notifications cannot be reliably closed or replaced when the
+        privacy mask toggles, so their body never contains destination text.
+        """
+        try:
+            self.tray.showMessage(
+                _TRAY_FALLBACK_TITLE,
+                _TRAY_FALLBACK_BODY,
+                icons.tray_icon(1, True),
+                0,
+            )
+        except Exception:
+            LOG.exception("tray notification fallback failed")
+
     def _notify_pending_groups(self, new_groups: list, total_groups: int, frozen: int) -> None:
         if QApplication.platformName() == "offscreen":
             return
+        mask = self._is_masked()
         is_summary = total_groups > 1
         if is_summary:
+            signature_groups = list(new_groups)
             current_keys = {g.group_key for g in new_groups}
             if not current_keys:
                 try:
-                    current_keys = {
-                        g.group_key for g in self.controller.pending_groups()
-                    }
+                    signature_groups = list(self.controller.pending_groups())
+                    current_keys = {g.group_key for g in signature_groups}
                 except Exception:
+                    signature_groups = []
                     current_keys = set()
             close_ids: list[int] = []
             with self._notification_lock:
                 self._summary_group_keys = set(current_keys)
+                self._notification_signatures[_SUMMARY_NOTIFICATION_KEY] = (
+                    self._summary_signature(
+                        signature_groups, frozen, mask
+                    )
+                )
                 # The summary now speaks for all waiting groups; do not leave
                 # older per-group pointers beside it.
                 for key in list(
@@ -1280,6 +1697,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     if key == _SUMMARY_NOTIFICATION_KEY or key not in current_keys:
                         continue
                     self._notification_generations.pop(key, None)
+                    self._notification_signatures.pop(key, None)
                     nid = self._active_notifications.pop(key, None)
                     if nid is not None:
                         close_ids.append(int(nid))
@@ -1287,14 +1705,21 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._close_notification_async(nid)
         if not is_summary:
             group = new_groups[0]
-            conn = group.representative.connection
-            path = str(getattr(conn, "process_path", "") or "")
-            args = list(getattr(conn, "process_args", []) or [])
-            info = app_info(path, args) if path else None
-            app_name = info.name if info else "Background process"
-            if self.controller.mask:
+            with self._notification_lock:
+                self._notification_signatures[group.group_key] = (
+                    self._single_signature(group, frozen, mask)
+                )
+            if mask:
+                # Never resolve or include app names/descriptions, script or
+                # JAR basenames, or process paths while the mask is on.
+                app_name = "Hidden app"
                 dest = "Hidden destination"
             else:
+                conn = group.representative.connection
+                path = str(getattr(conn, "process_path", "") or "")
+                args = list(getattr(conn, "process_args", []) or [])
+                info = app_info(path, args) if path else None
+                app_name = info.name if info else "Background process"
                 try:
                     dest = self.controller.resolver.describe_connection(conn, False)
                 except Exception:
@@ -1331,7 +1756,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 return
             except Exception as exc:
                 LOG.debug("notification spawn failed, using tray: %s", exc)
-        self.tray.showMessage(title, body, icons.tray_icon(1, True), 0)
+        self._show_tray_fallback()
 
     @staticmethod
     def _args_with_replace_id(args: list, replace_id: int) -> list | None:
@@ -1352,12 +1777,18 @@ class MainWindow(QtWidgets.QMainWindow):
             self._notification_seq += 1
             generation = self._notification_seq
             self._notification_generations[group_key] = generation
-            old_nid = self._active_notifications.pop(group_key, None)
+            # Keep the old id tracked until the replacement succeeds or the
+            # failure path explicitly closes it; otherwise a failed replacement
+            # leaves an untracked popup forever.
+            old_nid = self._active_notifications.get(group_key)
         if old_nid is not None:
             replaced_args = self._args_with_replace_id(spawn_args, old_nid)
             if replaced_args is not None:
                 spawn_args = replaced_args
             else:
+                with self._notification_lock:
+                    if self._active_notifications.get(group_key) == old_nid:
+                        self._active_notifications.pop(group_key, None)
                 self._close_notification_async(old_nid)
 
         def worker():
@@ -1486,30 +1917,36 @@ class MainWindow(QtWidgets.QMainWindow):
             )
 
     def _on_notification_spawn_failed(self, group_key, generation, fallback) -> None:
+        old_nid = None
         with self._notification_lock:
             if self._notification_generations.get(group_key) != generation:
                 return
             self._notification_generations.pop(group_key, None)
+            self._notification_signatures.pop(group_key, None)
+            old_nid = self._active_notifications.pop(group_key, None)
             if group_key == _SUMMARY_NOTIFICATION_KEY:
                 self._summary_group_keys = set()
-        title, body = self._fallback_notification_text([], fallback)
-        try:
-            self.tray.showMessage(title, body, icons.tray_icon(1, True), 0)
-        except Exception:
-            LOG.exception("tray notification fallback failed")
+        if old_nid is not None:
+            # The replacement never produced a notification id; close the old
+            # popup so it does not linger untracked with stale wording.
+            self._close_notification_async(int(old_nid))
+        self._show_tray_fallback()
 
     def _on_notification_closed(self, group_key, generation, had_action) -> None:
-        if group_key != _SUMMARY_NOTIFICATION_KEY:
-            with self._notification_lock:
-                if self._notification_generations.get(group_key) == generation:
-                    self._notification_generations.pop(group_key, None)
-                    self._active_notifications.pop(group_key, None)
-            return
         with self._notification_lock:
-            if self._notification_generations.get(group_key) != generation:
+            if group_key == _SUMMARY_NOTIFICATION_KEY:
+                if self._notification_generations.get(group_key) != generation:
+                    return
+            elif self._notification_generations.get(group_key) == generation:
+                self._notification_generations.pop(group_key, None)
+                self._active_notifications.pop(group_key, None)
+                self._notification_signatures.pop(group_key, None)
+                return
+            else:
                 return
             self._notification_generations.pop(group_key, None)
             self._active_notifications.pop(group_key, None)
+            self._notification_signatures.pop(group_key, None)
             self._summary_group_keys = set()
         # The summary pointer is gone. Clear its coverage so any remaining
         # waiting groups can be re-notified on the next change or mask refresh.
@@ -1522,6 +1959,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self._notified_groups.difference_update(current_keys)
 
     def _close_notification_id(self, nid: int) -> None:
+        # If neither gdbus nor dbus-send is available this popup cannot be
+        # withdrawn on mask changes; all tray fallbacks therefore use generic
+        # destination-free wording (see _TRAY_FALLBACK_BODY).
         if shutil.which("gdbus"):
             cmd = [
                 "gdbus", "call", "--session",
@@ -1582,6 +2022,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     continue
                 if key not in current_keys:
                     self._notification_generations.pop(key, None)
+                    self._notification_signatures.pop(key, None)
                     nid = self._active_notifications.pop(key, None)
                     if nid is not None:
                         stale_ids.append(int(nid))
@@ -1596,6 +2037,9 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._notification_generations.pop(
                     _SUMMARY_NOTIFICATION_KEY, None
                 )
+                self._notification_signatures.pop(
+                    _SUMMARY_NOTIFICATION_KEY, None
+                )
                 nid = self._active_notifications.pop(
                     _SUMMARY_NOTIFICATION_KEY, None
                 )
@@ -1606,6 +2050,14 @@ class MainWindow(QtWidgets.QMainWindow):
                 # be re-notified (individually or as a fresh summary).
                 self._notified_groups.difference_update(current_keys)
             self._notified_groups.intersection_update(current_keys)
+            # Drop signatures for notifications no longer tracked at all.
+            live_keys = (
+                set(self._notification_generations)
+                | set(self._active_notifications)
+            )
+            for key in list(self._notification_signatures):
+                if key not in live_keys:
+                    self._notification_signatures.pop(key, None)
         for nid in stale_ids:
             self._close_notification_async(nid)
 
@@ -1613,6 +2065,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._close_stale_notifications(set())
         with self._notification_lock:
             self._summary_group_keys = set()
+            self._notification_signatures.clear()
 
     def _on_notification_activated(self, group_key) -> None:
         self.open_window(go_activity=True)
@@ -1697,6 +2150,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def closeEvent(self, event) -> None:
         if self._force_quit:
+            self._disconnect_global_signals()
             event.accept()
             return
         event.ignore()
@@ -1764,6 +2218,7 @@ class MainWindow(QtWidgets.QMainWindow):
             if clicked is not quit_btn:
                 return
         self._force_quit = True
+        self._disconnect_global_signals()
         try:
             self._pending_notification_timer.stop()
         except Exception:
@@ -1775,6 +2230,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def shutdown(self) -> None:
         self._force_quit = True
+        self._disconnect_global_signals()
         try:
             self._pending_notification_timer.stop()
         except Exception:

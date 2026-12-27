@@ -17,6 +17,7 @@ from PyQt5 import QtCore, QtWidgets
 from PyQt5.QtCore import QSettings
 
 from gatekeeper.daemon_server import GatekeeperServer
+from gatekeeper.gui import favicons
 from gatekeeper.gui import netwatch_model as nm
 from gatekeeper.gui.controller import CoreBridge, GatekeeperController
 from gatekeeper.gui.main_window import MainWindow
@@ -152,6 +153,24 @@ class _GuiTestBase(unittest.TestCase):
         apply_theme(cls.app)
 
     def setUp(self):
+        # Never scan the developer's real browser favicon databases during
+        # offscreen tests.  Widgets call get_library() lazily, which would
+        # otherwise start a background scan for real profile directories.
+        library = getattr(favicons, "_DEFAULT_LIBRARY", None)
+        stop = getattr(library, "stop", None)
+        if callable(stop):
+            try:
+                stop()
+            except Exception:
+                pass
+        for target, attribute, replacement in (
+            (favicons, "preload", lambda: None),
+            (favicons.FaviconLibrary, "start_background_load", lambda self: None),
+            (favicons.FaviconLibrary, "icon_bytes_for_host", lambda self, host: None),
+        ):
+            patcher = mock.patch.object(target, attribute, replacement)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.tempdir = tempfile.TemporaryDirectory()
         self.addCleanup(self.tempdir.cleanup)
         self.socket_uri = f"unix://{self.tempdir.name}/osui.sock"
@@ -257,13 +276,23 @@ class PendingFlowTests(_GuiTestBase):
         rule1 = fut1.result(timeout=4)
         rule2 = fut2.result(timeout=4)
         self.assertEqual(rule1.action, ACTION_ALLOW)
-        self.assertEqual(rule1.duration, DURATION_ALWAYS)
-        self.assertEqual(rule1.name, rule2.name)
+        self.assertEqual(rule2.action, ACTION_ALLOW)
+        # A persistent Always rule is delivered once; the other paused entry
+        # gets a distinct one-time rule so the daemon never persists a hidden
+        # duplicate.  Both prompts in the group are resolved.
+        self.assertEqual(
+            {rule1.duration, rule2.duration},
+            {DURATION_ALWAYS, DURATION_ONCE},
+        )
+        self.assertNotEqual(rule1.name, rule2.name)
+        persistent = rule1 if rule1.duration == DURATION_ALWAYS else rule2
+        one_time = rule2 if persistent is rule1 else rule1
         _wait_until(
             self.app,
-            lambda: any(r.name == rule1.name for r in self.controller.rules),
+            lambda: any(r.name == persistent.name for r in self.controller.rules),
         )
-        _wait_until(self.app, lambda: rule1.name in daemon.rules_snapshot())
+        _wait_until(self.app, lambda: persistent.name in daemon.rules_snapshot())
+        self.assertNotIn(one_time.name, daemon.rules_snapshot())
         self.assertEqual(len(daemon.notifications_snapshot()), 0)
         self.assertEqual(self.controller.pending, [])
         self.assertEqual(self.window.windowTitle(), "Gatekeeper — Protection on")
@@ -271,7 +300,9 @@ class PendingFlowTests(_GuiTestBase):
         self.assertEqual(self.window.activity_page._pending_cards, [])
         _wait_until(
             self.app,
-            lambda: "Always allowed Firefox" in self.window.toast.label.text(),
+            lambda: "Firefox" in self.window.toast.label.text()
+            and ("Always allowed" in self.window.toast.label.text()
+                 or "Allowed Firefox once" in self.window.toast.label.text()),
             message="pending confirmation toast not shown",
         )
         self.assertTrue(self.window.toast.isVisible())
@@ -1707,7 +1738,7 @@ class NoFlickerTests(_GuiTestBase):
     def test_auto_resolved_request_quietly_updates_without_pending_changed(self):
         daemon = self.connect_daemon()
         self.window.controller.worker.stop()
-        self.controller.set_auto_config(enabled=True)
+        self.controller.set_auto_config(enabled=True, allow_loopback=True)
         _pump(self.app, 100)
         emissions = []
         self.controller.pending_changed.connect(lambda *_args: emissions.append(1))
@@ -2256,22 +2287,25 @@ class HardeningUiTests(_GuiTestBase):
         buttons["Always allow"].click()
         rule_dns = future_dns.result(timeout=5.0)
         rule_ip = future_ip.result(timeout=5.0)
-        self.assertEqual(rule_dns.name, rule_ip.name)
         self.assertEqual(rule_dns.action, ACTION_ALLOW)
-        self.assertEqual(rule_dns.duration, DURATION_ALWAYS)
         self.assertEqual(rule_ip.action, ACTION_ALLOW)
-        self.assertEqual(rule_ip.duration, DURATION_ALWAYS)
+        self.assertEqual(
+            {rule_dns.duration, rule_ip.duration},
+            {DURATION_ALWAYS, DURATION_ONCE},
+        )
+        self.assertNotEqual(rule_dns.name, rule_ip.name)
+        persistent = rule_dns if rule_dns.duration == DURATION_ALWAYS else rule_ip
         _wait_until(
             self.app, lambda: len(self.controller.pending) == 0
         )
         _wait_until(
             self.app,
             lambda: any(
-                r.name == rule_dns.name for r in self.controller.rules
+                r.name == persistent.name for r in self.controller.rules
             ),
         )
         after = {r.name for r in self.controller.rules}
-        self.assertEqual(after - before, {rule_dns.name})
+        self.assertEqual(after - before, {persistent.name})
 
     def test_apps_system_row_keeps_normal_cards_in_place(self):
         self.connect_daemon()
@@ -2411,7 +2445,10 @@ class HardeningUiTests(_GuiTestBase):
         self.controller.worker.resolver.enabled = True
         mapping = {"whois": "/usr/bin/whois", "getent": "/usr/bin/getent"}
         with mock.patch(
-            "gatekeeper.gui.controller.shutil.which",
+            "gatekeeper.netcommon.trusted_helper_path",
+            side_effect=lambda name: mapping.get(name),
+        ), mock.patch(
+            "gatekeeper.gui.controller._trusted_helper_path",
             side_effect=lambda name: mapping.get(name),
         ):
             daemon = self.connect_daemon()
@@ -2572,8 +2609,8 @@ class AutoDecisionIntegrationTests(_GuiTestBase):
         page = self.window.settings_page
         self.assertFalse(self.controller.auto_config.enabled)
         self.assertFalse(page.auto_enabled_check.isChecked())
-        self.assertTrue(page.auto_loopback_check.isChecked())
-        self.assertTrue(page.auto_standard_check.isChecked())
+        self.assertFalse(page.auto_loopback_check.isChecked())
+        self.assertFalse(page.auto_standard_check.isChecked())
         self.assertFalse(page.auto_learn_check.isChecked())
         self.assertFalse(page.auto_loopback_check.isEnabled())
         self.assertFalse(page.auto_learn_check.isEnabled())
@@ -2591,6 +2628,13 @@ class AutoDecisionIntegrationTests(_GuiTestBase):
         self.assertTrue(self.settings.value("auto/enabled", type=bool))
         self.assertTrue(page.auto_loopback_check.isEnabled())
         self.assertIn("Auto-allow on", self.window.toast.label.text())
+        # Loopback must be explicitly enabled (children default off).
+        self.assertFalse(page.auto_loopback_check.isChecked())
+        _pump(self.app, 200)
+        self.assertFalse(fut.done())
+        page.auto_loopback_check.click()
+        _pump(self.app, 100)
+        self.assertTrue(self.settings.value("auto/loopback", type=bool))
         rule = self._wait_future(fut, message="loopback request was not auto-allowed")
         self.assertEqual(rule.action, ACTION_ALLOW)
         self.assertEqual(rule.duration, DURATION_ONCE)
@@ -2630,11 +2674,16 @@ class AutoDecisionIntegrationTests(_GuiTestBase):
         _pump(self.app, 100)
         self.assertEqual(self.controller.auto_decisions(), [])
         self.assertFalse(self.window.activity_page.auto_box.isVisible())
+        self.assertEqual(self.window.activity_page.auto_label.toolTip(), "")
         self.assertIn("Automatic-decision log cleared", self.window.toast.label.text())
 
     def test_auto_allow_respects_blocks_trust_and_class_toggles(self):
         daemon = self.connect_daemon()
-        self.controller.set_auto_config(enabled=True)
+        self.controller.set_auto_config(
+            enabled=True,
+            allow_loopback=True,
+            allow_standard_processes=True,
+        )
         _pump(self.app, 100)
 
         # An existing Block permission always wins over loopback auto-allow.
@@ -2652,29 +2701,31 @@ class AutoDecisionIntegrationTests(_GuiTestBase):
         self._wait_future(fut_blocked)
         _pump(self.app, 100)
 
-        # Curated standard process in a trusted path is auto-allowed once.
+        # Curated standard system daemon in a trusted path is auto-allowed once.
+        # User-invocable package managers such as apt-get are intentionally not
+        # in the daemon allowlist.
         trusted = lambda path: path.startswith(("/usr/bin/", "/usr/lib/"))
         with mock.patch(
             "gatekeeper.autopolicy.is_trusted_system_executable",
             side_effect=trusted,
         ):
-            fut_apt = daemon.send_askrule(
-                make_connection("/usr/bin/apt-get", "deb.debian.org")
+            fut_dns = daemon.send_askrule(
+                make_connection("/usr/bin/systemd-resolved", "dns.example")
             )
-            rule_apt = self._wait_future(
-                fut_apt, message="standard process was not auto-allowed"
+            rule_dns = self._wait_future(
+                fut_dns, message="standard process was not auto-allowed"
             )
-        self.assertEqual(rule_apt.action, ACTION_ALLOW)
-        self.assertEqual(rule_apt.duration, DURATION_ONCE)
+        self.assertEqual(rule_dns.action, ACTION_ALLOW)
+        self.assertEqual(rule_dns.duration, DURATION_ONCE)
         _pump(self.app, 150)
         self.assertEqual(self.controller.auto_decisions()[-1].code, "standard_process")
         self.assertIn(
-            "package updates", self.controller.auto_decisions()[-1].reason
+            "DNS resolver", self.controller.auto_decisions()[-1].reason
         )
 
         # Same basename from an untrusted directory stays waiting.
         fut_bad = daemon.send_askrule(
-            make_connection("/tmp/apt-get", "deb.debian.org")
+            make_connection("/tmp/systemd-resolved", "dns.example")
         )
         _wait_until(self.app, lambda: len(self.controller.pending) == 1)
         _pump(self.app, 300)
@@ -2711,17 +2762,17 @@ class AutoDecisionIntegrationTests(_GuiTestBase):
             "gatekeeper.autopolicy.is_trusted_system_executable",
             side_effect=trusted,
         ):
-            fut_apt2 = daemon.send_askrule(
-                make_connection("/usr/bin/apt-get", "deb.debian.org")
+            fut_dns2 = daemon.send_askrule(
+                make_connection("/usr/bin/systemd-resolved", "dns.example")
             )
             _wait_until(self.app, lambda: len(self.controller.pending) == 1)
             _pump(self.app, 250)
-            self.assertFalse(fut_apt2.done())
+            self.assertFalse(fut_dns2.done())
         tokens = self.controller.pending_groups()[0].tokens
         self.assertTrue(
             self.controller.resolve_pending(tokens, "deny", DURATION_ONCE).ok
         )
-        self._wait_future(fut_apt2)
+        self._wait_future(fut_dns2)
         _pump(self.app, 80)
 
         # Disabling the loopback class stops auto-allowing loopback too.
@@ -2827,6 +2878,13 @@ class AutoDecisionIntegrationTests(_GuiTestBase):
         self.assertNotIn("example.com", page.auto_summary.text())
         self.assertIn(
             "Hidden destination", self.window.activity_page.auto_label.text()
+        )
+        self.assertIn(
+            "Hidden destination",
+            self.window.activity_page.auto_label.toolTip(),
+        )
+        self.assertNotIn(
+            "example.com", self.window.activity_page.auto_label.toolTip()
         )
         self.controller.set_mask(False)
         _pump(self.app, 120)

@@ -20,12 +20,13 @@ from __future__ import annotations
 
 import hashlib
 import ipaddress
+import logging
 import os
 import sqlite3
 import threading
 import urllib.parse
 from dataclasses import dataclass
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from PyQt5.QtCore import QPointF, QRectF, Qt
 from PyQt5.QtGui import (
@@ -44,12 +45,16 @@ from PyQt5.QtGui import (
 
 from . import iconfiles
 
+LOG = logging.getLogger("gatekeeper.ui.favicons")
+
 __all__ = [
     "Provider",
     "PROVIDERS",
     "FaviconLibrary",
     "get_library",
     "preload",
+    "add_loaded_callback",
+    "remove_loaded_callback",
     "destination_pixmap",
     "destination_pixmap_for_view",
     "destination_pixmap_for_connection",
@@ -234,7 +239,7 @@ PROVIDERS: Tuple[Provider, ...] = (
     ),
     Provider(
         "tiktok", "TikTok", "#25F4EE", "T",
-        ("tiktok", "solstice-reddit-reddit"),
+        ("tiktok",),
         ("tiktok.com", "tiktokv.com", "tiktokcdn.com", "byteoversea.com", "musical.ly", "bytedance.com"),
         ("tiktok", "bytedance"),
     ),
@@ -312,7 +317,7 @@ PROVIDERS: Tuple[Provider, ...] = (
     ),
     Provider(
         "slack", "Slack", "#4A154B", "S",
-        ("slack"),
+        ("slack",),
         ("slack.com", "slack-edge.com", "slack-msgs.com", "slackb.com", "slack-imgs.com"),
         ("slack",),
     ),
@@ -360,7 +365,7 @@ PROVIDERS: Tuple[Provider, ...] = (
     ),
     Provider(
         "duckduckgo", "DuckDuckGo", "#DE5833", "D",
-        ("duckduckgo"),
+        ("duckduckgo",),
         ("duckduckgo.com", "ddg.gg", "duck.com"),
         ("duckduckgo",),
     ),
@@ -384,7 +389,7 @@ PROVIDERS: Tuple[Provider, ...] = (
     ),
     Provider(
         "archiveorg", "Internet Archive", "#000000", "IA",
-        ("internet-archive"),
+        ("internet-archive",),
         ("archive.org", "archive.dev", "openlibrary.org", "waybackmachine.org"),
         ("internet archive", "archive.org"),
     ),
@@ -435,12 +440,6 @@ PROVIDERS: Tuple[Provider, ...] = (
         ("docker",),
         ("docker.com", "docker.io", "dockerhub.com", "registry-1.docker.io", "production.cloudflare.docker.com"),
         ("docker",),
-    ),
-    Provider(
-        "wikipedia", "Wikipedia", "#636466", "W",
-        ("wikipedia",),
-        ("wikipedia.org",),
-        ("wikimedia",),
     ),
     Provider(
         "gstatic", "Google", "#4285F4", "G",
@@ -578,6 +577,7 @@ def _open_sqlite_ro(path: str) -> Optional[sqlite3.Connection]:
         con.execute("PRAGMA query_only = ON")
         return con
     except Exception:
+        LOG.debug("could not open favicon database %s", path, exc_info=True)
         return None
 
 
@@ -588,7 +588,9 @@ def _icon_score(width: int) -> int:
     except Exception:
         w = 0
     if w <= 0:
-        return 1000
+        # Unknown width (some Chromium schemas have no width/height column):
+        # score neutrally instead of rejecting the icon as the worst match.
+        return 48
     if w > 256:
         return 900 + w
     return abs(w - 48)
@@ -612,11 +614,67 @@ class FaviconLibrary:
         self._loaded = False
         self._loading = False
         self._thread: Optional[threading.Thread] = None
+        self._loaded_callbacks: List[Callable[[], None]] = []
+        # Scores parallel the bytes in a hosts mapping so _store_icon can keep
+        # the best icon deterministically across databases/schema passes.
+        self._store_scores: Dict[str, int] = {}
 
     @property
     def loaded(self) -> bool:
         with self._lock:
             return self._loaded
+
+    @staticmethod
+    def _same_callback(a: object, b: object) -> bool:
+        if a is b:
+            return True
+        try:
+            return bool(a == b)
+        except Exception:
+            return False
+
+    def add_loaded_callback(self, callback: Callable[[], None]) -> None:
+        """Call ``callback`` once the background favicon load finishes.
+
+        If the library has already loaded, the callback is invoked immediately.
+        Callbacks run off the UI thread for background loads; callers that
+        touch Qt widgets should marshal to their own thread (for example via a
+        queued signal).
+        """
+        if not callable(callback):
+            return
+        run_now = False
+        with self._lock:
+            if self._loaded:
+                run_now = True
+            elif not any(
+                self._same_callback(existing, callback)
+                for existing in self._loaded_callbacks
+            ):
+                self._loaded_callbacks.append(callback)
+        if run_now:
+            try:
+                callback()
+            except Exception:
+                LOG.debug("favicon loaded callback failed", exc_info=True)
+
+    def remove_loaded_callback(self, callback: Callable[[], None]) -> None:
+        """Unregister one or more copies of ``callback`` safely."""
+        if not callable(callback):
+            return
+        with self._lock:
+            self._loaded_callbacks = [
+                existing
+                for existing in self._loaded_callbacks
+                if not self._same_callback(existing, callback)
+            ]
+
+    def _run_loaded_callbacks(self, callbacks: List[Callable[[], None]]) -> None:
+        for callback in callbacks:
+            try:
+                callback()
+            except Exception:
+                LOG.debug("favicon loaded callback failed", exc_info=True)
 
     def start_background_load(self) -> None:
         with self._lock:
@@ -641,6 +699,9 @@ class FaviconLibrary:
             with self._lock:
                 self._loaded = True
                 self._loading = False
+                callbacks = list(self._loaded_callbacks)
+                self._loaded_callbacks.clear()
+            self._run_loaded_callbacks(callbacks)
 
     def load_sync(self) -> None:
         """Load browser databases synchronously (used by tests/startup)."""
@@ -652,6 +713,8 @@ class FaviconLibrary:
 
     def _load_into_memory(self) -> None:
         hosts: Dict[str, bytes] = {}
+        scores: Dict[str, int] = {}
+        callbacks: List[Callable[[], None]] = []
         try:
             ff_dirs = (
                 self._firefox_dirs
@@ -660,8 +723,13 @@ class FaviconLibrary:
             )
             for db_path in _profile_db_paths(ff_dirs, "favicons.sqlite"):
                 try:
-                    self._read_firefox_db(db_path, hosts)
+                    self._read_firefox_db(db_path, hosts, scores)
                 except Exception:
+                    LOG.debug(
+                        "failed reading Firefox favicon database %s",
+                        db_path,
+                        exc_info=True,
+                    )
                     continue
             cr_dirs = (
                 self._chromium_dirs
@@ -670,39 +738,81 @@ class FaviconLibrary:
             )
             for db_path in _profile_db_paths(cr_dirs, "Favicons"):
                 try:
-                    self._read_chromium_db(db_path, hosts)
+                    self._read_chromium_db(db_path, hosts, scores)
                 except Exception:
+                    LOG.debug(
+                        "failed reading Chromium favicon database %s",
+                        db_path,
+                        exc_info=True,
+                    )
                     continue
         finally:
             with self._lock:
                 self._host_icons = hosts
+                self._store_scores = scores
                 self._loaded = True
                 self._loading = False
+                callbacks = list(self._loaded_callbacks)
+                self._loaded_callbacks.clear()
+        self._run_loaded_callbacks(callbacks)
 
-    def _store_icon(self, hosts: Dict[str, bytes], host: str, width: int, data: bytes) -> None:
+    def _store_icon(
+        self,
+        hosts: Dict[str, bytes],
+        host: str,
+        width: int,
+        data: bytes,
+        scores: Optional[Dict[str, int]] = None,
+    ) -> None:
         if not host or not data:
             return
         if len(data) < 16 or len(data) > self.MAX_ICON_BYTES:
             return
-        if len(hosts) >= self.MAX_HOSTS and host not in hosts:
-            return
+        if scores is None:
+            scores = self._store_scores
+            if not hosts:
+                scores.clear()
         score = _icon_score(width)
-        existing = hosts.get(host)
-        if existing is not None:
-            # Only replace if the new one is materially better-scored; we do
-            # not keep widths alongside bytes, so keep the first good match.
-            return
-        # Store the primary host and a www-less alias for convenience.
-        hosts[host] = bytes(data)
-        if host.startswith("www.") and len(host) > 4:
-            hosts.setdefault(host[4:], bytes(data))
+        payload = bytes(data)
 
-    def _read_firefox_db(self, path: str, hosts: Dict[str, bytes]) -> None:
+        def consider(key: str) -> bool:
+            existing = hosts.get(key)
+            if existing is None:
+                if len(hosts) >= self.MAX_HOSTS:
+                    return False
+                hosts[key] = payload
+                scores[key] = score
+                return True
+            previous = scores.get(key)
+            if previous is None:
+                previous = _icon_score(0)
+            if score < previous:
+                hosts[key] = payload
+                scores[key] = score
+                return True
+            if key not in scores:
+                scores[key] = previous
+            return False
+
+        # Store the primary host and a www-less alias for convenience.  A
+        # tie keeps the first match deterministically; only a strictly better
+        # score replaces existing bytes.
+        if not consider(host):
+            return
+        if host.startswith("www.") and len(host) > 4:
+            consider(host[4:])
+
+    def _read_firefox_db(
+        self,
+        path: str,
+        hosts: Dict[str, bytes],
+        scores: Optional[Dict[str, int]] = None,
+    ) -> None:
         con = _open_sqlite_ro(path)
         if con is None:
             return
         try:
-            best: Dict[str, Tuple[int, bytes]] = {}
+            best: Dict[str, Tuple[int, int, bytes]] = {}
             query = (
                 "SELECT p.page_url, i.width, i.data "
                 "FROM moz_pages_w_icons AS p "
@@ -712,77 +822,190 @@ class FaviconLibrary:
                 "AND i.width >= 16 AND i.width <= 128 "
                 "AND length(i.data) >= 16 AND length(i.data) <= ?"
             )
-            for page_url, width, data in con.execute(query, (self.MAX_ICON_BYTES,)):
-                host = _host_from_url(page_url)
-                if not host:
-                    continue
-                try:
-                    w = int(width or 0)
-                except Exception:
-                    w = 0
-                blob = bytes(data)
-                if not blob:
-                    continue
-                previous = best.get(host)
-                score = _icon_score(w)
-                if previous is None or score < previous[0]:
-                    best[host] = (score, blob)
-                    if len(best) >= self.MAX_HOSTS:
-                        break
-            for host, (_score, blob) in best.items():
-                self._store_icon(hosts, host, 48, blob)
+            try:
+                rows = con.execute(query, (self.MAX_ICON_BYTES,))
+                for page_url, width, data in rows:
+                    host = _host_from_url(page_url)
+                    if not host:
+                        continue
+                    try:
+                        w = int(width or 0)
+                    except Exception:
+                        w = 0
+                    blob = bytes(data)
+                    if not blob:
+                        continue
+                    previous = best.get(host)
+                    score = _icon_score(w)
+                    if previous is None or score < previous[0]:
+                        best[host] = (score, w, blob)
+                        if len(best) >= self.MAX_HOSTS:
+                            break
+            except sqlite3.Error:
+                LOG.debug(
+                    "Firefox favicon query failed for %s", path, exc_info=True
+                )
+            for host, (_score, width, blob) in best.items():
+                self._store_icon(hosts, host, width, blob, scores)
         finally:
             try:
                 con.close()
             except Exception:
                 pass
 
-    def _read_chromium_db(self, path: str, hosts: Dict[str, bytes]) -> None:
+    def _read_chromium_db(
+        self,
+        path: str,
+        hosts: Dict[str, bytes],
+        scores: Optional[Dict[str, int]] = None,
+    ) -> None:
         con = _open_sqlite_ro(path)
         if con is None:
             return
         try:
-            tables = {
-                row[0]
-                for row in con.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table'"
+            try:
+                tables = {
+                    row[0]
+                    for row in con.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+            except sqlite3.Error:
+                LOG.debug(
+                    "Chromium favicon schema inspection failed for %s",
+                    path,
+                    exc_info=True,
                 )
-            }
+                return
             if not {"icon_mapping", "favicons"} <= tables:
                 return
-            cols = {
-                row[1] for row in con.execute("PRAGMA table_info(favicons)")
-            }
-            type_filter = " AND f.icon_type = 1" if "icon_type" in cols else ""
-            query = (
-                "SELECT m.page_url, f.width, f.data "
-                "FROM icon_mapping AS m "
-                "JOIN favicons AS f ON f.id = m.icon_id "
-                "WHERE f.data IS NOT NULL "
-                "AND f.width >= 16 AND f.width <= 128 "
-                "AND length(f.data) >= 16 AND length(f.data) <= ?"
-                + type_filter
-            )
-            best: Dict[str, Tuple[int, bytes]] = {}
-            for page_url, width, data in con.execute(query, (self.MAX_ICON_BYTES,)):
-                host = _host_from_url(page_url)
-                if not host:
-                    continue
+            try:
+                favicon_cols = {
+                    row[1] for row in con.execute("PRAGMA table_info(favicons)")
+                }
+            except sqlite3.Error:
+                LOG.debug(
+                    "Chromium favicons columns lookup failed for %s",
+                    path,
+                    exc_info=True,
+                )
+                return
+            bitmap_cols: set = set()
+            if "favicon_bitmaps" in tables:
                 try:
-                    w = int(width or 0)
-                except Exception:
-                    w = 0
-                blob = bytes(data)
-                if not blob:
-                    continue
-                previous = best.get(host)
-                score = _icon_score(w)
-                if previous is None or score < previous[0]:
-                    best[host] = (score, blob)
-                    if len(best) >= self.MAX_HOSTS:
-                        break
-            for host, (_score, blob) in best.items():
-                self._store_icon(hosts, host, 48, blob)
+                    bitmap_cols = {
+                        row[1]
+                        for row in con.execute(
+                            "PRAGMA table_info(favicon_bitmaps)"
+                        )
+                    }
+                except sqlite3.Error:
+                    LOG.debug(
+                        "Chromium favicon_bitmaps columns lookup failed for %s",
+                        path,
+                        exc_info=True,
+                    )
+                    bitmap_cols = set()
+            type_filter = (
+                " AND f.icon_type = 1" if "icon_type" in favicon_cols else ""
+            )
+            queries: List[str] = []
+            # Modern Chromium profile schema: image blobs live in
+            # favicon_bitmaps.image_data joined through favicon id.
+            if (
+                "favicon_bitmaps" in tables
+                and {"icon_id", "image_data"} <= bitmap_cols
+            ):
+                if "width" in bitmap_cols:
+                    width_expr = "b.width"
+                    width_filter = (
+                        f"AND {width_expr} >= 16 AND {width_expr} <= 128 "
+                    )
+                elif "height" in bitmap_cols:
+                    width_expr = "b.height"
+                    width_filter = (
+                        f"AND {width_expr} >= 16 AND {width_expr} <= 128 "
+                    )
+                else:
+                    width_expr = "NULL"
+                    width_filter = ""
+                queries.append(
+                    "SELECT m.page_url, "
+                    + width_expr
+                    + ", b.image_data "
+                    "FROM icon_mapping AS m "
+                    "JOIN favicon_bitmaps AS b ON b.icon_id = m.icon_id "
+                    "JOIN favicons AS f ON f.id = m.icon_id "
+                    "WHERE b.image_data IS NOT NULL "
+                    + width_filter
+                    + "AND length(b.image_data) >= 16 "
+                    "AND length(b.image_data) <= ?"
+                    + type_filter
+                )
+            # Legacy Chromium schema: blobs live in favicons.data.
+            if "data" in favicon_cols:
+                if "width" in favicon_cols:
+                    width_expr = "f.width"
+                    width_filter = (
+                        f"AND {width_expr} >= 16 AND {width_expr} <= 128 "
+                    )
+                elif "height" in favicon_cols:
+                    width_expr = "f.height"
+                    width_filter = (
+                        f"AND {width_expr} >= 16 AND {width_expr} <= 128 "
+                    )
+                else:
+                    width_expr = "NULL"
+                    width_filter = ""
+                queries.append(
+                    "SELECT m.page_url, "
+                    + width_expr
+                    + ", f.data "
+                    "FROM icon_mapping AS m "
+                    "JOIN favicons AS f ON f.id = m.icon_id "
+                    "WHERE f.data IS NOT NULL "
+                    + width_filter
+                    + "AND length(f.data) >= 16 AND length(f.data) <= ?"
+                    + type_filter
+                )
+            if not queries:
+                LOG.debug(
+                    "Unsupported Chromium favicon schema in %s (favicons=%s, bitmaps=%s)",
+                    path,
+                    sorted(favicon_cols),
+                    sorted(bitmap_cols),
+                )
+                return
+            best: Dict[str, Tuple[int, int, bytes]] = {}
+            for query in queries:
+                try:
+                    for page_url, width, data in con.execute(
+                        query, (self.MAX_ICON_BYTES,)
+                    ):
+                        host = _host_from_url(page_url)
+                        if not host:
+                            continue
+                        try:
+                            w = int(width or 0)
+                        except Exception:
+                            w = 0
+                        blob = bytes(data)
+                        if not blob:
+                            continue
+                        previous = best.get(host)
+                        score = _icon_score(w)
+                        if previous is None or score < previous[0]:
+                            best[host] = (score, w, blob)
+                            if len(best) >= self.MAX_HOSTS:
+                                break
+                except sqlite3.Error:
+                    LOG.debug(
+                        "Chromium favicon query failed for %s", path, exc_info=True
+                    )
+                if len(best) >= self.MAX_HOSTS:
+                    break
+            for host, (_score, width, blob) in best.items():
+                self._store_icon(hosts, host, width, blob, scores)
         finally:
             try:
                 con.close()
@@ -830,6 +1053,26 @@ def preload() -> None:
         get_library().start_background_load()
     except Exception:
         pass
+
+
+def add_loaded_callback(callback: Callable[[], None]) -> None:
+    """Register a callback run once the default favicon library finishes loading."""
+    try:
+        get_library().add_loaded_callback(callback)
+    except Exception:
+        LOG.debug("could not register favicon loaded callback", exc_info=True)
+
+
+def remove_loaded_callback(callback: Callable[[], None]) -> None:
+    """Unregister a callback from the default favicon library."""
+    with _DEFAULT_LIBRARY_LOCK:
+        library = _DEFAULT_LIBRARY
+    if library is None:
+        return
+    try:
+        library.remove_loaded_callback(callback)
+    except Exception:
+        LOG.debug("could not remove favicon loaded callback", exc_info=True)
 
 
 # ---------------------------------------------------------------------------

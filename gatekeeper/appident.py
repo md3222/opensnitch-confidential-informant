@@ -8,6 +8,7 @@ the command line safely and derive a stable identity for the real program.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -15,12 +16,20 @@ import re
 import shlex
 from typing import Sequence
 
-__all__ = ["is_interpreter", "interpreter_identity", "app_identity_key"]
+__all__ = [
+    "is_interpreter",
+    "interpreter_identity",
+    "app_identity_key",
+    "learning_identity_key",
+]
 
 _JAVA_RE = re.compile(r"^(?:java|javaw)(?:\.exe)?$", re.IGNORECASE)
 _PYTHON_RE = re.compile(r"^python(?:\d+(?:\.\d+)*)?(?:\.exe)?$", re.IGNORECASE)
 _NODE_RE = re.compile(r"^(?:node|nodejs)(?:\.exe)?$", re.IGNORECASE)
 _ELECTRON_RE = re.compile(r"^electron(?:\.exe)?$", re.IGNORECASE)
+_SHELL_RE = re.compile(
+    r"^(?:bash|sh|dash|zsh|ksh|mksh|ash|fish|yash)(?:\.exe)?$", re.IGNORECASE
+)
 
 _KOTLIN_DAEMON = "org.jetbrains.kotlin.daemon.KotlinCompileDaemon"
 _GRADLE_DAEMON = "org.gradle.launcher.daemon.bootstrap.GradleDaemon"
@@ -62,8 +71,8 @@ def _coerce_args(args: Sequence[str]) -> list[str]:
     if args is None:
         return []
     try:
-        if isinstance(args, bytes):
-            args = args.decode("utf-8", "replace")
+        if isinstance(args, (bytes, bytearray, memoryview)):
+            args = bytes(args).decode("utf-8", "replace")
         if isinstance(args, str):
             text = args.strip()
             if not text:
@@ -77,8 +86,10 @@ def _coerce_args(args: Sequence[str]) -> list[str]:
         for item in args:
             if item is None:
                 out.append("")
-            elif isinstance(item, bytes):
-                out.append(_clean_token(item.decode("utf-8", "replace")))
+            elif isinstance(item, (bytes, bytearray, memoryview)):
+                out.append(
+                    _clean_token(bytes(item).decode("utf-8", "replace"))
+                )
             else:
                 out.append(_clean_token(str(item)))
         return out
@@ -109,18 +120,37 @@ def is_interpreter(path: str) -> bool:
         return False
 
 
+def _is_shell_path(path: str) -> bool:
+    try:
+        base = _basename(path).lower()
+        return bool(base and _SHELL_RE.match(base))
+    except Exception:
+        return False
+
+
 def _strip_argv0(path: str, tokens: list[str]) -> list[str]:
-    """Drop a leading argv[0] interpreter token when present."""
+    """Drop a leading argv[0] interpreter/shell token when present.
+
+    A bare interpreter/shell basename (no path separators) or the exact
+    interpreter path from ``path`` is argv[0].  An arbitrary script path whose
+    basename merely looks like an interpreter (for example ``/tmp/x/java``)
+    is real script input and must not be stripped.
+    """
     if not tokens:
         return tokens
     first = tokens[0]
     if not first:
         return tokens
-    if is_interpreter(first):
-        return tokens[1:]
+    if "/" not in first and "\\" not in first:
+        if is_interpreter(first) or _is_shell_path(first):
+            return tokens[1:]
     try:
-        candidate = _clean_token(path) if isinstance(path, str) else str(path or "")
-        if candidate and first == candidate:
+        candidate = (
+            _clean_token(path).strip()
+            if isinstance(path, str)
+            else str(path or "").strip()
+        )
+        if candidate and os.path.normpath(first) == os.path.normpath(candidate):
             return tokens[1:]
     except Exception:
         pass
@@ -150,7 +180,6 @@ _JAVA_VALUE_OPTIONS = frozenset(
         "--sun-misc-unsafe-memory-access",
         "--source",
         "--describe-module",
-        "--dry-run",
         "-D",
     }
 )
@@ -392,8 +421,6 @@ def _parse_node(tokens: list[str]) -> tuple[str, str] | None:
 
 _ELECTRON_VALUE_OPTIONS = frozenset(
     {
-        "--inspect",
-        "--inspect-brk",
         "--user-data-dir",
         "--remote-debugging-port",
         "--remote-debugging-address",
@@ -516,6 +543,393 @@ def _parse_electron(tokens: list[str]) -> tuple[str, str] | None:
     )
 
 
+def _canonical_file_path(token: str) -> str:
+    """Resolve an absolute script/archive path via realpath.
+
+    Relative paths are inherently ambiguous without the process working
+    directory, so they are reported as uncanonical (empty string).
+    """
+    try:
+        text = _clean_token(str(token or "")).strip()
+        if not text or "\x00" in text or not os.path.isabs(text):
+            return ""
+        real = os.path.realpath(text)
+        if not real:
+            return ""
+        return os.path.normpath(real)
+    except Exception:
+        return ""
+
+
+def _code_digest(kind: str, code: str, rest: Sequence[str]) -> str:
+    digest = hashlib.sha256()
+    digest.update(str(kind).encode("utf-8", "replace"))
+    digest.update(b"\0")
+    digest.update(str(code).encode("utf-8", "replace"))
+    digest.update(b"\0")
+    for item in rest:
+        digest.update(str(item).encode("utf-8", "replace"))
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _shell_canonical(tokens: Sequence[str]) -> str:
+    i = 0
+    n = len(tokens)
+    stdin_requested = False
+    while i < n:
+        token = tokens[i]
+        if not token:
+            i += 1
+            continue
+        if token == "--":
+            i += 1
+            break
+        if token == "-":
+            return ""
+        if token in ("-o", "+o"):
+            i += 2
+            continue
+        if token.startswith("+"):
+            # Shell option flags such as +e / +x (may include +o/+O NAME).
+            if token.lower().endswith("o"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if token.startswith("-"):
+            if token.startswith("--"):
+                if token in ("--rcfile", "--init-file"):
+                    i += 2
+                else:
+                    i += 1
+                continue
+            opts = token[1:]
+            if "s" in opts:
+                stdin_requested = True
+            if "c" in opts:
+                if i + 1 < n:
+                    code = tokens[i + 1]
+                    rest = list(tokens[i + 2 :])
+                    return f"shell:inline:{_code_digest('shell', code, rest)}"
+                return ""
+            if token.lower().endswith("o"):
+                i += 2
+            else:
+                i += 1
+            continue
+        if stdin_requested:
+            return ""
+        script = _canonical_file_path(token)
+        if not script:
+            return ""
+        return f"shell:script:{script}"
+    if i < n:
+        token = tokens[i]
+        if not token or token == "-" or stdin_requested:
+            return ""
+        script = _canonical_file_path(token)
+        if not script:
+            return ""
+        return f"shell:script:{script}"
+    return ""
+
+
+def _python_script_canonical(token: str) -> str:
+    path = _canonical_file_path(token)
+    if not path:
+        return ""
+    return f"python:script:{path}"
+
+
+def _python_canonical(tokens: Sequence[str]) -> str:
+    i = 0
+    n = len(tokens)
+    while i < n:
+        token = tokens[i]
+        if not token:
+            i += 1
+            continue
+        if token == "--":
+            if i + 1 < n:
+                return _python_script_canonical(tokens[i + 1])
+            return ""
+        if token == "-":
+            return ""
+        if token == "-c":
+            if i + 1 < n:
+                code = tokens[i + 1]
+                rest = list(tokens[i + 2 :])
+                return f"python:inline:{_code_digest('python-c', code, rest)}"
+            return ""
+        if token.startswith("-c") and not token.startswith("--") and len(token) > 2:
+            code = token[2:]
+            rest = list(tokens[i + 1 :])
+            return f"python:inline:{_code_digest('python-c', code, rest)}"
+        if token == "-m":
+            if i + 1 < n and tokens[i + 1].strip():
+                return f"python:module:{tokens[i + 1].strip()}"
+            return ""
+        if token.startswith("-m") and not token.startswith("--") and len(token) > 2:
+            module = token[2:]
+            if module.startswith("="):
+                module = module[1:]
+            if module:
+                return f"python:module:{module}"
+            return ""
+        if token in _PYTHON_VALUE_OPTIONS:
+            i += 2
+            continue
+        if token.startswith("-"):
+            i += 1
+            continue
+        return _python_script_canonical(token)
+    return ""
+
+
+def _node_script_canonical(token: str) -> str:
+    path = _canonical_file_path(token)
+    if not path:
+        return ""
+    return f"node:script:{path}"
+
+
+def _node_canonical(tokens: Sequence[str]) -> str:
+    i = 0
+    n = len(tokens)
+    while i < n:
+        token = tokens[i]
+        if not token:
+            i += 1
+            continue
+        if token == "--":
+            if i + 1 < n:
+                return _node_script_canonical(tokens[i + 1])
+            return ""
+        if token == "-":
+            return ""
+        if token in ("-e", "--eval", "-p", "--print"):
+            if i + 1 < n:
+                code = tokens[i + 1]
+                rest = list(tokens[i + 2 :])
+                return f"node:inline:{_code_digest(token, code, rest)}"
+            return ""
+        if token.startswith("--eval=") or token.startswith("--print="):
+            mode, _, code = token.partition("=")
+            rest = list(tokens[i + 1 :])
+            return f"node:inline:{_code_digest(mode, code, rest)}"
+        if (
+            len(token) > 2
+            and token.startswith("-")
+            and not token.startswith("--")
+            and token[1] in ("e", "p")
+        ):
+            mode = token[:2]
+            code = token[2:]
+            rest = list(tokens[i + 1 :])
+            return f"node:inline:{_code_digest(mode, code, rest)}"
+        if token in _NODE_VALUE_OPTIONS:
+            i += 2
+            continue
+        if token.startswith("-"):
+            i += 1
+            continue
+        return _node_script_canonical(token)
+    return ""
+
+
+def _electron_chosen_path(tokens: Sequence[str]) -> str:
+    app_path = ""
+    preferred_path = ""
+    i = 0
+    while i < len(tokens):
+        token = tokens[i]
+        if not token:
+            i += 1
+            continue
+        if token == "--":
+            if i + 1 < len(tokens) and tokens[i + 1]:
+                app_path = tokens[i + 1]
+            break
+        if token == "--app-path":
+            if i + 1 < len(tokens) and tokens[i + 1]:
+                preferred_path = tokens[i + 1]
+            i += 2
+            continue
+        if token.startswith("--app-path="):
+            preferred_path = token.split("=", 1)[1]
+            i += 1
+            continue
+        if token in _ELECTRON_VALUE_OPTIONS:
+            i += 2
+            continue
+        if token.startswith("-"):
+            i += 1
+            continue
+        app_path = token
+        break
+    return app_path or preferred_path
+
+
+def _electron_canonical(tokens: Sequence[str]) -> str:
+    chosen = _electron_chosen_path(tokens)
+    if not chosen:
+        return ""
+    path = _canonical_file_path(chosen)
+    if not path:
+        return ""
+    return f"electron:app:{path}"
+
+
+def _java_classpath_canonical(entries: Sequence[str]) -> str | None:
+    parts: list[str] = []
+    for raw in entries:
+        try:
+            chunks = str(raw).split(os.pathsep)
+        except Exception:
+            return None
+        for chunk in chunks:
+            if not chunk:
+                return None
+            if chunk == "*" or chunk.endswith("/*"):
+                base_text = chunk[:-2] if chunk.endswith("/*") else chunk
+                path = _canonical_file_path(base_text)
+                if not path:
+                    return None
+                parts.append(path + "/*")
+                continue
+            path = _canonical_file_path(chunk)
+            if not path:
+                return None
+            parts.append(path)
+    return ",".join(parts)
+
+
+def _java_target_canonical(token: str, classpath: Sequence[str]) -> str:
+    if token.startswith("@"):
+        return ""
+    cp = ""
+    if classpath:
+        resolved_cp = _java_classpath_canonical(classpath)
+        if resolved_cp is None:
+            return ""
+        cp = resolved_cp
+    if token in (_KOTLIN_DAEMON, _GRADLE_DAEMON):
+        suffix = f":cp:{cp}" if cp else ""
+        return f"java:class:{token}{suffix}"
+    low = token.lower()
+    if low.endswith(".java"):
+        path = _canonical_file_path(token)
+        if not path:
+            return ""
+        return f"java:source:{path}"
+    suffix = f":cp:{cp}" if cp else ""
+    return f"java:class:{token}{suffix}"
+
+
+def _java_canonical(tokens: Sequence[str]) -> str:
+    classpath: list[str] = []
+    module_path: list[str] = []
+    i = 0
+    n = len(tokens)
+    while i < n:
+        token = tokens[i]
+        if not token:
+            i += 1
+            continue
+        if token.startswith("@"):
+            # JVM argument files hide the real class/options from argv.
+            return ""
+        if token == "-jar":
+            if i + 1 < n:
+                jar = _canonical_file_path(tokens[i + 1])
+                if not jar:
+                    return ""
+                return f"java:jar:{jar}"
+            return ""
+        if token in ("-m", "--module"):
+            if i + 1 < n and tokens[i + 1].strip():
+                module = tokens[i + 1].strip()
+                suffix = ""
+                if module_path:
+                    resolved_mp = _java_classpath_canonical(module_path)
+                    if resolved_mp is None:
+                        return ""
+                    suffix = f":mp:{resolved_mp}"
+                return f"java:module:{module}{suffix}"
+            return ""
+        if token in ("-cp", "-classpath", "--class-path", "--classpath"):
+            if i + 1 < n:
+                classpath.append(tokens[i + 1])
+                i += 2
+                continue
+            return ""
+        if token in ("-p", "--module-path", "--upgrade-module-path"):
+            if i + 1 < n:
+                module_path.append(tokens[i + 1])
+                i += 2
+                continue
+            return ""
+        if token in _JAVA_VALUE_OPTIONS:
+            i += 2
+            continue
+        if token == "--":
+            if i + 1 < n:
+                return _java_target_canonical(tokens[i + 1], classpath)
+            return ""
+        if token.startswith("-"):
+            i += 1
+            continue
+        return _java_target_canonical(token, classpath)
+    return ""
+
+
+def _canonical_identity(path: str, args: Sequence[str] | None) -> tuple[str, str]:
+    """Return ``(family, canonical_identity)``; identity may be empty when
+    the hosted code cannot be identified unambiguously."""
+    try:
+        raw = path if isinstance(path, str) else str(path or "")
+        family = _family(raw)
+        if family:
+            tokens = _strip_argv0(raw, _coerce_args(args))
+            if family == "java":
+                return family, _java_canonical(tokens)
+            if family == "python":
+                return family, _python_canonical(tokens)
+            if family == "node":
+                return family, _node_canonical(tokens)
+            return family, _electron_canonical(tokens)
+        if _is_shell_path(raw):
+            tokens = _strip_argv0(raw, _coerce_args(args))
+            return "shell", _shell_canonical(tokens)
+    except Exception:
+        return "", ""
+    return "", ""
+
+
+def learning_identity_key(path: str, args: Sequence[str] = ()) -> str:
+    """Return a canonical, collision-resistant identity for learning rules.
+
+    Unlike :func:`app_identity_key` (which is a grouping label for the UI),
+    this returns ``""`` when the hosted code cannot be identified safely
+    (stdin scripts, unknown/relative script paths, hidden Java argfiles), so
+    callers can skip learning entirely.
+    """
+    try:
+        raw = path if isinstance(path, str) else str(path or "")
+        raw = raw.strip()
+        if not raw:
+            return ""
+        family, identity = _canonical_identity(raw, args)
+        if not family:
+            return raw
+        if not identity:
+            return ""
+        return f"{raw}#{identity}"
+    except Exception:
+        return ""
+
+
 def interpreter_identity(
     path: str, args: Sequence[str] | None = ()
 ) -> tuple[str, str] | None:
@@ -555,25 +969,36 @@ def app_identity_key(
 ) -> str:
     """Return a grouping key distinguishing interpreters' hosted apps.
 
-    Normal applications keep their path as the key.  Interpreters append the
-    resolved identity so unrelated JVM/Python/Node apps do not collapse into
-    a single "Java" or "Python" bucket.
+    Normal applications keep their path as the key.  Interpreters and shells
+    append the resolved display plus a canonical identity (script realpath,
+    inline-code digest, fully-qualified Java class/jar, ...) so unrelated
+    hosted apps/scripts do not collapse into one bucket.
     """
     try:
         raw = path if isinstance(path, str) else str(path or "")
-        if not is_interpreter(raw):
+        family, canonical = _canonical_identity(raw, args)
+        if not family:
             return raw
         shown = ""
         if isinstance(display_name, str):
             shown = display_name.strip()
         elif display_name:
             shown = str(display_name).strip()
-        if not shown:
+        if not shown and family != "shell":
             identity = interpreter_identity(raw, args)
             if identity is not None:
                 shown = identity[0]
+        if not shown and family == "shell":
+            if canonical.startswith("shell:script:"):
+                shown = f"Shell — {_basename(canonical.split(':', 2)[2])}"
+            elif canonical.startswith("shell:inline:"):
+                shown = "Shell — inline command"
+            else:
+                shown = "Shell"
         if not shown:
             shown = "interpreter"
+        if canonical:
+            return f"{raw}#{shown}#{canonical}"
         return f"{raw}#{shown}"
     except Exception:
         try:

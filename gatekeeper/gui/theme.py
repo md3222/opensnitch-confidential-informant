@@ -20,12 +20,18 @@ high-contrast in every theme.  Themes only change colors/typography.
 
 from __future__ import annotations
 
+import logging
+import os
+import tempfile
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from string import Template
 from typing import Any, Dict, List, Optional, Tuple
 
 from PyQt5.QtGui import QColor, QFontDatabase, QPalette
+
+LOG = logging.getLogger("gatekeeper.ui.theme")
 
 __all__ = [
     "RED",
@@ -41,6 +47,7 @@ __all__ = [
     "is_dark",
     "chrome",
     "preview_pixmap",
+    "clear_preview_cache",
     "apply_theme",
 ]
 
@@ -91,19 +98,45 @@ def _contrast(a: QColor, b: QColor) -> float:
 
 def _ensure_contrast(fg: QColor, bg: QColor, ratio: float = 4.5) -> QColor:
     """Nudge foreground toward white/black only if contrast is too low."""
+    return _ensure_contrast_multi(fg, [bg], ratio)
+
+
+def _ensure_contrast_multi(
+    fg: QColor, backgrounds: List[QColor], ratio: float = 4.5
+) -> QColor:
+    """Nudge foreground until it meets contrast against every background.
+
+    Gradient surfaces (headers, cards, sidebars) expose several stops; text
+    should remain readable at each of them, not just the mid stop.
+    """
     fg = QColor(fg)
-    bg = QColor(bg)
-    if _contrast(fg, bg) >= ratio:
+    bgs = [QColor(bg) for bg in backgrounds if bg is not None]
+    if not bgs:
+        return fg
+
+    def worst(candidate: QColor) -> float:
+        return min(_contrast(candidate, bg) for bg in bgs)
+
+    if worst(fg) >= ratio:
         return fg
     white = QColor("#ffffff")
     black = QColor("#111111")
-    target = white if _contrast(white, bg) >= _contrast(black, bg) else black
+
+    # Try both directions: on mixed dark/light surfaces one direction can
+    # improve one stop while making the other stop worse.  Keep the original
+    # foreground as the initial fallback so we never return a candidate with a
+    # lower worst-case contrast than the input unless a target is reached.
     best = QColor(fg)
-    for step in range(1, 21):
-        candidate = _mix(fg, target, step / 20.0)
-        best = candidate
-        if _contrast(candidate, bg) >= ratio:
-            return candidate
+    best_score = worst(best)
+    for target in (white, black):
+        for step in range(1, 41):
+            candidate = _mix(fg, target, step / 40.0)
+            score = worst(candidate)
+            if score >= ratio:
+                return candidate
+            if score > best_score:
+                best = candidate
+                best_score = score
     return best
 
 
@@ -176,6 +209,112 @@ def _font_sizes(font: Any) -> Dict[str, int]:
 def _hex(color: QColor) -> str:
     color = QColor(color)
     return color.name(QColor.HexRgb)
+
+
+_CHECK_ICON_LOCK = threading.Lock()
+
+
+def _check_icon_cache_dir() -> Path:
+    """Return a writable cache directory for generated check-mark icons."""
+    base = os.environ.get("XDG_CACHE_HOME")
+    if base:
+        root = Path(base)
+    else:
+        try:
+            root = Path.home() / ".cache"
+        except Exception:
+            root = Path(tempfile.gettempdir())
+    candidates = [root / "gatekeeper" / "theme"]
+    try:
+        uid = os.getuid()
+    except Exception:
+        uid = 0
+    candidates.append(
+        Path(tempfile.gettempdir()) / f"gatekeeper-{uid}-theme"
+    )
+    for directory in candidates:
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            return directory
+        except Exception:
+            continue
+    return Path(tempfile.gettempdir())
+
+
+def _check_ink_color(backgrounds: List[QColor]) -> QColor:
+    """Choose white or dark check ink with the best worst-case contrast."""
+    white = QColor("#ffffff")
+    dark = QColor("#111111")
+    bgs = [QColor(bg) for bg in backgrounds if bg is not None]
+    if not bgs:
+        return white
+
+    def worst(color: QColor) -> float:
+        return min(_contrast(color, bg) for bg in bgs)
+
+    return white if worst(white) >= worst(dark) else dark
+
+
+def _build_check_image(source: Any, ink: QColor) -> Any:
+    """Recolour check.png (or paint a fallback check) with ``ink``."""
+    from PyQt5.QtCore import QPointF, Qt
+    from PyQt5.QtGui import QImage, QPainter, QPen
+
+    ink = QColor(ink)
+    if source is not None and not source.isNull():
+        result = QImage(source.width(), source.height(), QImage.Format_ARGB32)
+        result.fill(QColor(0, 0, 0, 0))
+        for y in range(source.height()):
+            for x in range(source.width()):
+                alpha = source.pixelColor(x, y).alpha()
+                if alpha <= 0:
+                    continue
+                color = QColor(ink)
+                color.setAlpha(alpha)
+                result.setPixelColor(x, y, color)
+        return result
+    result = QImage(36, 36, QImage.Format_ARGB32)
+    result.fill(QColor(0, 0, 0, 0))
+    painter = QPainter(result)
+    try:
+        painter.setRenderHint(QPainter.Antialiasing, True)
+        pen = QPen(ink, 5.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+        painter.setPen(pen)
+        painter.drawLine(QPointF(8.0, 19.0), QPointF(15.0, 26.0))
+        painter.drawLine(QPointF(15.0, 26.0), QPointF(29.0, 10.0))
+    finally:
+        painter.end()
+    return result
+
+
+def _generated_check_icon_path(ink: QColor, source_path: str) -> str:
+    """Return a cached check-mark PNG recoloured with ``ink``."""
+    from PyQt5.QtGui import QImage
+
+    ink = QColor(ink)
+    source = QImage(source_path) if source_path else QImage()
+    if source.isNull():
+        source = None
+    target = _check_icon_cache_dir() / f"check-{_hex(ink).lstrip('#')}.png"
+    with _CHECK_ICON_LOCK:
+        try:
+            if not target.is_file() or target.stat().st_size < 16:
+                image = _build_check_image(source, ink)
+                tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+                try:
+                    if not image.save(str(tmp), "PNG"):
+                        raise OSError("could not save generated check icon")
+                    os.replace(str(tmp), str(target))
+                finally:
+                    try:
+                        if tmp.exists():
+                            tmp.unlink()
+                    except Exception:
+                        pass
+        except Exception:
+            LOG.debug("could not generate check icon %s", target, exc_info=True)
+            return source_path
+    return str(target)
 
 
 def _mono_family() -> str:
@@ -496,7 +635,41 @@ THEME_BY_ID: Dict[str, ThemeSpec] = {spec.id: spec for spec in THEMES}
 _ACTIVE_THEME = THEME_AUTO
 _LAST_MAPPING: Optional[Dict[str, str]] = None
 _LAST_CHROME: Optional[Dict[str, Any]] = None
-_PREVIEW_CACHE: Dict[Tuple[str, int, int], Any] = {}
+_PREVIEW_CACHE: Dict[Tuple[Any, ...], Any] = {}
+
+
+def clear_preview_cache() -> None:
+    """Invalidate cached theme preview swatches (e.g. after palette changes)."""
+    _PREVIEW_CACHE.clear()
+
+
+def _palette_signature(app: Any = None) -> Tuple[str, ...]:
+    """Return a compact signature of the palette used by auto theme previews."""
+    try:
+        if app is None:
+            from PyQt5.QtWidgets import QApplication
+
+            app = QApplication.instance()
+        if app is None:
+            return ()
+        palette = app.palette()
+        roles = (
+            QPalette.Window,
+            QPalette.WindowText,
+            QPalette.Base,
+            QPalette.Text,
+            QPalette.Button,
+            QPalette.ButtonText,
+            QPalette.AlternateBase,
+            QPalette.Mid,
+            QPalette.Highlight,
+            QPalette.HighlightedText,
+            QPalette.ToolTipBase,
+            QPalette.ToolTipText,
+        )
+        return tuple(QColor(palette.color(role)).name() for role in roles)
+    except Exception:
+        return ()
 
 
 def available_themes() -> List[Dict[str, Any]]:
@@ -656,9 +829,9 @@ def _build_mapping(app: Any, theme_id: str) -> Dict[str, str]:
 
     # Readable text roles.
     button_text = _ensure_contrast(button_text_raw, button, 4.5)
-    selected_text = _ensure_contrast(highlighted_text, highlight, 3.0)
-    muted_text = _ensure_contrast(_mix(window_text, window, 0.40), window, 3.5)
-    disabled_text = _ensure_contrast(_mix(window_text, window, 0.58), window, 2.8)
+    selected_text = _ensure_contrast(highlighted_text, highlight, 4.5)
+    muted_text = _ensure_contrast(_mix(window_text, window, 0.40), window, 4.5)
+    disabled_text = _ensure_contrast(_mix(window_text, window, 0.58), window, 4.5)
     disabled_bg = _mix(button, window, 0.5)
     danger_text = _ensure_contrast(red, _mix(window, base, 0.5), 4.5)
     link_color = _ensure_contrast(highlight, _mix(window, base, 0.5), 4.5)
@@ -691,9 +864,13 @@ def _build_mapping(app: Any, theme_id: str) -> Dict[str, str]:
     primary_bg = _fit_background_for_text(highlight, highlighted_text, 4.5)
     primary_text = _ensure_contrast(highlighted_text, primary_bg, 4.5)
     primary_border = _mix(primary_bg, black, 0.22)
-    primary_hover = _hover_shift(primary_bg, 0.12)
+    primary_hover = _fit_background_for_text(
+        _hover_shift(primary_bg, 0.12), primary_text, 4.5
+    )
     primary_hover_border = _mix(primary_hover, black, 0.22)
-    primary_pressed = _pressed_shift(primary_bg, 0.16)
+    primary_pressed = _fit_background_for_text(
+        _pressed_shift(primary_bg, 0.16), primary_text, 4.5
+    )
     primary_focus = primary_text
     danger_hover = _mix(red, white, 0.10)
 
@@ -806,8 +983,6 @@ def _build_mapping(app: Any, theme_id: str) -> Dict[str, str]:
     row_neutral = accent_2
     telemetry_bg = _mix(card_bg, window, 0.30)
     telemetry_border = _mix(telemetry_bg, accent, 0.45)
-    brand_color = _ensure_contrast(window_text, header_mid, 4.5)
-    brand_sub_color = _ensure_contrast(accent, header_mid, 3.5)
     theme_tile_bg = tile_bg
     theme_tile_checked_bg = _mix(tile_bg, accent, 0.24)
     empty_bg_top = panel_bg
@@ -818,14 +993,94 @@ def _build_mapping(app: Any, theme_id: str) -> Dict[str, str]:
     pending_bottom = QColor(RED_DARK)
     pending_glow = _mix(red, white, 0.30)
 
+    # Final contrast-checked text roles.  These run after preset extras so
+    # overridden surfaces/accents cannot bypass the readability guarantees.
+    card_surfaces = [window, base, card_bg, card_top, card_bottom]
+    muted_surfaces = card_surfaces + [
+        tile_bg,
+        tile_hover,
+        sidebar_top,
+        sidebar_bottom,
+        sidebar_bg,
+        panel_bg,
+        empty_bg_top,
+        empty_bg_bottom,
+        neutral_badge_bg,
+        decision_bg,
+        theme_tile_bg,
+        theme_tile_checked_bg,
+        accent_soft_bg,
+    ]
+    button_text = _ensure_contrast_multi(
+        button_text_raw,
+        [button, button_hover_bg, button_pressed_bg],
+        4.5,
+    )
+    muted_text = _ensure_contrast_multi(muted_text, muted_surfaces, 4.5)
+    disabled_text = _ensure_contrast_multi(
+        disabled_text,
+        [disabled_bg, window, base, card_bg, card_top, card_bottom],
+        4.5,
+    )
+    danger_text = _ensure_contrast_multi(danger_text, card_surfaces, 4.5)
+    link_surfaces = card_surfaces + [sidebar_top, sidebar_bottom]
+    link_color = _ensure_contrast_multi(accent, link_surfaces, 4.5)
+    link_hover = _ensure_contrast_multi(
+        _mix(link_color, window_text, 0.25), link_surfaces, 4.5
+    )
+    link_pressed = _ensure_contrast_multi(
+        _mix(link_color, window_text, 0.42), link_surfaces, 4.5
+    )
+    sidebar_green = _ensure_contrast_multi(
+        green, [card_top, card_bottom, card_bg], 4.5
+    )
+    sidebar_amber = _ensure_contrast_multi(
+        amber, [card_top, card_bottom, card_bg], 4.5
+    )
+    sidebar_danger = _ensure_contrast_multi(
+        red, [card_top, card_bottom, card_bg], 4.5
+    )
+    brand_color = _ensure_contrast_multi(
+        window_text, [header_left, header_mid, header_right], 4.5
+    )
+    brand_sub_color = _ensure_contrast_multi(
+        accent, [header_left, header_mid, header_right], 4.5
+    )
+    accent_text = _ensure_contrast_multi(
+        accent,
+        card_surfaces
+        + [
+            tile_bg,
+            tile_hover,
+            sidebar_top,
+            sidebar_bottom,
+            telemetry_bg,
+            theme_tile_bg,
+            theme_tile_checked_bg,
+            accent_soft_bg,
+        ],
+        4.5,
+    )
+    warning_text = _ensure_contrast(window_text, warning_bg, 4.5)
+    toast_text = _ensure_contrast_multi(
+        window_text, [toast_bg, card_bottom], 4.5
+    )
+    session_text = _ensure_contrast(window_text, session_bg, 4.5)
+
     mono = _mono_family()
     mono_font = mono.replace('"', "'")
     body_font_decl = f'font-family: "{mono_font}";' if spec.mono_body else ""
     sizes = _font_sizes(font)
     try:
-        check_icon = Path(__file__).with_name("check.png").as_posix()
+        check_source = Path(__file__).with_name("check.png").as_posix()
     except Exception:
-        check_icon = ""
+        check_source = ""
+    check_ink = _check_ink_color([primary_bg, primary_hover])
+    if _hex(check_ink) == "#ffffff":
+        check_icon = check_source
+    else:
+        check_icon = _generated_check_icon_path(check_ink, check_source)
+    check_icon = check_icon.replace("\\", "\\\\").replace('"', '\\"')
 
     mapping: Dict[str, str] = {
         "window": _hex(window),
@@ -872,6 +1127,7 @@ def _build_mapping(app: Any, theme_id: str) -> Dict[str, str]:
         "scrollbar": _hex(scrollbar),
         "scrollbar_hover": _hex(scrollbar_hover),
         "check_icon": check_icon,
+        "check_ink": _hex(check_ink),
         "muted_text": _hex(muted_text),
         "danger_text": _hex(danger_text),
         "link_color": _hex(link_color),
@@ -908,6 +1164,7 @@ def _build_mapping(app: Any, theme_id: str) -> Dict[str, str]:
         "pending_disabled_border": _hex(pending_disabled_border),
         # High-tech chrome tokens
         "accent": _hex(accent),
+        "accent_text": _hex(accent_text),
         "accent_2": _hex(accent_2),
         "accent_soft_bg": _hex(accent_soft_bg),
         "accent_line": _hex(accent_line),
@@ -1069,7 +1326,7 @@ QToolTip {
     font-size: 8pt;
 }
 #SidebarTelemetry {
-    color: ${accent};
+    color: ${accent_text};
     font-size: 7.5pt;
     font-family: "${mono_font}";
     font-weight: bold;
@@ -1100,7 +1357,7 @@ QToolTip {
 }
 #TelemetryLabel {
     background-color: ${telemetry_bg};
-    color: ${accent};
+    color: ${accent_text};
     border: 1px solid ${telemetry_border};
     border-radius: 11px;
     padding: 3px 8px;
@@ -1587,7 +1844,7 @@ QPushButton#ThemeTile:focus {
 }
 #ThemeMeta {
     background-color: transparent;
-    color: ${accent};
+    color: ${accent_text};
     font-size: 6.5pt;
     font-weight: bold;
     font-family: "${mono_font}";
@@ -1700,7 +1957,7 @@ QCheckBox {
     spacing: 8px;
 }
 QCheckBox:focus {
-    color: ${highlight};
+    color: ${accent_text};
 }
 QCheckBox:disabled {
     color: ${disabled_text};
@@ -1718,7 +1975,7 @@ QCheckBox::indicator:hover {
 QCheckBox::indicator:checked {
     background-color: ${primary_bg};
     border: 1px solid ${primary_bg};
-    image: url(${check_icon});
+    image: url("${check_icon}");
 }
 QCheckBox::indicator:checked:hover {
     background-color: ${primary_hover};
@@ -1801,6 +2058,39 @@ QToolButton:disabled {
 }
 #ExpandButton:disabled {
     color: ${disabled_text};
+}
+
+/* Tables (Advanced mode) */
+QTableWidget, QTableView {
+    background-color: ${base};
+    alternate-background-color: ${alternate};
+    color: ${text};
+    gridline-color: ${border};
+    border: 1px solid ${border};
+    selection-background-color: ${highlight};
+    selection-color: ${selected_text};
+}
+QTableWidget::item, QTableView::item {
+    color: ${text};
+    padding: 4px 6px;
+}
+QTableWidget::item:selected, QTableView::item:selected {
+    background-color: ${highlight};
+    color: ${selected_text};
+}
+QHeaderView::section {
+    background-color: ${card_bg};
+    color: ${window_text};
+    border: 1px solid ${border};
+    padding: 4px 6px;
+    font-weight: bold;
+}
+QTableCornerButton::section {
+    background-color: ${card_bg};
+    border: 1px solid ${border};
+}
+QAbstractScrollArea::corner {
+    background-color: ${card_bg};
 }
 
 /* Lists */
@@ -2043,7 +2333,7 @@ QLineEdit:focus, QListWidget:focus {
     min-width: 0;
 }
 #RowSpeed {
-    color: ${accent};
+    color: ${accent_text};
     font-weight: bold;
     font-family: "${mono_font}";
     font-size: 8.5pt;
@@ -2095,7 +2385,7 @@ QLineEdit:focus, QListWidget:focus {
     border-radius: 8px;
 }
 #NetworkStatLabel {
-    color: ${accent};
+    color: ${accent_text};
     font-family: "${mono_font}";
     font-size: 6.5pt;
     font-weight: bold;
@@ -2118,7 +2408,7 @@ QLineEdit:focus, QListWidget:focus {
     border-radius: 9px;
 }
 #NetworkSectionTitle {
-    color: ${accent};
+    color: ${accent_text};
     font-family: "${mono_font}";
     font-size: ${section_pt}pt;
     font-weight: bold;
@@ -2163,7 +2453,7 @@ QLineEdit:focus, QListWidget:focus {
     font-size: 8pt;
 }
 #NetworkService {
-    color: ${accent};
+    color: ${accent_text};
     font-size: 8pt;
     font-weight: bold;
 }
@@ -2291,11 +2581,6 @@ def preview_pixmap(theme_id: Any, width: int = 104, height: int = 62) -> Any:
         height = max(32, int(height))
     except Exception:
         width, height = 104, 62
-    key = (target, width, height)
-    cached = _PREVIEW_CACHE.get(key)
-    if cached is not None:
-        return cached
-
     app = None
     try:
         from PyQt5.QtWidgets import QApplication
@@ -2303,6 +2588,10 @@ def preview_pixmap(theme_id: Any, width: int = 104, height: int = 62) -> Any:
         app = QApplication.instance()
     except Exception:
         app = None
+    key = (target, width, height, _palette_signature(app))
+    cached = _PREVIEW_CACHE.get(key)
+    if cached is not None:
+        return cached
     try:
         m = _build_mapping(app, target)
     except Exception:
@@ -2433,18 +2722,31 @@ def apply_theme(app: Any, theme_id: Any = None) -> None:
         return
     if getattr(app, "_gatekeeper_applying_theme", False):
         return
-    global _ACTIVE_THEME
+    global _ACTIVE_THEME, _LAST_MAPPING, _LAST_CHROME
     target = _resolve_theme(theme_id)
     _ACTIVE_THEME = target
+    clear_preview_cache()
     try:
         app._gatekeeper_applying_theme = True
         try:
             qss = _build_stylesheet(app, target)
         except Exception:
+            LOG.warning(
+                "theme stylesheet build failed for %s; using fallback stylesheet",
+                target,
+                exc_info=True,
+            )
+            _LAST_MAPPING = None
+            _LAST_CHROME = None
             qss = _FALLBACK_QSS
         try:
             app.setStyleSheet(qss)
         except Exception:
+            LOG.warning(
+                "theme stylesheet apply failed for %s; using fallback stylesheet",
+                target,
+                exc_info=True,
+            )
             try:
                 app.setStyleSheet(_FALLBACK_QSS)
             except Exception:

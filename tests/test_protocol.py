@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 import concurrent.futures
+import contextlib
+import io
 import json
 import os
 import socket
@@ -23,6 +26,7 @@ import grpc
 
 from gatekeeper.daemon_server import (
     AlreadyRunningError,
+    AsyncGatekeeperService,
     GatekeeperServer,
     GatekeeperService,
     SocketSetupError,
@@ -46,6 +50,7 @@ from gatekeeper.proto_bridge import (
     RULE_TYPE_SIMPLE,
     UI_DURATIONS,
     clone,
+    is_valid_go_duration,
     serialize,
     ui_pb2,
     ui_pb2_grpc,
@@ -66,6 +71,7 @@ from tools.mock_daemon import (
     default_client_config,
     make_alert,
     make_connection,
+    run_cli,
 )
 
 
@@ -324,6 +330,52 @@ class GatekeeperTestBase(unittest.TestCase):
 
 
 class ProtocolIntegrationTests(GatekeeperTestBase):
+    def test_pending_group_identity_distinguishes_interpreter_scripts(self):
+        service = GatekeeperService()
+        script_a = make_connection(
+            "/bin/bash",
+            "example.com",
+            args=["/bin/bash", "/home/user/a.sh"],
+        )
+        same_a = make_connection(
+            "/bin/bash",
+            "example.com",
+            args=["/bin/bash", "/home/user/a.sh"],
+        )
+        script_b = make_connection(
+            "/bin/bash",
+            "example.com",
+            args=["/bin/bash", "/home/user/b.sh"],
+        )
+        inline_a = make_connection(
+            "/bin/bash",
+            "example.com",
+            args=["/bin/bash", "-c", "echo a"],
+        )
+        inline_b = make_connection(
+            "/bin/bash",
+            "example.com",
+            args=["/bin/bash", "-c", "echo b"],
+        )
+        firefox = make_connection(
+            "/usr/bin/firefox",
+            "example.com",
+            args=["/usr/bin/firefox", "--new-window"],
+        )
+        self.assertEqual(
+            service._connection_identity(script_a),
+            service._connection_identity(same_a),
+        )
+        self.assertNotEqual(
+            service._connection_identity(script_a),
+            service._connection_identity(script_b),
+        )
+        self.assertNotEqual(
+            service._connection_identity(inline_a),
+            service._connection_identity(inline_b),
+        )
+        self.assertEqual(service._connection_identity(firefox), "/usr/bin/firefox")
+
     def test_subscribe_passthrough_byte_for_byte_and_initial_rules(self):
         server = self.start_server()
         cfg = rich_client_config()
@@ -1380,18 +1432,35 @@ class ProtocolIntegrationTests(GatekeeperTestBase):
         self.assertTrue(result.ok, result.error)
         self.assertEqual(result.resolved_tokens, 2)
         self.assertEqual(result.resolved_groups, 2)
-        self.assertEqual(len(result.rules), 1)
+        # Persistent shared resolutions deliver the persistent rule exactly
+        # once; the other entry gets a distinct one-time rule.
+        self.assertEqual(len(result.rules), 2)
         rule_dns = future_dns.result(timeout=5.0)
         rule_ip = future_ip.result(timeout=5.0)
-        self.assertEqual(serialize(rule_dns), serialize(rule_ip))
-        self.assertEqual(rule_dns.name, result.rule.name)
+        self.assertNotEqual(rule_dns.name, rule_ip.name)
+        self.assertEqual(
+            {rule_dns.duration, rule_ip.duration},
+            {DURATION_ALWAYS, DURATION_ONCE},
+        )
+        persistent = (
+            rule_dns if rule_dns.duration == DURATION_ALWAYS else rule_ip
+        )
+        one_time = rule_dns if persistent is rule_ip else rule_ip
+        self.assertEqual(result.rule.name, persistent.name)
+        self.assertEqual(result.rule.duration, DURATION_ALWAYS)
+        self.assertEqual(
+            {r.name for r in result.rules},
+            {persistent.name, one_time.name},
+        )
         wait_until(
             lambda: daemon.active_ask_count() == 0,
             timeout=5.0,
             label="shared-rule asks finalized",
         )
         after = set(daemon.rules_snapshot())
-        self.assertEqual(after - before, {rule_dns.name})
+        self.assertEqual(after - before, {persistent.name})
+        self.assertNotIn(one_time.name, daemon.rules)
+        self.assertNotIn(persistent.name + "-2", daemon.rules)
 
         # Host scope cannot be built for the literal-IP group: fail atomically
         # without resolving either group or adding/removing rules.
@@ -1429,6 +1498,624 @@ class ProtocolIntegrationTests(GatekeeperTestBase):
             timeout=5.0,
             label="host-scope failure prompts cancelled",
         )
+
+    def test_resolve_pending_grouped_persistent_gives_extras_unique_once_rules(self):
+        server = self.start_server()
+        daemon = self.start_daemon()
+        initial_names = rule_names(server)
+        conn1 = make_connection(
+            "firefox", "example.com", process_id=2111, src_port=41111
+        )
+        conn2 = make_connection(
+            "firefox", "example.com", process_id=2112, src_port=41112
+        )
+        future1 = daemon.send_askrule(conn1)
+        future2 = daemon.send_askrule(conn2)
+        wait_until(
+            lambda: server.service.pending_count() == 2,
+            timeout=5.0,
+            label="two grouped pending asks",
+        )
+        snapshot = server.service.pending_snapshot()
+        self.assertEqual(len({info.group_key for info in snapshot}), 1)
+        tokens = sorted(info.token for info in snapshot)
+
+        result = server.service.resolve_pending(
+            tokens, ACTION_ALLOW, DURATION_ALWAYS, scope=SCOPE_APP
+        )
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(result.resolved_tokens, 2)
+        self.assertEqual(len(result.rules), 2)
+        self.assertEqual(result.rule.duration, DURATION_ALWAYS)
+        by_name = {r.name: r for r in result.rules}
+        self.assertEqual(len(by_name), 2)
+        self.assertEqual(
+            {r.duration for r in by_name.values()},
+            {DURATION_ALWAYS, DURATION_ONCE},
+        )
+        persistent = next(
+            r for r in by_name.values() if r.duration == DURATION_ALWAYS
+        )
+        one_time = next(
+            r for r in by_name.values() if r.duration == DURATION_ONCE
+        )
+
+        received = [
+            future1.result(timeout=5.0),
+            future2.result(timeout=5.0),
+        ]
+        self.assertEqual(
+            {r.name for r in received}, {persistent.name, one_time.name}
+        )
+        self.assertEqual(
+            {r.duration for r in received},
+            {DURATION_ALWAYS, DURATION_ONCE},
+        )
+        wait_until(
+            lambda: daemon.active_ask_count() == 0,
+            timeout=5.0,
+            label="grouped persistent asks finalized",
+        )
+        wait_until(
+            lambda: persistent.name in rule_names(server),
+            timeout=5.0,
+            label="persistent grouped rule cached",
+        )
+        self.assertIn(persistent.name, daemon.rules)
+        self.assertNotIn(one_time.name, daemon.rules)
+        # No hidden setUniqueName()-renamed persistent duplicate.
+        self.assertNotIn(persistent.name + "-2", daemon.rules)
+        self.assertEqual(
+            set(daemon.rules) - initial_names,
+            {persistent.name},
+        )
+        self.assertEqual(server.service._reserved_rule_names, set())
+
+    def test_reserved_names_are_per_entry_and_block_conflicting_changes(self):
+        service = GatekeeperService()
+
+        class Context:
+            def peer(self):
+                return "unix:test-peer"
+
+            def is_active(self):
+                return True
+
+            def add_callback(self, _callback):
+                return True
+
+        conn = make_connection("firefox", "example.com")
+        first = service._ask_register(conn, Context())
+        second = service._ask_register(conn, Context())
+        self.assertIsNotNone(first)
+        self.assertIsNotNone(second)
+        token1, entry1, peer1, connection1, group_key1 = first
+        token2, entry2, peer2, connection2, group_key2 = second
+        resolved = service.resolve_pending(
+            [token1, token2], ACTION_ALLOW, DURATION_ONCE, scope=SCOPE_APP
+        )
+        self.assertTrue(resolved.ok, resolved.error)
+        shared_name = resolved.rule.name
+        # Shared once rule is reserved once per entry carrying it.
+        self.assertIn((peer1, shared_name), service._reserved_rule_names)
+        service._record_missed_cancelled(
+            entry1, token1, peer1, connection1, group_key1, shared_name
+        )
+        self.assertIn((peer1, shared_name), service._reserved_rule_names)
+        self.assertEqual(len(service.get_missed()), 1)
+        service._record_missed_cancelled(
+            entry1, token1, peer1, connection1, group_key1, shared_name
+        )
+        self.assertEqual(len(service.get_missed()), 1)
+        service._record_missed_cancelled(
+            entry2, token2, peer2, connection2, group_key2, shared_name
+        )
+        self.assertNotIn((peer1, shared_name), service._reserved_rule_names)
+        self.assertEqual(len(service.get_missed()), 2)
+
+    def test_reserved_pending_name_blocks_add_and_restore_until_released(self):
+        server = self.start_server()
+        daemon = self.start_daemon()
+        peer_name = server.service.primary_peer()
+        self.assertTrue(peer_name)
+
+        class Context:
+            def peer(self):
+                return peer_name
+
+            def is_active(self):
+                return True
+
+            def add_callback(self, _callback):
+                return True
+
+        conn = make_connection("firefox", "example.com")
+        registered = server.service._ask_register(conn, Context())
+        self.assertIsNotNone(registered)
+        token, entry, peer, connection, group_key = registered
+        resolved = server.service.resolve_pending(
+            [token], ACTION_ALLOW, DURATION_ALWAYS, scope=SCOPE_APP
+        )
+        self.assertTrue(resolved.ok, resolved.error)
+        reserved_name = resolved.rule.name
+        self.assertIn((peer_name, reserved_name), server.service._reserved_rule_names)
+        start = len(daemon.received_notifications)
+        add_result = server.service.add_rule(clone(resolved.rule))
+        self.assertFalse(add_result.ok)
+        self.assertIn("reserved", (add_result.error or "").lower())
+        restore_result = server.service.restore_rule(clone(resolved.rule))
+        self.assertFalse(restore_result.ok)
+        self.assertIn("reserved", (restore_result.error or "").lower())
+        self.assertEqual(len(daemon.received_notifications), start)
+        server.service._record_missed_cancelled(
+            entry, token, peer, connection, group_key, reserved_name
+        )
+        self.assertNotIn(
+            (peer_name, reserved_name), server.service._reserved_rule_names
+        )
+        # Once released, the same rule name can be added normally.
+        added = server.service.add_rule(clone(resolved.rule))
+        self.assertTrue(added.ok, added.error)
+        self.assertIn(reserved_name, daemon.rules)
+
+    def test_inflight_rule_add_reserves_name_against_pending_decisions(self):
+        server = self.start_server()
+        daemon = self.start_daemon()
+        conn = make_connection("firefox", "example.com")
+        existing = sorted(rule_names(server))
+        rule = build_rule(
+            conn,
+            ACTION_ALLOW,
+            DURATION_ALWAYS,
+            scope=SCOPE_APP,
+            existing_names=existing,
+            created=1700001234,
+        )
+        daemon.set_auto_reply(False)
+        start = len(daemon.received_notifications)
+        add_future = call_in_thread(lambda: server.service.add_rule(rule))
+        notif = daemon.wait_for_notification(
+            lambda n: n.type == ui_pb2.CHANGE_RULE
+            and any(r.name == rule.name for r in n.rules),
+            timeout=5.0,
+            start=start,
+        )
+        # While the add is in flight its name is reserved, so a pending
+        # decision for the same app must generate a different rule name.
+        ask_conn = make_connection("firefox", "example.org", process_id=2444)
+        ask_future = daemon.send_askrule(ask_conn)
+        wait_until(
+            lambda: server.service.pending_count() == 1,
+            timeout=5.0,
+            label="pending ask while add in flight",
+        )
+        token = server.service.pending_snapshot()[0].token
+        resolved = server.service.resolve_pending(
+            [token], ACTION_ALLOW, DURATION_ALWAYS, scope=SCOPE_APP
+        )
+        self.assertTrue(resolved.ok, resolved.error)
+        self.assertNotEqual(resolved.rule.name, rule.name)
+        self.assertEqual(resolved.rule.name, rule.name + "-1")
+        ask_result = ask_future.result(timeout=5.0)
+        self.assertEqual(ask_result.name, resolved.rule.name)
+
+        daemon.reply(notif.id, ui_pb2.OK)
+        add_result = add_future.result(timeout=5.0)
+        self.assertTrue(add_result.ok, add_result.error)
+        daemon.set_auto_reply(True)
+        wait_until(
+            lambda: daemon.active_ask_count() == 0,
+            timeout=5.0,
+            label="inflight add ask callback complete",
+        )
+        self.assertIn(rule.name, daemon.rules)
+        self.assertIn(resolved.rule.name, daemon.rules)
+        self.assertEqual(serialize(daemon.rules[rule.name]), serialize(rule))
+        self.assertEqual(
+            serialize(daemon.rules[resolved.rule.name]), serialize(resolved.rule)
+        )
+
+    def test_mock_daemon_set_unique_name_does_not_overwrite_existing_rules(self):
+        daemon = MockDaemon(socket_uri="unix:///tmp/gatekeeper-unused-mock.sock")
+        rule = make_basic_rule("duplicate-rule", ACTION_ALLOW, DURATION_ALWAYS)
+        with daemon._cond:
+            first = daemon._persist_ask_rule_locked(rule)
+            second = daemon._persist_ask_rule_locked(rule)
+            third = daemon._persist_ask_rule_locked(rule)
+        self.assertEqual(first.name, "duplicate-rule")
+        self.assertEqual(second.name, "duplicate-rule-2")
+        self.assertEqual(third.name, "duplicate-rule-3")
+        self.assertEqual(
+            set(daemon.rules),
+            {"allow-firefox", "deny-krunner", "duplicate-rule", "duplicate-rule-2", "duplicate-rule-3"},
+        )
+        self.assertEqual(
+            serialize(daemon.rules["duplicate-rule"]), serialize(rule)
+        )
+        self.assertEqual(daemon.rules["duplicate-rule-2"].name, "duplicate-rule-2")
+
+    def test_resolve_pending_rejects_str_bytes_containers_and_overflow(self):
+        service = GatekeeperService()
+        for bad in ("12", b"12", bytearray(b"12"), [float("inf")], [float("-inf")]):
+            with self.subTest(kind="resolve_pending", bad=bad):
+                result = service.resolve_pending(
+                    bad,
+                    ACTION_ALLOW,
+                    DURATION_ONCE,
+                    scope=SCOPE_APP,
+                    ignore_stale=True,
+                )
+                self.assertFalse(result.ok)
+                self.assertIn("Invalid pending token", result.error or "")
+        for bad in (
+            "12",
+            b"12",
+            bytearray(b"12"),
+            ["12"],
+            [b"12"],
+            [[float("inf")]],
+        ):
+            with self.subTest(kind="resolve_pending_groups", bad=bad):
+                result = service.resolve_pending_groups(
+                    bad,
+                    ACTION_ALLOW,
+                    DURATION_ONCE,
+                    scope=SCOPE_APP,
+                    ignore_stale=True,
+                )
+                self.assertFalse(result.ok)
+                self.assertIn("Invalid pending", result.error or "")
+
+    def test_resolve_pending_refuses_after_shutdown_started(self):
+        service = GatekeeperService()
+
+        class Context:
+            def peer(self):
+                return "unix:test-peer"
+
+            def is_active(self):
+                return True
+
+            def add_callback(self, _callback):
+                return True
+
+        conn = make_connection("firefox", "example.com")
+        token, _entry, *_rest = service._ask_register(conn, Context())
+        service._shutting_down = True
+        result = service.resolve_pending(
+            [token], ACTION_ALLOW, DURATION_ALWAYS, scope=SCOPE_APP
+        )
+        self.assertFalse(result.ok)
+        self.assertIn("shutting down", (result.error or "").lower())
+        self.assertEqual(service.pending_count(), 1)
+        self.assertEqual(service._reserved_rule_names, set())
+
+    def test_askrule_context_done_flag_cancels_decided_sync_rpc(self):
+        service = GatekeeperService()
+
+        class SyncContext:
+            def __init__(self):
+                self.peer_name = "unix:test-peer"
+                self.callback = None
+
+            def peer(self):
+                return self.peer_name
+
+            def is_active(self):
+                return True
+
+            def add_callback(self, callback):
+                self.callback = callback
+                return True
+
+        conn = make_connection("firefox", "example.com")
+        ctx = SyncContext()
+        future = call_in_thread(lambda: service.AskRule(conn, ctx))
+        wait_until(
+            lambda: service.pending_count() == 1,
+            timeout=5.0,
+            label="sync ask pending",
+        )
+        token = service.pending_snapshot()[0].token
+        resolved = service.resolve_pending(
+            [token], ACTION_ALLOW, DURATION_ALWAYS, scope=SCOPE_APP
+        )
+        self.assertTrue(resolved.ok, resolved.error)
+        self.assertIsNotNone(ctx.callback)
+        # Simulate grpc reporting completion/cancellation while is_active()
+        # has not yet observed it.
+        ctx.callback()
+        self.assertIsNone(future.result(timeout=5.0))
+        self.assertNotIn(
+            ("unix:test-peer", resolved.rule.name),
+            service._reserved_rule_names,
+        )
+        missed = service.get_missed()
+        self.assertEqual(len(missed), 1)
+        self.assertEqual(missed[0].token, token)
+        self.assertEqual(missed[0].reason, "cancelled")
+
+    def test_askrule_context_done_callback_guards_async_rpc(self):
+        async def scenario():
+            service = AsyncGatekeeperService()
+
+            class AsyncContext:
+                def __init__(self):
+                    self.callback = None
+
+                def peer(self):
+                    return "unix:test-peer"
+
+                def cancelled(self):
+                    return False
+
+                def done(self):
+                    return False
+
+                def add_done_callback(self, callback):
+                    self.callback = callback
+
+            conn = make_connection("firefox", "example.com")
+            ctx = AsyncContext()
+            task = asyncio.create_task(service.AskRule(conn, ctx))
+            for _ in range(500):
+                if service.pending_count() == 1:
+                    break
+                await asyncio.sleep(0)
+            self.assertEqual(service.pending_count(), 1)
+            token = service.pending_snapshot()[0].token
+            resolved = service.resolve_pending(
+                [token], ACTION_ALLOW, DURATION_ALWAYS, scope=SCOPE_APP
+            )
+            self.assertTrue(resolved.ok, resolved.error)
+            self.assertIsNotNone(ctx.callback)
+            ctx.callback(ctx)
+            result = await task
+            return service, resolved, result, token
+
+        service, resolved, result, token = asyncio.run(scenario())
+        self.assertIsNone(result)
+        self.assertNotIn(
+            ("unix:test-peer", resolved.rule.name),
+            service._reserved_rule_names,
+        )
+        missed = service.get_missed()
+        self.assertEqual(len(missed), 1)
+        self.assertEqual(missed[0].token, token)
+        self.assertEqual(missed[0].reason, "cancelled")
+
+    def test_askrule_sync_early_cancel_after_resolve_releases_reservation(self):
+        for callback_return, make_inactive in ((False, False), (True, True)):
+            with self.subTest(
+                callback_return=callback_return,
+                make_inactive=make_inactive,
+            ):
+                service = GatekeeperService()
+
+                class EarlyResolveContext:
+                    def __init__(self):
+                        self.active = True
+                        self.resolved = None
+
+                    def peer(self):
+                        return "unix:test-peer"
+
+                    def is_active(self):
+                        return self.active
+
+                    def add_callback(self, _callback):
+                        token = service.pending_snapshot()[0].token
+                        self.resolved = service.resolve_pending(
+                            [token],
+                            ACTION_ALLOW,
+                            DURATION_ALWAYS,
+                            scope=SCOPE_APP,
+                        )
+                        if make_inactive:
+                            self.active = False
+                        return callback_return
+
+                conn = make_connection("firefox", "example.com")
+                ctx = EarlyResolveContext()
+                result = service.AskRule(conn, ctx)
+                self.assertIsNone(result)
+                self.assertTrue(ctx.resolved.ok, ctx.resolved.error)
+                rule_name = ctx.resolved.rule.name
+                self.assertNotIn(
+                    ("unix:test-peer", rule_name),
+                    service._reserved_rule_names,
+                )
+                self.assertEqual(service._reserved_rule_names, set())
+                self.assertEqual(service.pending_count(), 0)
+                missed = service.get_missed()
+                self.assertEqual(len(missed), 1)
+                self.assertEqual(missed[0].token, ctx.resolved.resolved_token_ids[0])
+                self.assertEqual(missed[0].reason, "cancelled")
+
+    def test_askrule_async_early_cancel_after_resolve_releases_reservation(self):
+        async def scenario():
+            service = AsyncGatekeeperService()
+
+            class EarlyResolveAsyncContext:
+                def __init__(self):
+                    self.active = True
+                    self.resolved = None
+
+                def peer(self):
+                    return "unix:test-peer"
+
+                def is_active(self):
+                    return self.active
+
+                def add_done_callback(self, _callback):
+                    token = service.pending_snapshot()[0].token
+                    self.resolved = service.resolve_pending(
+                        [token],
+                        ACTION_ALLOW,
+                        DURATION_ALWAYS,
+                        scope=SCOPE_APP,
+                    )
+                    self.active = False
+
+            conn = make_connection("firefox", "example.com")
+            ctx = EarlyResolveAsyncContext()
+            result = await service.AskRule(conn, ctx)
+            return service, ctx, result
+
+        service, ctx, result = asyncio.run(scenario())
+        self.assertIsNone(result)
+        self.assertTrue(ctx.resolved.ok, ctx.resolved.error)
+        token = ctx.resolved.resolved_token_ids[0]
+        self.assertNotIn(
+            ("unix:test-peer", ctx.resolved.rule.name),
+            service._reserved_rule_names,
+        )
+        self.assertEqual(service._reserved_rule_names, set())
+        self.assertEqual(service.pending_count(), 0)
+        missed = service.get_missed()
+        self.assertEqual(len(missed), 1)
+        self.assertEqual(missed[0].token, token)
+        self.assertEqual(missed[0].reason, "cancelled")
+
+    def test_ping_payload_only_emits_stats_when_field_present(self):
+        server = self.start_server()
+        daemon = self.start_daemon()
+        mark = self.events.mark()
+        daemon.ping(123)
+        payload = self.events.wait_for(
+            lambda n, p: n == "ping" and p.get("id") == 123,
+            timeout=3.0,
+            since=mark,
+        )
+        self.assertNotIn("stats", payload)
+        self.assertNotIn("daemon_version", payload)
+
+        mark = self.events.mark()
+        request = ui_pb2.PingRequest(
+            id=124, stats=ui_pb2.Statistics(daemon_version="1.6.10")
+        )
+        reply = daemon._require_stub().Ping(request, timeout=5.0)
+        self.assertEqual(reply.id, 124)
+        payload = self.events.wait_for(
+            lambda n, p: n == "ping" and p.get("id") == 124,
+            timeout=3.0,
+            since=mark,
+        )
+        self.assertIn("stats", payload)
+        self.assertEqual(payload["daemon_version"], "1.6.10")
+
+    def test_restore_rule_accepts_go_style_durations_but_new_decisions_reject(self):
+        server = self.start_server()
+        daemon = self.start_daemon()
+        conn = make_connection("firefox", "example.com")
+        for duration in (
+            "10m",
+            "2h",
+            "1h30m",
+            "2562047h47m16.854775807s",
+        ):
+            with self.subTest(duration=duration):
+                rule = build_rule(
+                    conn,
+                    ACTION_ALLOW,
+                    DURATION_ALWAYS,
+                    scope=SCOPE_APP,
+                    existing_names=sorted(rule_names(server)),
+                    created=1700002000,
+                )
+                rule.duration = duration
+                rule.description = f"Temporary rule {duration}"
+                start = len(daemon.received_notifications)
+                add_result = server.service.add_rule(rule)
+                self.assertFalse(add_result.ok)
+                self.assertIn("Unsupported duration", add_result.error or "")
+                edit_result = server.service.edit_rule(rule)
+                self.assertFalse(edit_result.ok)
+                self.assertIn("Unsupported duration", edit_result.error or "")
+                self.assertEqual(len(daemon.received_notifications), start)
+                restore = server.service.restore_rule(rule)
+                self.assertTrue(restore.ok, restore.error)
+                self.assertEqual(restore.rule.duration, duration)
+                self.assertEqual(serialize(find_rule(server, rule.name)), serialize(rule))
+                self.assertEqual(serialize(daemon.rules[rule.name]), serialize(rule))
+        for bad_duration in (
+            "10x",
+            "5mfoo",
+            "-5m",
+            "5",
+            "",
+            "999999999999999999999999h",
+            "2562047h47m16.854775808s",
+        ):
+            with self.subTest(bad_duration=bad_duration):
+                rule = build_rule(
+                    conn,
+                    ACTION_ALLOW,
+                    DURATION_ALWAYS,
+                    scope=SCOPE_APP,
+                    existing_names=sorted(rule_names(server)),
+                    created=1700002001,
+                )
+                rule.duration = bad_duration
+                start = len(daemon.received_notifications)
+                restore = server.service.restore_rule(rule)
+                self.assertFalse(restore.ok)
+                self.assertIn("Unsupported duration", restore.error or "")
+                self.assertEqual(len(daemon.received_notifications), start)
+
+    def test_go_duration_int64_nanosecond_bounds(self):
+        for valid in (
+            "0",
+            "1ns",
+            "0.5ns",
+            "1.5h",
+            "9223372036854775807ns",
+            "2562047h47m16.854775807s",
+        ):
+            with self.subTest(valid=valid):
+                self.assertTrue(is_valid_go_duration(valid))
+        for bad in (
+            "9223372036854775808ns",
+            "2562047h47m16.854775808s",
+            "999999999999999999999999h",
+            "2562048h",
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(is_valid_go_duration(bad))
+
+    def test_mock_daemon_cli_refuses_real_socket_and_invalid_intervals(self):
+        for args in (
+            ["--socket", "unix:///tmp/osui.sock"],
+            ["--socket", "unix:/tmp/osui.sock"],
+            ["--socket", "unix:///tmp/../tmp/osui.sock"],
+            ["--socket", "unix:///tmp/osui.sock%00junk"],
+            ["--socket", "unix:/tmp/osui.sock%00junk"],
+            ["--socket", "unix:///tmp/osui.sock%2500junk"],
+            ["--socket", "unix:///tmp/osui.sock%0A"],
+            ["--socket", "unix:///tmp/osui%FF.sock"],
+        ):
+            with self.subTest(args=args):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    rc = run_cli(args)
+                self.assertEqual(rc, 2)
+                self.assertIn("refusing", stderr.getvalue().lower())
+        for flag, value in (
+            ("--ping-every", "nan"),
+            ("--ping-every", "-1"),
+            ("--ping-every", "inf"),
+            ("--ask-every", "nan"),
+            ("--ask-every", "-0.5"),
+            ("--ask-every", "Infinity"),
+        ):
+            with self.subTest(flag=flag, value=value):
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    rc = run_cli(
+                        ["--socket", self.socket_uri, flag, value]
+                    )
+                self.assertEqual(rc, 2)
+                self.assertIn("finite", stderr.getvalue().lower())
 
     def test_resolve_pending_rejects_malformed_tokens_and_duplicate_groups(self):
         service = GatekeeperService()
@@ -1508,7 +2195,7 @@ class ProtocolIntegrationTests(GatekeeperTestBase):
         )
         self.assertTrue(resolved.ok, resolved.error)
         rule_name = resolved.rule.name
-        self.assertIn(rule_name, service._reserved_rule_names)
+        self.assertIn((peer, rule_name), service._reserved_rule_names)
         # Simulate the async AskRule cancellation path firing after
         # resolve_pending set the decision but before _ask_finalize ran.
         service._record_missed_cancelled(
@@ -1517,7 +2204,7 @@ class ProtocolIntegrationTests(GatekeeperTestBase):
         service._record_missed_cancelled(
             entry, token, peer, connection, group_key, rule_name
         )
-        self.assertNotIn(rule_name, service._reserved_rule_names)
+        self.assertNotIn((peer, rule_name), service._reserved_rule_names)
         missed = service.get_missed()
         self.assertEqual(len(missed), 1)
         self.assertEqual(missed[0].token, token)
