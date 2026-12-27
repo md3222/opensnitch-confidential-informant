@@ -347,8 +347,9 @@ def _view_app_label(view: ConnectionView, mask: bool) -> str:
     )
 
 
-def _blocked_scope_message(controller, view: ConnectionView, scope: str) -> str:
-    mask = bool(getattr(controller, "mask", False))
+def _blocked_scope_message(controller, view: ConnectionView, scope: str, mask: bool | None = None) -> str:
+    if mask is None:
+        mask = bool(getattr(controller, "mask", False))
     app_name = _view_app_label(view, mask)
     if scope == SCOPE_APP:
         return f"Blocked {app_name} from using the internet"
@@ -519,7 +520,7 @@ def block_connection_view(controller, view: ConnectionView, scope: str, toast, o
                 pass
         return True
 
-    def done(res):
+    def done(res, _mask_at_decision=bool(getattr(controller, "mask", False))):
         if on_changed:
             try:
                 on_changed()
@@ -559,7 +560,7 @@ def block_connection_view(controller, view: ConnectionView, scope: str, toast, o
 
                 _delete_rules_sequentially(controller, persistent_names, finished)
 
-        msg = _blocked_scope_message(controller, view, effective_scope)
+        msg = _blocked_scope_message(controller, view, effective_scope, _mask_at_decision)
         if not persistent_names and _all_result_rules(res):
             msg += " once"
         _toast_message(toast, msg, undo, 10000)
@@ -2006,7 +2007,7 @@ class ActivityPage(QtWidgets.QWidget):
             dst_port=view.remote_port or 0,
             protocol=view.proto or "",
         )
-        def done(res):
+        def done(res, _mask_at_decision=bool(getattr(self.controller, "mask", False))):
             finish_busy()
             self._inspector_sig = None
             self._rebuild_connections(force_inspector=True)
@@ -2019,7 +2020,7 @@ class ActivityPage(QtWidgets.QWidget):
                 )
                 return
             rule = res.rule
-            mask = bool(getattr(self.controller, "mask", False))
+            mask = _mask_at_decision
             app_name = _view_app_label(view, mask)
             if action == "deny":
                 if scope == SCOPE_APP:
@@ -3507,7 +3508,7 @@ class AppsPage(QtWidgets.QWidget):
                 else (SCOPE_HOST if conn_like.dst_host else SCOPE_APP)
             )
 
-            def done(res):
+            def done(res, _mask_at_decision=bool(getattr(self.controller, "mask", False))):
                 self._rebuild()
                 if not res.ok:
                     _toast_message(
@@ -3517,7 +3518,7 @@ class AppsPage(QtWidgets.QWidget):
                         7000,
                     )
                     return
-                mask_now = bool(getattr(self.controller, "mask", False))
+                mask_now = _mask_at_decision
                 app_name = _view_app_label(view, mask_now)
                 dest_text = display_destination(view, mask_now)
                 names = [
@@ -3573,7 +3574,7 @@ class AppsPage(QtWidgets.QWidget):
             self._rebuild()
             return
 
-        def done_delete(res):
+        def done_delete(res, _mask_at_decision=bool(getattr(self.controller, "mask", False))):
             self._rebuild()
             if not res.ok:
                 _toast_message(
@@ -3584,7 +3585,7 @@ class AppsPage(QtWidgets.QWidget):
                 )
                 return
             rule_copy = clone(rule)
-            mask_now = bool(getattr(self.controller, "mask", False))
+            mask_now = _mask_at_decision
             app_name = _view_app_label(view, mask_now)
             dest_text = display_destination(view, mask_now)
 
@@ -3673,7 +3674,7 @@ class AppsPage(QtWidgets.QWidget):
             card.set_busy(True)
         previous_rules = [clone(r) for r in self.controller._app_only_rules(identifier)]
 
-        def done(res):
+        def done(res, _mask_at_decision=bool(getattr(self.controller, "mask", False))):
             self._busy_apps.discard(identifier)
             self._rebuild()
             if not res.ok:
@@ -3689,7 +3690,7 @@ class AppsPage(QtWidgets.QWidget):
             result_previous = getattr(res, "previous_rules", None)
             if result_previous is not None:
                 previous_rules = [clone(r) for r in result_previous]
-            mask_now = bool(getattr(self.controller, "mask", False))
+            mask_now = _mask_at_decision
             app_label = masked_app_label(
                 raw_app_name, "", identifier, mask_now
             )

@@ -504,7 +504,7 @@ class AsyncMaskToastTests(_GuiTestBase):
         toasts = []
 
         class FakeController:
-            mask = False
+            mask = True  # mask ON at decision time
 
             def pending_group_tokens_for_view(self, _view):
                 return []
@@ -524,7 +524,7 @@ class AsyncMaskToastTests(_GuiTestBase):
                 lambda text, undo=None, duration=1000: toasts.append((text, undo)),
             )
         )
-        ctrl.mask = True
+        ctrl.mask = False  # toggle OFF during async — decision-time mask should win
         ctrl.callback(SimpleNamespace(ok=True, rule=SimpleNamespace(name="r1", duration=DURATION_ALWAYS)))
         text, undo = toasts[-1]
         self.assertIn("Hidden destination", text)
@@ -546,9 +546,10 @@ class AsyncMaskToastTests(_GuiTestBase):
             page = self.window.apps_page
             check = QtWidgets.QCheckBox()
             page.toast = lambda text, undo=None, duration=1000: toasts.append((text, undo))
+            self.window.controller.set_mask(True)  # mask ON at decision time
             page._on_connection_block_toggled(view, True, check)
             self.assertIn("callback", captured)
-            self.window.controller.set_mask(True)
+            self.window.controller.set_mask(False)  # toggle OFF during async — decision-time mask should win
             _pump(self.app, 80)
             captured["callback"](
                 SimpleNamespace(
