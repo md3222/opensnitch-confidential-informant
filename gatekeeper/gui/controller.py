@@ -19,6 +19,8 @@ from PyQt5.QtCore import QObject, QSettings, QTimer, pyqtSignal
 
 from .. import agent_signal
 from .. import autopolicy
+from ..appident import any_version_pattern, newest_version_path
+from ..blocklog import BlockLog
 from .. import netcommon
 from ..netcommon import strip_ip_zone
 from ..proto_bridge import (
@@ -215,6 +217,7 @@ class GatekeeperController(QObject):
     alert_received = pyqtSignal(object, str)
     pending_confirmed = pyqtSignal(object)
     auto_state_changed = pyqtSignal(object)
+    block_history_changed = pyqtSignal()
 
     def __init__(
         self,
@@ -262,6 +265,7 @@ class GatekeeperController(QObject):
         self._status = self.service.primary_status()
         self._snapshot: Snapshot | None = None
         self._daemon_version = ""
+        self._block_log = BlockLog()
         self._mask = _strict_bool_setting(
             self.settings.value("privacy/mask", False), False
         )
@@ -525,6 +529,7 @@ class GatekeeperController(QObject):
                 if self._agent_signal_enabled:
                     self._agent_sync_and_write()
                 self._schedule_pending_refresh()
+                self._record_blocked_timeouts()
             elif name == "pending_confirmed":
                 if isinstance(payload, dict):
                     self._handle_pending_confirmed(payload)
@@ -534,6 +539,7 @@ class GatekeeperController(QObject):
                     if version and version != self._daemon_version:
                         self._daemon_version = version
                         self._refresh_status()
+                    self._record_blocked_stats(payload)
             elif name == "alert":
                 if isinstance(payload, dict):
                     alert = payload.get("alert")
@@ -542,6 +548,32 @@ class GatekeeperController(QObject):
                     self.alert_received.emit(payload, kind)
         except Exception:
             LOG.exception("error handling core event %s", name)
+
+    # -- block history -----------------------------------------------------
+
+    def block_history(self) -> list:
+        return self._block_log.entries()
+
+    def clear_block_history(self) -> None:
+        self._block_log.clear()
+        self.block_history_changed.emit()
+
+    def _default_blocks(self) -> bool:
+        return self.unanswered_outcome == "blocked"
+
+    def _record_blocked_stats(self, payload: dict) -> None:
+        stats = payload.get("stats")
+        if stats is None:
+            return
+        peer = str(payload.get("peer", "") or "")
+        if self._block_log.add_stats(peer, stats, self._default_blocks()):
+            self.block_history_changed.emit()
+
+    def _record_blocked_timeouts(self) -> None:
+        if self._block_log.add_missed(
+            self.service.get_missed(), self._default_blocks()
+        ):
+            self.block_history_changed.emit()
 
     @staticmethod
     def _rule_is_allow_once(rule) -> bool:
@@ -2538,12 +2570,14 @@ class GatekeeperController(QObject):
         ident = (app_identifier or "").strip()
         if not ident:
             return []
+        # Every version of a versioned app is one app here.
+        ident = any_version_pattern(ident) or ident
         out = []
         for rule in rules:
             if not is_app_wide_rule(rule):
                 continue
             rule_app = app_identifier_for_rule(rule)
-            if rule_app == ident:
+            if (any_version_pattern(rule_app) or rule_app) == ident:
                 out.append(rule)
         return out
 
@@ -2558,6 +2592,9 @@ class GatekeeperController(QObject):
     @staticmethod
     def _app_match_fields(app_identifier: str) -> dict:
         ident = (app_identifier or "").strip()
+        pattern = any_version_pattern(ident)
+        if pattern and pattern == ident:
+            ident = newest_version_path(pattern)
         return {
             "process_path": ident,
             "process_command": ident,
@@ -2611,7 +2648,13 @@ class GatekeeperController(QObject):
                     result.previous_rules = previous_rules
                     return result
                 action = ACTION_ALLOW if state == "allowed" else "deny"
-                target = self._canonical_app_rule(app_rules)
+                pattern = any_version_pattern(app_identifier)
+                # Never turn a one-version permission into the lasting one.
+                target = self._canonical_app_rule(
+                    [r for r in app_rules if app_identifier_for_rule(r) == pattern]
+                    if pattern
+                    else app_rules
+                )
                 if target is not None:
                     previous = clone(target)
                     updated = clone(target)
@@ -2651,7 +2694,7 @@ class GatekeeperController(QObject):
                     result.previous_rules = previous_rules
                     return result
                 pseudo = SimpleNamespace(
-                    process_path=app_identifier,
+                    process_path=pattern or app_identifier,
                     process_args=[],
                     process_id=0,
                     dst_host="",
@@ -2669,6 +2712,21 @@ class GatekeeperController(QObject):
                 )
                 res = self.service.add_rule(rule)
                 if res.ok:
+                    # Only a versioned app can have other rules at this point.
+                    disabled = []
+                    for other in app_rules:
+                        if not other.enabled or (
+                            (other.action == ACTION_ALLOW)
+                            == (action == ACTION_ALLOW)
+                        ):
+                            continue
+                        toggle = self.service.toggle_rule(other, False)
+                        if not toggle.ok:
+                            for done in disabled:
+                                self.service.restore_rule(done)
+                            self.service.delete_rule(rule.name)
+                            return toggle
+                        disabled.append(clone(other))
                     res.previous_rule = None
                     try:
                         res.previous_rules = previous_rules

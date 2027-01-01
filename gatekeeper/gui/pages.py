@@ -18,7 +18,7 @@ from ..proto_bridge import (
     clone,
     serialize,
 )
-from ..appident import app_identity_key
+from ..appident import any_version_pattern, app_identity_key
 from ..services import (
     LINUX_SERVICES,
     MAJOR_SERVICES,
@@ -40,7 +40,8 @@ from ..rules import (
     rule_sentence,
 )
 from . import icons, theme
-from .appinfo import app_info
+from ..blocklog import REASON_NO_ANSWER, REASON_NOT_ASKED, REASON_RULE
+from .appinfo import app_icon, app_info
 from .controller import PendingGroup
 from .netwatch_model import (
     ConnectionView,
@@ -60,7 +61,7 @@ from .widgets import (
     InspectorDrawer,
     NetworkDetailDrawer,
     NetworkRow,
-    PendingBanner,
+    EventRow,
     PendingCard,
     PendingDecisionDialog,
     PermissionRow,
@@ -663,7 +664,14 @@ def show_connection_context_menu(parent, controller, view: ConnectionView, mask:
 # ---------------------------------------------------------------------------
 
 
+# After one prompt is answered or expires, the next one ignores answers for this
+# long, so a double-click cannot decide it by accident.
+PROMPT_HOLD_MS = 600
+
+
 class ActivityPage(QtWidgets.QWidget):
+    show_permission_requested = pyqtSignal(str)
+    allow_app_requested = pyqtSignal(str)
     restart_protection_requested = pyqtSignal()
     protection_details_requested = pyqtSignal()
 
@@ -678,7 +686,12 @@ class ActivityPage(QtWidgets.QWidget):
         self._selected_view = None
         self._inspector_sig = None
         self._parked_keys: set = set()
+        # Holds the one prompt on screen (empty when nothing is waiting).
         self._pending_cards: list[PendingCard] = []
+        self._current_prompt_key = None
+        self._prompt_gone_at = float("-inf")
+        self._skipping = False
+        self._event_list_sig = None
         self._confirmed_shown: dict[str, float] = {}
         self._recent_persistent_confirmations: dict = {}
         self._tree_overrides: dict[str, bool] = {}
@@ -704,6 +717,8 @@ class ActivityPage(QtWidgets.QWidget):
         self.controller.status_changed.connect(self._on_status_changed)
         if hasattr(self.controller, "auto_state_changed"):
             self.controller.auto_state_changed.connect(self._on_auto_state_changed)
+        if hasattr(self.controller, "block_history_changed"):
+            self.controller.block_history_changed.connect(self._rebuild_connections)
         self._timer = QtCore.QTimer(self)
         self._timer.setInterval(1000)
         self._timer.timeout.connect(self._tick)
@@ -738,11 +753,6 @@ class ActivityPage(QtWidgets.QWidget):
         content.setSpacing(10)
         left = QtWidgets.QVBoxLayout()
         left.setSpacing(6)
-
-        self.pending_banner = PendingBanner()
-        self.pending_banner.setVisible(False)
-        self.pending_banner.clicked.connect(lambda: self.open_decision_dialog())
-        left.addWidget(self.pending_banner)
 
         self.pending_scroll = QtWidgets.QScrollArea()
         self.pending_scroll.setWidgetResizable(True)
@@ -792,6 +802,7 @@ class ActivityPage(QtWidgets.QWidget):
             ("waiting", "Waiting for you"),
             ("allowed", "Allowed"),
             ("blocked", "Blocked"),
+            ("history", "What got blocked"),
         ):
             btn = QtWidgets.QPushButton(label)
             btn.setObjectName("FilterChip")
@@ -802,6 +813,18 @@ class ActivityPage(QtWidgets.QWidget):
             btn.clicked.connect(lambda _checked=False, k=key: self._set_filter(k))
             filter_row.addWidget(btn)
             self._filter_buttons[key] = btn
+        self._filter_buttons["history"].setToolTip(
+            "Connections OpenSnitch blocked since Gatekeeper started. "
+            "Kept in memory only."
+        )
+        self.clear_history_btn = QtWidgets.QPushButton("Clear list")
+        self.clear_history_btn.setObjectName("GhostButton")
+        self.clear_history_btn.setAutoDefault(False)
+        self.clear_history_btn.setVisible(False)
+        self.clear_history_btn.clicked.connect(
+            lambda: self.controller.clear_block_history()
+        )
+        filter_row.addWidget(self.clear_history_btn)
         self.expand_all_btn = QtWidgets.QPushButton("Expand all")
         self.expand_all_btn.setObjectName("GhostButton")
         self.expand_all_btn.setAutoDefault(False)
@@ -825,6 +848,20 @@ class ActivityPage(QtWidgets.QWidget):
         self.conn_layout.addStretch(1)
         self.conn_scroll.setWidget(self.conn_holder)
         left.addWidget(self.conn_scroll, 1)
+
+        # Replaces the connection list for "Waiting for you" and "What got
+        # blocked": both can contain things that have no live connection.
+        self.event_scroll = QtWidgets.QScrollArea()
+        self.event_scroll.setWidgetResizable(True)
+        self.event_scroll.setFrameShape(QtWidgets.QFrame.NoFrame)
+        self.event_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.event_holder = QtWidgets.QWidget()
+        self.event_layout = QtWidgets.QVBoxLayout(self.event_holder)
+        self.event_layout.setContentsMargins(0, 0, 0, 0)
+        self.event_layout.setSpacing(2)
+        self.event_scroll.setWidget(self.event_holder)
+        self.event_scroll.setVisible(False)
+        left.addWidget(self.event_scroll, 1)
 
         content.addLayout(left, 1)
         self.inspector = InspectorDrawer(self.controller)
@@ -1090,19 +1127,7 @@ class ActivityPage(QtWidgets.QWidget):
 
     def _rebuild_pending(self) -> None:
         groups = self.controller.pending_groups()
-        total_frozen = sum(g.count for g in groups)
-        visible_groups = [g for g in groups if _match_search(self._pending_haystack(g), self._search)]
-        if groups:
-            self.pending_banner.setVisible(True)
-            unique_apps = len(
-                {
-                    (g.representative.process_path or "hidden")
-                    for g in groups
-                }
-            )
-            self.pending_banner.set_summary(len(groups), max(1, unique_apps), total_frozen)
-        else:
-            self.pending_banner.setVisible(False)
+        matching = [g for g in groups if _match_search(self._pending_haystack(g), self._search)]
         if not groups and not self._pending_cards and self.pending_layout.count() == 0:
             # Auto-allowed traffic often resolves before it ever needs a card;
             # keep this a true no-op so the Activity page never flashes.
@@ -1110,9 +1135,13 @@ class ActivityPage(QtWidgets.QWidget):
                 self.pending_scroll.setVisible(False)
             self._update_missed()
             return
-        current_keys = {g.group_key for g in groups}
-        self._parked_keys &= current_keys
+        self._parked_keys &= {g.group_key for g in groups}
         mask = bool(self.controller.mask)
+        current = self._pick_prompt(matching)
+        position = (
+            (matching.index(current) + 1, len(matching)) if current else (0, 0)
+        )
+        visible_groups = [current] if current else []
         visible_keys = [g.group_key for g in visible_groups]
         existing = list(self._pending_cards)
         reuse_ok = (
@@ -1141,6 +1170,7 @@ class ActivityPage(QtWidgets.QWidget):
             # update each card in place instead of destroying and recreating it.
             for card, group in zip(existing, visible_groups):
                 card.update_group(group)
+                card.set_position(*position)
                 try:
                     card._detail_sig = card.detail_signature(group, mask)
                 except Exception:
@@ -1148,6 +1178,10 @@ class ActivityPage(QtWidgets.QWidget):
             self.pending_scroll.setVisible(True)
             self._update_missed()
             return
+        shown_before = existing[0].group.group_key if existing else None
+        now = time.monotonic()
+        if shown_before is not None and shown_before not in visible_keys:
+            self._prompt_gone_at = now
         pending_scroll_pos = self.pending_scroll.verticalScrollBar().value()
         self.pending_holder.setUpdatesEnabled(False)
         try:
@@ -1160,7 +1194,18 @@ class ActivityPage(QtWidgets.QWidget):
                         group,
                         collapsed=group.group_key in self._parked_keys,
                         mask=mask,
+                        position=position,
                     )
+                    held = PROMPT_HOLD_MS - min(
+                        PROMPT_HOLD_MS, int(1000 * min(60, now - self._prompt_gone_at))
+                    )
+                    if (
+                        held > 0
+                        and not card.collapsed
+                        and group.group_key != shown_before
+                        and not self._skipping
+                    ):
+                        card.hold_buttons(held)
                     card.decided.connect(self._on_pending_decided)
                     card.park_toggled.connect(self._on_park_toggled)
                     card.activated.connect(
@@ -1227,11 +1272,42 @@ class ActivityPage(QtWidgets.QWidget):
         )
         self.missed_box.setVisible(True)
 
+    def _pick_prompt(self, matching: list):
+        """Keep showing the same prompt; prefer ones that were not skipped."""
+        if not matching:
+            return None
+        fresh = [g for g in matching if g.group_key not in self._parked_keys]
+        candidates = fresh or matching
+        for group in candidates:
+            if group.group_key == self._current_prompt_key:
+                return group
+        self._current_prompt_key = candidates[0].group_key
+        return candidates[0]
+
+    def _show_prompt(self, group_key: tuple) -> None:
+        """Bring one waiting request on screen. Decides nothing."""
+        self._parked_keys.discard(group_key)
+        self._current_prompt_key = group_key
+        self._skipping = True
+        try:
+            self._rebuild_pending()
+        finally:
+            self._skipping = False
+
     def _on_park_toggled(self, group_key: tuple) -> None:
+        """Skip to the next request, or fold/unfold the only one."""
         if group_key in self._parked_keys:
-            self._parked_keys.remove(group_key)
-        else:
-            self._parked_keys.add(group_key)
+            self._show_prompt(group_key)
+            return
+        keys = [
+            g.group_key
+            for g in self.controller.pending_groups()
+            if _match_search(self._pending_haystack(g), self._search)
+        ]
+        if len(keys) > 1 and group_key in keys:
+            self._show_prompt(keys[(keys.index(group_key) + 1) % len(keys)])
+            return
+        self._parked_keys.add(group_key)
         self._rebuild_pending()
 
     def _on_pending_decided(self, tokens: list, action: str, duration: str, scope: str) -> None:
@@ -1483,6 +1559,139 @@ class ActivityPage(QtWidgets.QWidget):
                     return
         self._close_inspector()
 
+    # -- waiting list and block history ------------------------------------
+
+    def _block_history(self) -> list:
+        getter = getattr(self.controller, "block_history", None)
+        return getter() if callable(getter) else []
+
+    def _rebuild_event_list(self) -> None:
+        if self._filter == "waiting":
+            rows = self._waiting_rows()
+            empty = ("Nothing is waiting for you.", "New requests appear here.")
+        else:
+            rows = self._history_rows()
+            empty = (
+                "Nothing has been blocked.",
+                "Blocks since Gatekeeper started appear here.",
+            )
+        rows = [r for r in rows if _match_search(r["search"], self._search)]
+        if not rows and self._search:
+            empty = ("Nothing matches your search.", "Try a shorter search.")
+        sig = (self._filter, empty, [(r["key"], r["texts"]) for r in rows])
+        if sig == self._event_list_sig:
+            return
+        self._event_list_sig = sig
+        position = self.event_scroll.verticalScrollBar().value()
+        self.event_holder.setUpdatesEnabled(False)
+        try:
+            clear_layout(self.event_layout)
+            for data in rows:
+                title, subtitle, action = data["texts"]
+                row = EventRow(
+                    app_icon(data["path"], list(data["args"]), 24).pixmap(24, 24),
+                    title, subtitle, action,
+                )
+                if action:
+                    row.action_requested.connect(data["run"])
+                self.event_layout.addWidget(row)
+            if not rows:
+                card, _label = _empty_state_card(*empty, "shield")
+                self.event_layout.addWidget(card, 0, Qt.AlignHCenter | Qt.AlignTop)
+            self.event_layout.addStretch(1)
+        finally:
+            self.event_holder.setUpdatesEnabled(True)
+        preserve_scroll(self.event_scroll, position)
+
+    def _event_app_name(self, path: str, args) -> str:
+        if not path:
+            return "Background process"
+        info = app_info(path, list(args))
+        return masked_app_label(
+            info.name, info.description, path, bool(self.controller.mask)
+        )
+
+    def _waiting_rows(self) -> list:
+        rows = []
+        for group in self.controller.pending_groups():
+            conn = group.representative.connection
+            path = str(conn.process_path or "")
+            args = tuple(conn.process_args)
+            if self.controller.mask:
+                place = "Hidden destination"
+            else:
+                place = self.controller.resolver.describe_connection(conn, False)
+            since = time.strftime("%H:%M:%S", time.localtime(group.created))
+            tries = f" · tried {group.count} times" if group.count > 1 else ""
+            title = f"{self._event_app_name(path, args)} → {place}"
+            rows.append(
+                {
+                    "key": group.group_key,
+                    "path": path,
+                    "args": args,
+                    "texts": (title, f"Waiting since {since}{tries}", "Show"),
+                    "search": self._pending_haystack(group),
+                    "run": lambda k=group.group_key: self._show_prompt(k),
+                }
+            )
+        return rows
+
+    def _history_rows(self) -> list:
+        mask = bool(self.controller.mask)
+        rule_names = {r.name for r in self.controller.rules}
+        rows = []
+        for entry in self._block_history():
+            app_name = self._event_app_name(entry.path, entry.args)
+            if mask:
+                place = "Hidden destination"
+            elif entry.connection is not None:
+                place = self.controller.resolver.describe_connection(
+                    entry.connection, False
+                )
+                if entry.destination and entry.destination not in place:
+                    place = f"{entry.destination} ({place})"
+            else:
+                place = entry.destination or "site not reported"
+            action = ""
+            run = None
+            if entry.reason == REASON_RULE:
+                reason = "Blocked by your permission"
+                if entry.rule_name in rule_names:
+                    action = "Open permission"
+                    run = lambda n=entry.rule_name: (
+                        self.show_permission_requested.emit(n)
+                    )
+                else:
+                    reason = "You blocked it, or its permission is gone"
+            else:
+                reason = {
+                    REASON_NO_ANSWER: "No answer in time",
+                    REASON_NOT_ASKED: "Not asked: another app was already waiting",
+                }[entry.reason]
+                if (
+                    entry.path.startswith("/")
+                    and self.controller.app_permission_state(entry.path) == "waiting"
+                ):
+                    action = "Always allow app"
+                    run = lambda p=entry.path: self.allow_app_requested.emit(p)
+            when = time.strftime("%H:%M:%S", time.localtime(entry.last_at))
+            times = f" · {entry.count} times" if entry.count > 1 else ""
+            subtitle = f"{reason} · {when}{times}"
+            search = [app_name, place, subtitle]
+            if not mask:
+                search += [entry.path, entry.destination]
+            rows.append(
+                {
+                    "key": entry.key,
+                    "path": entry.path,
+                    "args": entry.args,
+                    "texts": (f"{app_name} → {place}", subtitle, action),
+                    "search": search,
+                    "run": run,
+                }
+            )
+        return rows
+
     def _rebuild_connections(self, force_inspector: bool = False) -> None:
         snap = self._snapshot
         mask = self.controller.mask
@@ -1491,17 +1700,18 @@ class ActivityPage(QtWidgets.QWidget):
         statuses = {view.key: self._status_for(view) for view in conns}
         counts = {
             "all": len(conns),
-            "waiting": sum(
-                1 for _v, (_lbl, k) in statuses.items() if k == "waiting"
-            ),
+            # The real waiting list, not just live connections that match it.
+            "waiting": len(self.controller.pending_groups()),
             "allowed": sum(1 for _v, (lbl, k) in statuses.items() if k == "allowed"),
             "blocked": sum(1 for _v, (lbl, k) in statuses.items() if k == "blocked"),
+            "history": len(self._block_history()),
         }
         labels = {
             "all": "All",
             "waiting": "Waiting for you",
             "allowed": "Allowed",
             "blocked": "Blocked",
+            "history": "What got blocked",
         }
         for key, btn in self._filter_buttons.items():
             label = f"{labels[key]} ({counts[key]})"
@@ -1510,11 +1720,22 @@ class ActivityPage(QtWidgets.QWidget):
             if btn.isChecked() != (key == self._filter):
                 btn.setChecked(key == self._filter)
 
+        shows_events = self._filter in ("waiting", "history")
+        self.conn_scroll.setVisible(not shows_events)
+        self.event_scroll.setVisible(shows_events)
+        self.expand_all_btn.setVisible(not shows_events)
+        self.collapse_all_btn.setVisible(not shows_events)
+        self.clear_history_btn.setVisible(
+            self._filter == "history" and counts["history"] > 0
+        )
+        if shows_events:
+            self._close_inspector()
+            self._rebuild_event_list()
+            return
+
         filtered = []
         for view in conns:
             label, kind = statuses[view.key]
-            if self._filter == "waiting" and kind != "waiting":
-                continue
             if self._filter == "allowed" and kind != "allowed":
                 continue
             if self._filter == "blocked" and kind != "blocked":
@@ -2068,6 +2289,7 @@ class ActivityPage(QtWidgets.QWidget):
         self._inspector_sig = None
         self._conn_structure_sig = None
         self._conn_context_sig = None
+        self._event_list_sig = None
         self._rebuild_pending()
         for card in list(self._pending_cards):
             try:
@@ -3148,6 +3370,7 @@ class AppsPage(QtWidgets.QWidget):
         apps: dict[str, dict] = {}
 
         def ensure(identifier: str, display_ident: str = "", args=()):
+            identifier = any_version_pattern(identifier) or identifier
             info = app_info(display_ident or identifier, list(args))
             key = (
                 app_identity_key(identifier, list(args), info.name)
@@ -3661,6 +3884,7 @@ class AppsPage(QtWidgets.QWidget):
         _delete_permission(self.controller, rule, self.toast, on_failure=self._rebuild)
 
     def _on_master_requested(self, identifier: str, state: str) -> None:
+        identifier = any_version_pattern(identifier) or identifier
         if not identifier:
             _toast_message(self.toast, "This process is hidden; its app path is not available.", None, 6000)
             return
@@ -3812,6 +4036,19 @@ class PermissionsPage(QtWidgets.QWidget):
         self._search = (text or "").strip()
         self.scroll.verticalScrollBar().setValue(0)
         self._rebuild()
+
+    def reveal(self, rule_name: str) -> bool:
+        """Scroll to one permission and focus it."""
+        for row in self.findChildren(PermissionRow):
+            if row.rule.name == rule_name:
+                self.scroll.widget().layout().activate()
+                self.scroll.ensureWidgetVisible(row)
+                row.setFocus(Qt.OtherFocusReason)
+                row.setProperty("revealed", True)
+                row.style().unpolish(row)
+                row.style().polish(row)
+                return True
+        return False
 
     def _rule_search_parts(self, rule) -> list:
         mask = self.controller.mask
@@ -4019,7 +4256,7 @@ class SettingsPage(QtWidgets.QWidget):
         card, cl = self._section_card("Appearance")
         theme_note = QtWidgets.QLabel(
             "Choose a look for Gatekeeper. Themes change colors and typography "
-            "only — waiting decisions always stay red, and permissions never change."
+            "only. Permissions never change."
         )
         theme_note.setObjectName("MutedLabel")
         theme_note.setWordWrap(True)
@@ -4040,6 +4277,23 @@ class SettingsPage(QtWidgets.QWidget):
         theme_grid.setColumnStretch(0, 1)
         theme_grid.setColumnStretch(1, 1)
         cl.addLayout(theme_grid)
+        size_row = QtWidgets.QHBoxLayout()
+        size_row.setSpacing(8)
+        self.density_combo = self._size_combo(
+            "ui/density", (("Compact", "compact"), ("Comfortable", "comfortable"))
+        )
+        self.text_size_combo = self._size_combo(
+            "ui/text_size", (("Normal text", "normal"), ("Larger text", "large"))
+        )
+        for text, combo in (
+            ("Spacing:", self.density_combo),
+            ("Text:", self.text_size_combo),
+        ):
+            size_row.addWidget(QtWidgets.QLabel(text))
+            size_row.addWidget(combo)
+            combo.setAccessibleName(text.rstrip(":"))
+        size_row.addStretch(1)
+        cl.addLayout(size_row)
         layout.addWidget(card)
 
         # Protection card
@@ -4271,6 +4525,26 @@ class SettingsPage(QtWidgets.QWidget):
         layout.addWidget(card)
         layout.addStretch(1)
         self._update_about()
+
+    def _size_combo(self, key: str, choices) -> QtWidgets.QComboBox:
+        combo = QtWidgets.QComboBox()
+        for label, value in choices:
+            combo.addItem(label, value)
+        settings = getattr(self.controller, "settings", None)
+        saved = settings.value(key, "") if settings is not None else ""
+        combo.setCurrentIndex(max(0, combo.findData(saved)))
+
+        def changed(_index: int) -> None:
+            if settings is not None:
+                settings.setValue(key, combo.currentData())
+                settings.sync()
+            theme.set_sizes(
+                self.density_combo.currentData(), self.text_size_combo.currentData()
+            )
+            self.theme_changed.emit(theme.active_theme())
+
+        combo.currentIndexChanged.connect(changed)
+        return combo
 
     def _on_toggle_clicked(self) -> None:
         self.toggle_protection_requested.emit(self._toggle_on)

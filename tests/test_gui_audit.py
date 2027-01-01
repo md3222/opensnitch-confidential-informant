@@ -26,7 +26,7 @@ from gatekeeper.gui.widgets import (
     InspectorDrawer,
     NetworkDetailDrawer,
     NetworkRow,
-    PendingBanner,
+    EventRow,
     PendingCard,
     PendingDecisionDialog,
     PermissionRow,
@@ -809,6 +809,9 @@ class NetworkAuditTests(_GuiTestBase):
         self.assertIn("Waiting for you (1)", page._filter_buttons["waiting"].text())
         page._filter_buttons["waiting"].click()
         _pump(self.app, 100)
+        self.assertEqual(len(page.event_holder.findChildren(EventRow)), 1)
+        page._filter_buttons["all"].click()
+        _pump(self.app, 100)
         rows = page.conn_holder.findChildren(QtWidgets.QFrame, "ConnectionRow")
         self.assertEqual(len(rows), 1)
 
@@ -1228,9 +1231,6 @@ class PermissionsAppsSettingsAuditTests(_GuiTestBase):
             created=p_info.created,
         )
         widgets_to_check = []
-        banner = PendingBanner()
-        banner.clicked.connect(lambda: setattr(banner, "_activated", True))
-        widgets_to_check.append(("PendingBanner", banner, "clicked"))
         nrow = NetworkRow(view, mask=False)
         nrow.clicked.connect(lambda _k: setattr(nrow, "_activated", True))
         widgets_to_check.append(("NetworkRow", nrow, "clicked"))
@@ -1280,9 +1280,9 @@ class PermissionsAppsSettingsAuditTests(_GuiTestBase):
         self.assertEqual([kind for kind, _value in contexts], ["net", "conn", "header"])
 
         # Space activation works too.
-        banner._activated = False
-        banner.keyPressEvent(_key_event(Qt.Key_Space))
-        self.assertTrue(banner._activated)
+        crow._activated = False
+        crow.keyPressEvent(_key_event(Qt.Key_Space))
+        self.assertTrue(crow._activated)
         self.assertIsNotNone(daemon)
 
 

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import tempfile
 import threading
 from dataclasses import dataclass, field
@@ -29,7 +30,7 @@ from pathlib import Path
 from string import Template
 from typing import Any, Dict, List, Optional, Tuple
 
-from PyQt5.QtGui import QColor, QFontDatabase, QPalette
+from PyQt5.QtGui import QColor, QFont, QFontDatabase, QPalette
 
 LOG = logging.getLogger("gatekeeper.ui.theme")
 
@@ -1498,28 +1499,51 @@ QToolTip {
     color: ${toast_text};
 }
 
-/* Pending decisions: always strong red with white text */
-#PendingBanner {
-    background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-        stop:0 ${pending_top}, stop:1 ${pending_bottom});
-    color: #ffffff;
-    border: 1px solid ${pending_glow};
-    border-radius: 9px;
-    padding: 7px 12px;
-    font-size: ${banner_pt}pt;
+/* Waiting prompt: normal colors. #PendingCard below is its red, urgent form. */
+#PromptCard {
+    background-color: ${decision_bg};
+    color: ${window_text};
+    border: 1px solid ${border_strong};
+    border-left: 3px solid ${accent};
+    border-radius: 10px;
+}
+#PromptCard QLabel {
+    background-color: transparent;
+}
+#PromptCard #PendingTitle {
+    color: ${window_text};
+    font-size: ${section_pt}pt;
     font-weight: bold;
 }
-#PendingBanner QLabel {
-    color: #ffffff;
-    font-weight: bold;
+#PromptTimeBar {
+    background-color: ${border};
+    border: none;
+    border-radius: 3px;
 }
+#PromptTimeBar::chunk {
+    background-color: ${accent};
+    border-radius: 3px;
+}
+#PendingCard #PromptTimeBar {
+    background-color: ${RED_DARK};
+}
+#PendingCard #PromptTimeBar::chunk {
+    background-color: #ffffff;
+}
+#EventRow {
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-bottom: 1px solid ${border_subtle};
+    border-radius: 4px;
+}
+
+/* Urgent pending decisions: strong red with white text */
 #PendingCard {
     background: qlineargradient(x1:0, y1:0, x2:0, y2:1,
         stop:0 ${pending_top}, stop:1 ${pending_bottom});
     color: #ffffff;
-    border: 2px solid ${pending_glow};
+    border: 1px solid ${pending_glow};
     border-radius: 10px;
-    padding: 10px;
 }
 #PendingCard QLabel {
     color: #ffffff;
@@ -1534,9 +1558,9 @@ QToolTip {
 #PendingRow QLabel {
     color: #ffffff;
 }
-#PendingBanner #MutedLabel, #PendingCard #MutedLabel, #PendingRow #MutedLabel,
-#PendingBanner #DangerLabel, #PendingCard #DangerLabel, #PendingRow #DangerLabel,
-#PendingBanner #SectionTitle, #PendingCard #SectionTitle, #PendingRow #SectionTitle {
+#PendingCard #MutedLabel, #PendingRow #MutedLabel,
+#PendingCard #DangerLabel, #PendingRow #DangerLabel,
+#PendingCard #SectionTitle, #PendingRow #SectionTitle {
     color: #ffffff;
 }
 
@@ -1851,62 +1875,62 @@ QPushButton#ThemeTile:focus {
 }
 
 /* Buttons placed on red pending surfaces stay legible */
-#PendingBanner QPushButton#PrimaryButton, #PendingCard QPushButton#PrimaryButton, #PendingRow QPushButton#PrimaryButton {
+#PendingCard QPushButton#PrimaryButton, #PendingRow QPushButton#PrimaryButton {
     background: #ffffff;
     color: ${RED_DARK};
     border: 1px solid #ffffff;
 }
-#PendingBanner QPushButton#PrimaryButton:hover, #PendingCard QPushButton#PrimaryButton:hover, #PendingRow QPushButton#PrimaryButton:hover {
+#PendingCard QPushButton#PrimaryButton:hover, #PendingRow QPushButton#PrimaryButton:hover {
     background-color: #ffe9e9;
     border-color: #ffffff;
 }
-#PendingBanner QPushButton#PrimaryButton:pressed, #PendingCard QPushButton#PrimaryButton:pressed, #PendingRow QPushButton#PrimaryButton:pressed {
+#PendingCard QPushButton#PrimaryButton:pressed, #PendingRow QPushButton#PrimaryButton:pressed {
     background-color: #ffd3d3;
 }
-#PendingBanner QPushButton#PrimaryButton:focus, #PendingCard QPushButton#PrimaryButton:focus, #PendingRow QPushButton#PrimaryButton:focus {
+#PendingCard QPushButton#PrimaryButton:focus, #PendingRow QPushButton#PrimaryButton:focus {
     border: 2px solid ${highlight};
 }
-#PendingBanner QPushButton#DangerButton, #PendingCard QPushButton#DangerButton, #PendingRow QPushButton#DangerButton {
+#PendingCard QPushButton#DangerButton, #PendingRow QPushButton#DangerButton {
     background: ${RED_DARK};
     color: #ffffff;
     border: 1px solid #ffffff;
 }
-#PendingBanner QPushButton#DangerButton:hover, #PendingCard QPushButton#DangerButton:hover, #PendingRow QPushButton#DangerButton:hover {
+#PendingCard QPushButton#DangerButton:hover, #PendingRow QPushButton#DangerButton:hover {
     background-color: ${pending_danger_hover};
     border-color: #ffffff;
 }
-#PendingBanner QPushButton#DangerButton:pressed, #PendingCard QPushButton#DangerButton:pressed, #PendingRow QPushButton#DangerButton:pressed {
+#PendingCard QPushButton#DangerButton:pressed, #PendingRow QPushButton#DangerButton:pressed {
     background-color: ${pending_danger_pressed};
 }
-#PendingBanner QPushButton#DangerButton:focus, #PendingCard QPushButton#DangerButton:focus, #PendingRow QPushButton#DangerButton:focus {
+#PendingCard QPushButton#DangerButton:focus, #PendingRow QPushButton#DangerButton:focus {
     border: 2px solid ${highlight};
 }
-#PendingBanner QPushButton#GhostButton, #PendingCard QPushButton#GhostButton, #PendingRow QPushButton#GhostButton {
+#PendingCard QPushButton#GhostButton, #PendingRow QPushButton#GhostButton {
     background-color: transparent;
     color: #ffffff;
     border: 1px solid #ffffff;
 }
-#PendingBanner QPushButton#GhostButton:hover, #PendingCard QPushButton#GhostButton:hover, #PendingRow QPushButton#GhostButton:hover {
+#PendingCard QPushButton#GhostButton:hover, #PendingRow QPushButton#GhostButton:hover {
     background-color: ${pending_hover};
     border-color: #ffffff;
 }
-#PendingBanner QPushButton#GhostButton:pressed, #PendingCard QPushButton#GhostButton:pressed, #PendingRow QPushButton#GhostButton:pressed {
+#PendingCard QPushButton#GhostButton:pressed, #PendingRow QPushButton#GhostButton:pressed {
     background-color: ${pending_pressed};
 }
-#PendingBanner QPushButton#GhostButton:focus, #PendingCard QPushButton#GhostButton:focus, #PendingRow QPushButton#GhostButton:focus {
+#PendingCard QPushButton#GhostButton:focus, #PendingRow QPushButton#GhostButton:focus {
     border: 2px solid ${highlight};
 }
-#PendingBanner QPushButton#LinkButton, #PendingCard QPushButton#LinkButton, #PendingRow QPushButton#LinkButton {
+#PendingCard QPushButton#LinkButton, #PendingRow QPushButton#LinkButton {
     color: #ffffff;
 }
-#PendingBanner QPushButton#LinkButton:hover, #PendingCard QPushButton#LinkButton:hover, #PendingRow QPushButton#LinkButton:hover {
+#PendingCard QPushButton#LinkButton:hover, #PendingRow QPushButton#LinkButton:hover {
     background-color: ${pending_hover};
     color: #ffffff;
 }
-#PendingBanner QPushButton#PrimaryButton:disabled, #PendingCard QPushButton#PrimaryButton:disabled, #PendingRow QPushButton#PrimaryButton:disabled,
-#PendingBanner QPushButton#DangerButton:disabled, #PendingCard QPushButton#DangerButton:disabled, #PendingRow QPushButton#DangerButton:disabled,
-#PendingBanner QPushButton#GhostButton:disabled, #PendingCard QPushButton#GhostButton:disabled, #PendingRow QPushButton#GhostButton:disabled,
-#PendingBanner QPushButton#LinkButton:disabled, #PendingCard QPushButton#LinkButton:disabled, #PendingRow QPushButton#LinkButton:disabled {
+#PendingCard QPushButton#PrimaryButton:disabled, #PendingRow QPushButton#PrimaryButton:disabled,
+#PendingCard QPushButton#DangerButton:disabled, #PendingRow QPushButton#DangerButton:disabled,
+#PendingCard QPushButton#GhostButton:disabled, #PendingRow QPushButton#GhostButton:disabled,
+#PendingCard QPushButton#LinkButton:disabled, #PendingRow QPushButton#LinkButton:disabled {
     background-color: ${pending_disabled_bg};
     color: ${pending_disabled_text};
     border: 1px solid ${pending_disabled_border};
@@ -2262,15 +2286,6 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
 #ConnectionRow[kind="neutral"] {
     border-left: 3px solid ${row_neutral};
 }
-#PendingBanner #PendingBannerTitle {
-    color: #ffffff;
-    font-size: ${banner_pt}pt;
-    font-weight: bold;
-}
-#PendingBanner #PendingBannerSubtitle {
-    color: #ffffff;
-    font-weight: normal;
-}
 #PendingCard #PendingTitle {
     color: #ffffff;
     font-size: ${banner_pt}pt;
@@ -2284,22 +2299,22 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
     color: #ffffff;
     border: 1px solid #ffffff;
 }
-#PendingBanner QPushButton#SecondaryButton, #PendingCard QPushButton#SecondaryButton, #PendingRow QPushButton#SecondaryButton {
+#PendingCard QPushButton#SecondaryButton, #PendingRow QPushButton#SecondaryButton {
     background: #ffffff;
     color: ${RED_DARK};
     border: 1px solid #ffffff;
 }
-#PendingBanner QPushButton#SecondaryButton:hover, #PendingCard QPushButton#SecondaryButton:hover, #PendingRow QPushButton#SecondaryButton:hover {
+#PendingCard QPushButton#SecondaryButton:hover, #PendingRow QPushButton#SecondaryButton:hover {
     background-color: #ffe9e9;
     border-color: #ffffff;
 }
-#PendingBanner QPushButton#SecondaryButton:pressed, #PendingCard QPushButton#SecondaryButton:pressed, #PendingRow QPushButton#SecondaryButton:pressed {
+#PendingCard QPushButton#SecondaryButton:pressed, #PendingRow QPushButton#SecondaryButton:pressed {
     background-color: #ffd3d3;
 }
-#PendingBanner QPushButton#SecondaryButton:focus, #PendingCard QPushButton#SecondaryButton:focus, #PendingRow QPushButton#SecondaryButton:focus {
+#PendingCard QPushButton#SecondaryButton:focus, #PendingRow QPushButton#SecondaryButton:focus {
     border: 2px solid ${highlight};
 }
-#PendingBanner QPushButton#SecondaryButton:disabled, #PendingCard QPushButton#SecondaryButton:disabled, #PendingRow QPushButton#SecondaryButton:disabled {
+#PendingCard QPushButton#SecondaryButton:disabled, #PendingRow QPushButton#SecondaryButton:disabled {
     background-color: ${pending_disabled_bg};
     color: ${pending_disabled_text};
     border: 1px solid ${pending_disabled_border};
@@ -2321,6 +2336,9 @@ QLineEdit:focus, QListWidget:focus {
     border-bottom: 1px solid ${border_subtle};
     border-radius: 4px;
 }
+#PermissionRow[revealed="true"] {
+    border: 2px solid ${accent};
+}
 #PermissionRow:hover {
     background-color: ${hover_bg};
 }
@@ -2338,7 +2356,7 @@ QLineEdit:focus, QListWidget:focus {
     font-family: "${mono_font}";
     font-size: 8.5pt;
 }
-#PendingBanner #InfoBox, #PendingCard #InfoBox, #PendingRow #InfoBox {
+#PendingCard #InfoBox, #PendingRow #InfoBox {
     background-color: transparent;
     color: #ffffff;
     border: 1px solid rgba(255, 255, 255, 0.75);
@@ -2472,7 +2490,7 @@ QLineEdit:focus, QListWidget:focus {
 
 _FALLBACK_QSS = """
 QMainWindow, QDialog { background-color: #eff0f1; color: #232627; }
-#PendingBanner, #PendingCard, #PendingRow { background-color: #c62828; color: #ffffff; }
+#PendingCard, #PendingRow { background-color: #c62828; color: #ffffff; }
 QPushButton:focus, QToolButton:focus, QCheckBox:focus, QComboBox:focus,
 QLineEdit:focus, QListWidget:focus { border: 2px solid #3daee9; }
 """
@@ -2709,6 +2727,54 @@ def preview_pixmap(theme_id: Any, width: int = 104, height: int = 62) -> Any:
     return pm
 
 
+_LARGE_TEXT_SCALE = 1.2
+_COMFORTABLE_QSS = """
+#AppCard, #ConnectionRow, #AppTreeHeader, #PermissionRow, #NetworkRow, #EventRow {
+    padding-top: 5px;
+    padding-bottom: 5px;
+}
+"""
+_comfortable = False
+_text_scale = 1.0
+
+
+def set_sizes(density: Any = "compact", text_size: Any = "normal") -> None:
+    """Choose spacing and text size; takes effect at the next apply_theme()."""
+    global _comfortable, _text_scale
+    _comfortable = density == "comfortable"
+    _text_scale = _LARGE_TEXT_SCALE if text_size == "large" else 1.0
+
+
+def _restore_base_font(app: Any) -> None:
+    """Undo our own enlargement so it is never applied twice."""
+    base, enlarged = getattr(app, "_gatekeeper_fonts", (None, None))
+    if base is not None and app.font() == enlarged:
+        app.setFont(base)
+    app._gatekeeper_fonts = (None, None)
+
+
+def _enlarge_font(app: Any) -> None:
+    base = QFont(app.font())
+    if _text_scale == 1.0 or base.pointSizeF() <= 0:
+        return
+    enlarged = QFont(base)
+    enlarged.setPointSizeF(base.pointSizeF() * _text_scale)
+    app.setFont(enlarged)
+    app._gatekeeper_fonts = (base, QFont(app.font()))
+
+
+def _apply_sizes(qss: str) -> str:
+    if _comfortable:
+        qss += _COMFORTABLE_QSS
+    if _text_scale != 1.0:
+        qss = re.sub(
+            r"(font-size:\s*)([0-9.]+)pt",
+            lambda m: f"{m.group(1)}{float(m.group(2)) * _text_scale:.1f}pt",
+            qss,
+        )
+    return qss
+
+
 def apply_theme(app: Any, theme_id: Any = None) -> None:
     """Apply the Gatekeeper stylesheet to ``app``.
 
@@ -2729,7 +2795,9 @@ def apply_theme(app: Any, theme_id: Any = None) -> None:
     try:
         app._gatekeeper_applying_theme = True
         try:
-            qss = _build_stylesheet(app, target)
+            _restore_base_font(app)
+            qss = _apply_sizes(_build_stylesheet(app, target))
+            _enlarge_font(app)
         except Exception:
             LOG.warning(
                 "theme stylesheet build failed for %s; using fallback stylesheet",

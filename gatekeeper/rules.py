@@ -21,6 +21,7 @@ except Exception:  # pragma: no cover - fallback for older interpreters
     except Exception:
         _regex_parser = None
 
+from .appident import VERSIONED_APP_NAME, any_version_pattern, app_version
 from .proto_bridge import (
     ACTION_ALLOW,
     ACTION_DENY,
@@ -147,6 +148,8 @@ def friendly_app_name(identifier: str) -> str:
     ident = (identifier or "").strip()
     if not ident:
         return "Unknown app"
+    if any_version_pattern(ident):
+        return VERSIONED_APP_NAME
     # process.command can be a full command line: look at first token.
     token = ident.split()[0]
     base = token.rstrip("/").rsplit("/", 1)[-1]
@@ -865,6 +868,9 @@ def rule_sentence(rule) -> str:
             )
         return f"{text} — {duration_label(rule.duration)}"
     app = friendly_app_name(ident)
+    version = app_version(ident)
+    if version:
+        app = f"{app} (only version {version})"
     if rule.action == ACTION_ALLOW:
         if target:
             text = f"{app} can reach {target}"
@@ -1646,7 +1652,7 @@ SCOPE_ENDPOINT = "endpoint"  # process + destination IP + port + protocol
 SCOPES = (SCOPE_APP, SCOPE_HOST, SCOPE_DOMAIN, SCOPE_ENDPOINT)
 
 
-def _app_operator(connection):
+def _app_operator(connection, any_version: bool = False):
     path = (getattr(connection, "process_path", "") or "").strip()
     args = list(getattr(connection, "process_args", []) or [])
     if not path and args:
@@ -1662,6 +1668,11 @@ def _app_operator(connection):
         if pid:
             return _make_simple(OPERAND_PROCESS_ID, str(pid)), f"pid-{pid}"
         raise ValueError("This connection has no process information to make a permission for")
+    pattern = any_version_pattern(path)
+    if pattern and (any_version or pattern == path):
+        operator = _make_regexp(OPERAND_PROCESS_PATH, pattern)
+        operator.sensitive = True
+        return operator, f"{VERSIONED_APP_NAME} any version"
     return _make_simple(OPERAND_PROCESS_PATH, path), path
 
 
@@ -1714,7 +1725,11 @@ def build_rule(
     if scope not in SCOPES:
         raise ValueError(f"Unsupported scope: {scope!r}")
 
-    app_op, app_ident = _app_operator(connection)
+    # A lasting answer about an app that is replaced on every update should
+    # survive the update.
+    app_op, app_ident = _app_operator(
+        connection, any_version=duration == DURATION_ALWAYS
+    )
     dst_host = normalize_domain(getattr(connection, "dst_host", "") or "")
     dst_ip = _canonical_ip_text(getattr(connection, "dst_ip", "") or "")
     protocol = endpoint_protocol(

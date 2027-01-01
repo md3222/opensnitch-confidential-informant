@@ -32,6 +32,7 @@ from ..proto_bridge import (
     clone,
     ui_pb2,
 )
+from ..appident import any_version_pattern
 from ..rules import (
     DESTINATION_OPERANDS,
     SCOPE_APP,
@@ -602,6 +603,11 @@ def _scope_detail_for_proto(scope: str, connection, mask: bool) -> str:
     dst_port = int(getattr(connection, "dst_port", 0) or 0)
     protocol = str(getattr(connection, "protocol", "") or "").upper()
     if scope == SCOPE_APP:
+        if any_version_pattern(app_path):
+            return (
+                f"Any internet connection from {app_name}. Always allow and "
+                "Block also cover future versions."
+            )
         return f"Any internet connection from {app_name}."
     if scope == SCOPE_HOST:
         if mask:
@@ -949,64 +955,13 @@ class ToastBar(QtWidgets.QFrame):
 # ---------------------------------------------------------------------------
 
 
-class PendingBanner(QtWidgets.QFrame):
-    clicked = pyqtSignal()
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setObjectName("PendingBanner")
-        self.setCursor(Qt.PointingHandCursor)
-        self.setToolTip("Click to open the Allow / Block decision")
-        layout = QtWidgets.QHBoxLayout(self)
-        layout.setContentsMargins(12, 8, 12, 8)
-        layout.setSpacing(8)
-        icon_label = QtWidgets.QLabel()
-        icon_label.setPixmap(icons.exclamation_pixmap(34))
-        layout.addWidget(icon_label)
-        text_layout = QtWidgets.QVBoxLayout()
-        text_layout.setSpacing(2)
-        self.title = QtWidgets.QLabel("")
-        self.title.setObjectName("PendingBannerTitle")
-        self.title.setWordWrap(True)
-        self.subtitle = QtWidgets.QLabel(
-            "Connections are waiting for you. OpenSnitch only waits about 2 minutes, so answer soon."
-        )
-        self.subtitle.setWordWrap(True)
-        self.subtitle.setObjectName("PendingBannerSubtitle")
-        text_layout.addWidget(self.title)
-        text_layout.addWidget(self.subtitle)
-        layout.addLayout(text_layout, 1)
-        self.setFocusPolicy(Qt.StrongFocus)
-        self.setAccessibleName("Waiting decisions — open Allow / Block")
-        self.setProperty("keyboardFocusable", True)
-
-    def set_summary(self, decisions: int, apps: int, frozen: int) -> None:
-        if apps <= 1 and decisions <= 1:
-            title = "1 app is waiting for your answer"
-        elif apps <= 1:
-            title = f"1 app has {decisions} decisions waiting"
-        else:
-            title = f"{apps} apps are waiting for your answer"
-        if frozen > decisions:
-            title += f" ({frozen} paused connections)"
-        if self.title.text() != title:
-            self.title.setText(title)
-        self.setAccessibleName(f"{title} — open Allow / Block")
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.LeftButton:
-            self.clicked.emit()
-        super().mousePressEvent(event)
-
-    def keyPressEvent(self, event):
-        if _is_activation_key(event):
-            self.clicked.emit()
-            event.accept()
-            return
-        super().keyPressEvent(event)
+# A prompt turns red when OpenSnitch is about to stop waiting.
+URGENT_SECONDS = 30
 
 
 class PendingCard(QtWidgets.QFrame):
+    """The one waiting request shown on Activity."""
+
     decided = pyqtSignal(list, str, str, str)
     park_toggled = pyqtSignal(tuple)
     activated = pyqtSignal()
@@ -1018,13 +973,18 @@ class PendingCard(QtWidgets.QFrame):
         collapsed: bool = False,
         mask: bool = False,
         parent=None,
+        position: tuple[int, int] = (1, 1),
     ):
         super().__init__(parent)
+        self._position = position
+        self._hold_timer = None
         self.controller = controller
         self.group = group
         self.collapsed = bool(collapsed)
         self.mask = bool(mask)
-        self.setObjectName("PendingCard")
+        # "PromptCard" uses the theme's normal colors; "PendingCard" is red and
+        # reserved for remote-access tools and prompts about to run out.
+        self.setObjectName("PendingCard" if self.is_urgent() else "PromptCard")
         self.setFrameShape(QtWidgets.QFrame.NoFrame)
         self.setCursor(Qt.PointingHandCursor)
         self.setToolTip("Click anywhere on this alert to bring up Allow / Block")
@@ -1033,6 +993,56 @@ class PendingCard(QtWidgets.QFrame):
         # their own mouse handling.
         for label in self.findChildren(QtWidgets.QLabel):
             label.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+
+    # -- urgency, position and mis-click protection ------------------------
+
+    def is_urgent(self, now: float | None = None) -> bool:
+        path, _args, _info = self._app_details()
+        if is_remote_access_identifier(path):
+            return True
+        deadline = getattr(self.group, "deadline", None)
+        if deadline is None:
+            return False
+        now = time.time() if now is None else now
+        return deadline - now <= URGENT_SECONDS
+
+    def _sync_urgency(self, now: float | None = None) -> None:
+        name = "PendingCard" if self.is_urgent(now) else "PromptCard"
+        if self.objectName() == name:
+            return
+        self.setObjectName(name)
+        # Descendant selectors depend on this name, so restyle children too.
+        for widget in [self, *self.findChildren(QtWidgets.QWidget)]:
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
+
+    def set_position(self, index: int, total: int) -> None:
+        self._position = (index, total)
+        label = getattr(self, "_position_label", None)
+        if label is not None:
+            label.setText(self._position_text())
+
+    def _position_text(self) -> str:
+        index, total = self._position
+        return f"{index} of {total} waiting"
+
+    def hold_buttons(self, ms: int) -> None:
+        """Ignore answers briefly when this prompt replaced another one.
+
+        Otherwise a double-click meant for the previous app could answer this
+        one.
+        """
+        buttons = getattr(self, "_answer_buttons", [])
+        for button in buttons:
+            button.setEnabled(False)
+        self._hold_timer = QtCore.QTimer(self)
+        self._hold_timer.setSingleShot(True)
+        self._hold_timer.timeout.connect(self._release_buttons)
+        self._hold_timer.start(ms)
+
+    def _release_buttons(self) -> None:
+        for button in self._answer_buttons:
+            button.setEnabled(True)
 
     # -- helpers -----------------------------------------------------------
 
@@ -1191,20 +1201,30 @@ class PendingCard(QtWidgets.QFrame):
 
     def update_elapsed(self, now: float | None = None) -> None:
         now = time.time() if now is None else now
-        if hasattr(self, "_waiting_label"):
+        self._sync_urgency(now)
+        if hasattr(self, "_time_label"):
+            deadline = getattr(self.group, "deadline", None)
             since = time.strftime("%H:%M:%S", time.localtime(self.group.created))
-            text = f"Waiting since {since} · {format_elapsed(now - self.group.created)}"
-            left = format_time_left(
-                getattr(self.group, "deadline", None), self.controller, now
-            )
+            tip = f"Waiting since {since}"
+            left = format_time_left(deadline, self.controller, now)
             if left:
-                text += f" · {left}"
-            if self._waiting_label.text() != text:
-                self._waiting_label.setText(text)
-        if hasattr(self, "_dest_label") and self._dest_label is not None:
-            text = f"To: {self._destination_text()}"
-            if self._dest_label.text() != text:
-                self._dest_label.setText(text)
+                seconds = max(0, int(deadline - now))
+                text = f"{seconds // 60}:{seconds % 60:02d} left"
+                tip += f" · {left}"
+                total = max(1.0, deadline - self.group.created)
+                self._time_bar.setValue(
+                    int(1000 * max(0.0, min(1.0, (deadline - now) / total)))
+                )
+            else:
+                text = f"Waiting since {since}"
+            self._time_bar.setVisible(bool(left))
+            if self._time_label.text() != text:
+                self._time_label.setText(text)
+            self._time_label.setToolTip(tip)
+        if getattr(self, "_title_label", None) is not None:
+            title = self._title_text()
+            if self._title_label.text() != title:
+                self._title_label.setText(title)
         if hasattr(self, "_service_label") and self._service_label is not None:
             service = self._service_text()
             if self._service_label.text() != service:
@@ -1238,10 +1258,11 @@ class PendingCard(QtWidgets.QFrame):
 
     def _title_text_for(self, group, app_name) -> str:
         if self.collapsed:
-            return f"{app_name} — parked, still waiting"
+            return f"{app_name} — skipped, still waiting"
+        dest = self._destination_text(group)
         if group.count > 1:
-            return f"{app_name} has tried {group.count} times — still waiting"
-        return f"{app_name} wants to connect"
+            return f"{app_name} has tried {group.count} times to connect to {dest}"
+        return f"{app_name} wants to connect to {dest}"
 
     def update_group(self, group) -> None:
         """Refresh a pending card in place when retries/tokens change."""
@@ -1256,18 +1277,31 @@ class PendingCard(QtWidgets.QFrame):
         app_name = self._display_app_name(info, path)
         self._app_name = app_name
         conn = self.connection
-        dest = self._destination_text()
         service = self._service_text()
         remote_tool = is_remote_access_identifier(path)
         outer = QtWidgets.QVBoxLayout(self)
         outer.setContentsMargins(12, 10, 12, 10)
         outer.setSpacing(6)
 
+        top = QtWidgets.QHBoxLayout()
+        top.setSpacing(8)
+        self._position_label = QtWidgets.QLabel(self._position_text())
+        self._position_label.setObjectName("MutedLabel")
+        top.addWidget(self._position_label)
+        top.addStretch(1)
+        self._time_label = QtWidgets.QLabel("")
+        self._time_label.setObjectName("MutedLabel")
+        top.addWidget(self._time_label)
+        self._time_bar = QtWidgets.QProgressBar()
+        self._time_bar.setObjectName("PromptTimeBar")
+        self._time_bar.setRange(0, 1000)
+        self._time_bar.setTextVisible(False)
+        self._time_bar.setFixedSize(90, 6)
+        top.addWidget(self._time_bar, 0, Qt.AlignVCenter)
+        outer.addLayout(top)
+
         header = QtWidgets.QHBoxLayout()
         header.setSpacing(10)
-        alert_icon = QtWidgets.QLabel()
-        alert_icon.setPixmap(icons.exclamation_pixmap(26))
-        header.addWidget(alert_icon, 0, Qt.AlignTop)
         app_icon_label = QtWidgets.QLabel()
         self._app_icon_label = app_icon_label
         app_icon_label.setPixmap(
@@ -1289,29 +1323,18 @@ class PendingCard(QtWidgets.QFrame):
         self._title_label = title
         self.setAccessibleName(self._title_text())
         text_col.addWidget(title)
-        dest_label = QtWidgets.QLabel(f"To: {dest}")
-        dest_label.setObjectName("PendingDestination")
-        dest_label.setWordWrap(True)
-        self._dest_label = dest_label
-        text_col.addWidget(dest_label)
         service_label = QtWidgets.QLabel(service)
         service_label.setObjectName("MutedLabel")
         service_label.setWordWrap(True)
         self._service_label = service_label
         text_col.addWidget(service_label)
-        meta_row = QtWidgets.QHBoxLayout()
-        self._waiting_label = QtWidgets.QLabel("")
-        self._waiting_label.setObjectName("MutedLabel")
-        self._waiting_label.setWordWrap(True)
-        meta_row.addWidget(self._waiting_label, 1)
         if remote_tool:
             warn = make_badge("Remote access tool — choose carefully", "blocked")
             warn.setToolTip(
                 "This app can provide remote access to this computer or tether "
                 "connectivity. Gatekeeper will never approve it automatically."
             )
-            meta_row.addWidget(warn)
-        text_col.addLayout(meta_row)
+            text_col.addWidget(warn, 0, Qt.AlignLeft)
         header.addLayout(text_col, 1)
         outer.addLayout(header)
         self.update_elapsed()
@@ -1327,49 +1350,7 @@ class PendingCard(QtWidgets.QFrame):
             outer.addLayout(row)
             return
 
-        # Options (scope + block duration)
-        self._options_widget = QtWidgets.QWidget()
-        options_layout = QtWidgets.QVBoxLayout(self._options_widget)
-        options_layout.setContentsMargins(0, 0, 0, 0)
-        options_layout.setSpacing(6)
-        scope_row = QtWidgets.QHBoxLayout()
-        scope_label = QtWidgets.QLabel("Applies to:")
-        scope_label.setObjectName("MutedLabel")
-        scope_row.addWidget(scope_label)
-        self._scope_combo = QtWidgets.QComboBox()
-        self._scope_combo.setSizeAdjustPolicy(
-            QtWidgets.QComboBox.AdjustToMinimumContentsLengthWithIcon
-        )
-        self._scope_combo.setMinimumContentsLength(10)
-        self._scope_combo.setSizePolicy(
-            QtWidgets.QSizePolicy.Ignored, QtWidgets.QSizePolicy.Fixed
-        )
-        self._scope_choices = _scope_choices_for_proto(conn, self.mask)
-        for label, scope in self._scope_choices:
-            self._scope_combo.addItem(label, scope)
-        scope_row.addWidget(self._scope_combo, 1)
-        options_layout.addLayout(scope_row)
-        self._scope_detail = QtWidgets.QLabel("")
-        self._scope_detail.setObjectName("MutedLabel")
-        self._scope_detail.setWordWrap(True)
-        self._scope_detail.setText(
-            _scope_detail_for_proto(SCOPE_APP, conn, self.mask)
-        )
-        self._scope_combo.currentIndexChanged.connect(self._on_scope_changed)
-        options_layout.addWidget(self._scope_detail)
-        block_row = QtWidgets.QHBoxLayout()
-        block_label = QtWidgets.QLabel("Block for:")
-        block_label.setObjectName("MutedLabel")
-        block_row.addWidget(block_label)
-        self._block_duration_combo = QtWidgets.QComboBox()
-        self._block_duration_combo.addItem("Always (undoable)", DURATION_ALWAYS)
-        self._block_duration_combo.addItem("While app is open", DURATION_UNTIL_RESTART)
-        block_row.addWidget(self._block_duration_combo, 1)
-        options_layout.addLayout(block_row)
-        self._options_widget.setVisible(False)
-        outer.addWidget(self._options_widget)
-
-        # Action buttons (wrap on narrow windows)
+        # Answers (wrap on narrow windows)
         button_holder = QtWidgets.QWidget()
         button_row = FlowLayout(button_holder, 8, 6)
         allow_once = QtWidgets.QPushButton("Allow once")
@@ -1379,25 +1360,51 @@ class PendingCard(QtWidgets.QFrame):
         always_allow.setObjectName("SecondaryButton")
         always_allow.setToolTip("Remember this permission until you remove it")
         block = QtWidgets.QPushButton("Block")
-        block.setObjectName("DangerButton")
+        block.setObjectName("DangerButton" if self.is_urgent() else "SecondaryButton")
         block.setToolTip("Block this app; you can undo or remove this permission later")
-        decide_later = QtWidgets.QPushButton("Decide later")
-        decide_later.setObjectName("GhostButton")
-        decide_later.setToolTip("Park this request; it stays waiting and no decision is made")
-        for btn in (allow_once, always_allow, block, decide_later):
+        skip = QtWidgets.QPushButton("Skip ›")
+        skip.setObjectName("GhostButton")
+        skip.setToolTip("Look at the next one. This one keeps waiting; nothing is decided.")
+        for btn in (allow_once, always_allow, block, skip):
             btn.setAutoDefault(False)
             btn.setDefault(False)
             btn.setFocusPolicy(Qt.TabFocus)
             btn.setMinimumHeight(32)
             btn.setMinimumWidth(0)
-        button_row.addWidget(allow_once)
-        button_row.addWidget(always_allow)
-        button_row.addWidget(block)
+        self._answer_buttons = [allow_once, always_allow, block]
+        for btn in self._answer_buttons:
+            button_row.addWidget(btn)
         outer.addWidget(button_holder)
 
+        # What the answer covers, and Skip
+        scope_row = QtWidgets.QHBoxLayout()
+        scope_row.setSpacing(8)
+        scope_label = QtWidgets.QLabel("Applies to:")
+        scope_label.setObjectName("MutedLabel")
+        scope_row.addWidget(scope_label)
+        self._scope_combo = QtWidgets.QComboBox()
+        self._scope_combo.setSizeAdjustPolicy(QtWidgets.QComboBox.AdjustToContents)
+        for label, scope in _scope_choices_for_proto(conn, self.mask):
+            self._scope_combo.addItem(label, scope)
+        scope_row.addWidget(self._scope_combo)
+        whats_btn = QtWidgets.QPushButton("Details")
+        whats_btn.setObjectName("LinkButton")
+        whats_btn.setCheckable(True)
+        whats_btn.setAutoDefault(False)
+        scope_row.addWidget(whats_btn)
+        scope_row.addStretch(1)
+        scope_row.addWidget(skip)
+        outer.addLayout(scope_row)
+        self._scope_detail = QtWidgets.QLabel(
+            _scope_detail_for_proto(SCOPE_APP, conn, self.mask)
+        )
+        self._scope_detail.setObjectName("MutedLabel")
+        self._scope_detail.setWordWrap(True)
+        self._scope_combo.currentIndexChanged.connect(self._on_scope_changed)
+        outer.addWidget(self._scope_detail)
+
         def current_scope() -> str:
-            data = self._scope_combo.currentData()
-            return data or SCOPE_APP
+            return self._scope_combo.currentData() or SCOPE_APP
 
         allow_once.clicked.connect(
             lambda: self.decided.emit(self._tokens, "allow", DURATION_ONCE, current_scope())
@@ -1413,42 +1420,33 @@ class PendingCard(QtWidgets.QFrame):
                 current_scope(),
             )
         )
-        decide_later.clicked.connect(lambda: self.park_toggled.emit(self.group.group_key))
+        skip.clicked.connect(lambda: self.park_toggled.emit(self.group.group_key))
 
         # Keyboard shortcuts only while focus is inside this card, to avoid
         # accidental global decisions.
-        shortcuts = [
+        for sequence, handler in (
             ("A", allow_once.click),
             ("Shift+A", always_allow.click),
             ("B", block.click),
-        ]
-        for sequence, handler in shortcuts:
+        ):
             sc = QtWidgets.QShortcut(QtGui.QKeySequence(sequence), self)
             sc.setContext(Qt.WidgetWithChildrenShortcut)
             sc.activated.connect(handler)
 
-        # Secondary row: Decide later / More choices / What is this? (wraps)
-        secondary_holder = QtWidgets.QWidget()
-        secondary = FlowLayout(secondary_holder, 6, 4)
-        more_btn = QtWidgets.QToolButton()
-        more_btn.setText("More choices")
-        more_btn.setCheckable(True)
-        more_btn.setAutoRaise(True)
-        more_btn.setToolTip("Choose a narrower permission or session-only block")
-        whats_btn = QtWidgets.QPushButton("What is this?")
-        whats_btn.setObjectName("LinkButton")
-        whats_btn.setCheckable(True)
-        whats_btn.setAutoDefault(False)
-        secondary.addWidget(decide_later)
-        secondary.addWidget(more_btn)
-        secondary.addWidget(whats_btn)
-        outer.addWidget(secondary_holder)
-
-        more_btn.toggled.connect(self._options_widget.setVisible)
         self._details_widget = QtWidgets.QWidget()
         details_layout = QtWidgets.QVBoxLayout(self._details_widget)
         details_layout.setContentsMargins(0, 4, 0, 0)
         details_layout.setSpacing(2)
+        block_row = QtWidgets.QHBoxLayout()
+        block_label = QtWidgets.QLabel("Block for:")
+        block_label.setObjectName("MutedLabel")
+        block_row.addWidget(block_label)
+        self._block_duration_combo = QtWidgets.QComboBox()
+        self._block_duration_combo.addItem("Always (undoable)", DURATION_ALWAYS)
+        self._block_duration_combo.addItem("While app is open", DURATION_UNTIL_RESTART)
+        block_row.addWidget(self._block_duration_combo)
+        block_row.addStretch(1)
+        details_layout.addLayout(block_row)
         self._detail_values = {}
         for label, value in _technical_details_for_proto(conn, self.controller, self.mask):
             row = QtWidgets.QHBoxLayout()
@@ -3532,8 +3530,8 @@ class AppCard(QtWidgets.QFrame):
             QtWidgets.QSizePolicy.Expanding, QtWidgets.QSizePolicy.Preferred
         )
         layout = QtWidgets.QVBoxLayout(self)
-        layout.setContentsMargins(8, 4, 10, 6)
-        layout.setSpacing(4)
+        layout.setContentsMargins(6, 1, 6, 1)
+        layout.setSpacing(0)
         top_row = QtWidgets.QHBoxLayout()
         top_row.setSpacing(8)
         has_children = bool(
@@ -3565,19 +3563,10 @@ class AppCard(QtWidgets.QFrame):
         self._icon_label = icon_label
         top_row.addWidget(icon_label, 0, Qt.AlignVCenter)
 
-        text_col = QtWidgets.QVBoxLayout()
-        text_col.setSpacing(1)
-        name_row = QtWidgets.QHBoxLayout()
-        name_row.setSpacing(7)
         self._name_label = ElidedLabel("")
         self._name_label.setObjectName("CardTitle")
         self._name_label.set_full_text(self._display_name(app_data))
-        name_row.addWidget(self._name_label, 1)
-        badge_text, kind = self._badge_info(app_data)
-        badge_label = make_badge(badge_text, kind)
-        self._badge_label = badge_label
-        name_row.addWidget(badge_label, 0, Qt.AlignVCenter)
-        text_col.addLayout(name_row)
+        top_row.addWidget(self._name_label, 1)
         subtitle_bits = self._subtitle_text(app_data)
         subtitle = ElidedLabel("")
         subtitle.setObjectName("MutedLabel")
@@ -3588,8 +3577,11 @@ class AppCard(QtWidgets.QFrame):
             description or " · ".join(subtitle_bits)
         )
         subtitle.setToolTip(tooltip)
-        text_col.addWidget(subtitle)
-        top_row.addLayout(text_col, 1)
+        top_row.addWidget(subtitle, 1)
+        badge_text, kind = self._badge_info(app_data)
+        self._badge_label = make_badge(badge_text, kind)
+        self._badge_label.setVisible(self._shows_badge(app_data))
+        top_row.addWidget(self._badge_label, 0, Qt.AlignVCenter)
         layout.addLayout(top_row)
         self.refresh_icons()
 
@@ -3618,7 +3610,7 @@ class AppCard(QtWidgets.QFrame):
                 )
                 btn.setAutoDefault(False)
                 btn.setCursor(Qt.PointingHandCursor)
-                btn.setFixedHeight(23)
+                btn.setMinimumHeight(23)
                 btn.setMinimumWidth(0)
                 btn.setSizePolicy(
                     QtWidgets.QSizePolicy.MinimumExpanding,
@@ -3631,11 +3623,7 @@ class AppCard(QtWidgets.QFrame):
                 choices_layout.addWidget(btn)
                 self._buttons[value] = btn
             self._sync_buttons()
-            controls_row = QtWidgets.QHBoxLayout()
-            controls_row.setContentsMargins(0, 0, 0, 0)
-            controls_row.addStretch(1)
-            controls_row.addWidget(choices, 0, Qt.AlignRight)
-            layout.addLayout(controls_row)
+            top_row.addWidget(choices, 0, Qt.AlignVCenter)
             self._choices_frame = choices
         else:
             self._buttons = {}
@@ -3702,7 +3690,12 @@ class AppCard(QtWidgets.QFrame):
             return "Allowed", "allowed"
         if state == "blocked":
             return "Blocked", "blocked"
-        return "Asks each time", "neutral"
+        return "Ask me", "neutral"
+
+    @staticmethod
+    def _shows_badge(app_data: dict) -> bool:
+        """The buttons already say Allowed, Blocked or Ask me."""
+        return bool(app_data.get("pending_count")) or not app_data.get("identifier")
 
     @staticmethod
     def _subtitle_text(app_data: dict) -> list[str]:
@@ -3718,9 +3711,7 @@ class AppCard(QtWidgets.QFrame):
         if app_data.get("rules"):
             count = len(app_data["rules"])
             subtitle_bits.append(f"{count} permission" + ("s" if count != 1 else ""))
-        if app_data.get("pending_count", 0):
-            subtitle_bits.append(f"{app_data['pending_count']} waiting")
-        if not subtitle_bits:
+        if not subtitle_bits and not app_data.get("pending_count"):
             subtitle_bits.append("No connections")
         return subtitle_bits
 
@@ -3733,6 +3724,7 @@ class AppCard(QtWidgets.QFrame):
             self._name_label.set_full_text(name)
         badge_text, kind = self._badge_info(app_data)
         _update_badge(self._badge_label, badge_text, kind)
+        self._badge_label.setVisible(self._shows_badge(app_data))
         subtitle_text = " · ".join(self._subtitle_text(app_data))
         if self._subtitle_label.full_text() != subtitle_text:
             self._subtitle_label.set_full_text(subtitle_text)
@@ -3912,7 +3904,7 @@ class AppDetailDrawer(QtWidgets.QFrame):
             state_text = {
                 "allowed": "Internet access: Allowed",
                 "blocked": "Internet access: Blocked",
-            }.get(state, "Internet access: Asks each time")
+            }.get(state, "Internet access: Asks you")
         summary = QtWidgets.QLabel(state_text)
         summary.setWordWrap(True)
         col.addWidget(summary)
@@ -4002,6 +3994,42 @@ class AppDetailDrawer(QtWidgets.QFrame):
             self._content.addWidget(note)
         self.setVisible(True)
         preserve_scroll(self._scroll, scroll_pos)
+
+
+class EventRow(QtWidgets.QFrame):
+    """One line in the waiting list or the block history."""
+
+    action_requested = pyqtSignal()
+
+    def __init__(self, icon, title: str, subtitle: str, action: str = "", parent=None):
+        super().__init__(parent)
+        self.setObjectName("EventRow")
+        layout = QtWidgets.QHBoxLayout(self)
+        layout.setContentsMargins(8, 4, 8, 4)
+        layout.setSpacing(8)
+        icon_label = QtWidgets.QLabel()
+        icon_label.setPixmap(icon)
+        layout.addWidget(icon_label)
+        text = QtWidgets.QVBoxLayout()
+        text.setSpacing(1)
+        self.title_label = ElidedLabel("")
+        self.title_label.setObjectName("CardTitle")
+        self.title_label.set_full_text(title)
+        text.addWidget(self.title_label)
+        self.subtitle_label = ElidedLabel("")
+        self.subtitle_label.setObjectName("MutedLabel")
+        self.subtitle_label.set_full_text(subtitle)
+        text.addWidget(self.subtitle_label)
+        layout.addLayout(text, 1)
+        self.action_button = None
+        if action:
+            self.action_button = QtWidgets.QPushButton(action)
+            self.action_button.setObjectName("SecondaryButton")
+            self.action_button.setAutoDefault(False)
+            self.action_button.setAccessibleName(f"{action} — {title}")
+            self.action_button.clicked.connect(self.action_requested.emit)
+            layout.addWidget(self.action_button)
+        self.setAccessibleName(f"{title}, {subtitle}")
 
 
 # ---------------------------------------------------------------------------

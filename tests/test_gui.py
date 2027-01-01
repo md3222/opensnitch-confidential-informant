@@ -22,6 +22,7 @@ from gatekeeper.gui import netwatch_model as nm
 from gatekeeper.gui.controller import CoreBridge, GatekeeperController
 from gatekeeper.gui.main_window import MainWindow
 from gatekeeper.gui.theme import apply_theme
+from gatekeeper.gui.pages import PROMPT_HOLD_MS  # noqa: E402
 from gatekeeper.gui.widgets import AdvancedDialog, AppCard, WelcomeDialog
 from gatekeeper.proto_bridge import (
     ACTION_ALLOW,
@@ -253,14 +254,14 @@ class PendingFlowTests(_GuiTestBase):
         self.assertEqual(
             self.window.windowTitle(), "(!) Gatekeeper — 1 decision waiting"
         )
-        self.assertTrue(self.window.activity_page.pending_banner.isVisible())
-        self.assertIn("1 app is waiting", self.window.activity_page.pending_banner.title.text())
+        self.assertTrue(self.window.activity_page.pending_scroll.isVisible())
         cards = self.window.activity_page._pending_cards
         self.assertEqual(len(cards), 1)
         card = cards[0]
         texts = [lbl.text() for lbl in card.findChildren(QtWidgets.QLabel)]
-        self.assertTrue(any("Firefox has tried 2 times — still waiting" in t for t in texts))
-        self.assertTrue(any("Waiting since" in t for t in texts))
+        self.assertTrue(any("Firefox has tried 2 times to connect to" in t for t in texts))
+        self.assertIn("1 of 1 waiting", texts)
+        self.assertIn("Waiting since", card._time_label.toolTip())
         self.assertFalse(any("remaining" in t.lower() for t in texts))
         # Frozen: no timer, no default decision, no CHANGE_RULE sent.
         _pump(self.app, 500)
@@ -296,7 +297,7 @@ class PendingFlowTests(_GuiTestBase):
         self.assertEqual(len(daemon.notifications_snapshot()), 0)
         self.assertEqual(self.controller.pending, [])
         self.assertEqual(self.window.windowTitle(), "Gatekeeper — Protection on")
-        self.assertFalse(self.window.activity_page.pending_banner.isVisible())
+        self.assertFalse(self.window.activity_page.pending_scroll.isVisible())
         self.assertEqual(self.window.activity_page._pending_cards, [])
         _wait_until(
             self.app,
@@ -310,7 +311,7 @@ class PendingFlowTests(_GuiTestBase):
         # Block while app is open + Undo (deletes after daemon OK).
         fut3 = daemon.send_askrule(make_connection("firefox", "example.org"))
         _wait_until(self.app, lambda: len(self.controller.pending) == 1)
-        _pump(self.app, 150)
+        _pump(self.app, PROMPT_HOLD_MS + 150)
         card = self.window.activity_page._pending_cards[0]
         combos = card.findChildren(QtWidgets.QComboBox)
         self.assertGreaterEqual(len(combos), 2)
@@ -350,8 +351,8 @@ class PendingFlowTests(_GuiTestBase):
         _pump(self.app, 150)
         card = self.window.activity_page._pending_cards[0]
         buttons = self.card_buttons(card)
-        self.assertIn("Decide later", buttons)
-        buttons["Decide later"].click()
+        self.assertIn("Skip ›", buttons)
+        buttons["Skip ›"].click()
         _pump(self.app, 120)
         self.assertEqual(len(self.controller.pending), 1)
         self.assertEqual(
@@ -1241,7 +1242,7 @@ class NewUiRequestTests(_GuiTestBase):
         # Alert disappears immediately, without waiting for the daemon RPC.
         self.assertEqual(self.controller.pending, [])
         self.assertEqual(page._pending_cards, [])
-        self.assertFalse(page.pending_banner.isVisible())
+        self.assertFalse(page.pending_scroll.isVisible())
         rule = fut.result(timeout=4)
         self.assertEqual(rule.action, ACTION_ALLOW)
         self.assertEqual(rule.duration, DURATION_ALWAYS)
@@ -1250,13 +1251,14 @@ class NewUiRequestTests(_GuiTestBase):
             lambda: any(r.name == rule.name for r in self.controller.rules),
         )
 
-    def test_pending_banner_click_opens_decision_dialog(self):
+    def test_notification_click_opens_decision_dialog(self):
         daemon = self.connect_daemon()
         fut = daemon.send_askrule(make_connection("firefox", "example.org"))
         _wait_until(self.app, lambda: len(self.controller.pending) == 1)
         _pump(self.app, 120)
         page = self.window.activity_page
-        page.pending_banner.clicked.emit()
+        key = self.controller.pending_groups()[0].group_key
+        self.window._on_notification_activated(key)
         _pump(self.app, 80)
         dialog = page._decision_dialog
         self.assertIsNotNone(dialog)
@@ -1375,9 +1377,11 @@ class NewUiRequestTests(_GuiTestBase):
         _wait_until(self.app, lambda: len(self.controller.pending) == 1)
         _pump(self.app, 120)
         before_rules = sorted(r.name for r in self.controller.rules)
-        self.assertTrue(self.window.bypass_btn.isEnabled())
-        self.assertEqual(self.window.bypass_btn.text(), "Bypass Gatekeeper")
-        self.window.bypass_btn.click()
+        self.assertTrue(self.window.bypass_action.isEnabled())
+        self.assertEqual(
+            self.window.bypass_action.text(), "Bypass until I turn it back on"
+        )
+        self.window.bypass_action.trigger()
         _wait_until(
             self.app,
             lambda: len(self.controller.pending) == 0,
@@ -1393,9 +1397,9 @@ class NewUiRequestTests(_GuiTestBase):
         )
         self.assertEqual(self.controller.pending, [])
         self.assertEqual(sorted(r.name for r in self.controller.rules), before_rules)
-        self.assertTrue(self.window.bypass_btn.isChecked())
+        self.assertEqual(self.window.bypass_action.text(), "Restore protection")
         self.assertEqual(
-            self.window.bypass_btn.text(), "Bypass on — restore protection"
+            self.window.protection_pill.text(), "Bypassed — not checking"
         )
         self.assertEqual(self.window.windowTitle(), "Gatekeeper — Bypassed — not checking")
         # The Settings button is the same one-click bypass toggle.
@@ -1406,8 +1410,10 @@ class NewUiRequestTests(_GuiTestBase):
         settings.toggle_btn.click()
         _wait_until(self.app, lambda: self.controller.protected)
         _pump(self.app, 120)
-        self.assertFalse(self.window.bypass_btn.isChecked())
-        self.assertEqual(self.window.bypass_btn.text(), "Bypass Gatekeeper")
+        self.assertEqual(
+            self.window.bypass_action.text(), "Bypass until I turn it back on"
+        )
+        self.assertEqual(self.window.protection_pill.text(), "Protection on")
         self.assertEqual(
             settings.toggle_btn.text(), "Bypass Gatekeeper (allow everything)"
         )
@@ -1636,7 +1642,7 @@ class NoFlickerTests(_GuiTestBase):
         self.assertIs(page._pending_cards[0], card)
         self.assertEqual(card.group.count, 2)
         self.assertIn("has tried 2 times", card._title_label.text())
-        self.assertIn("still waiting", card._title_label.text())
+        self.assertEqual(card._position_label.text(), "1 of 1 waiting")
 
         tokens = self.controller.pending_groups()[0].tokens
         self.assertTrue(
@@ -2049,7 +2055,6 @@ class HardeningUiTests(_GuiTestBase):
         page = self.window.activity_page
         page.set_search("no-such-pending-zzz")
         _pump(self.app, 120)
-        self.assertTrue(page.pending_banner.isVisible())
         self.assertTrue(page.pending_scroll.isVisible())
         self.assertEqual(page._pending_cards, [])
         labels = [

@@ -282,7 +282,7 @@ class ThemeTests(GuiSupportTestCase):
         "#PageTitle",
         "#SectionTitle",
         "#Card",
-        "#PendingBanner",
+        "#PromptCard",
         "#PendingCard",
         "#PendingRow",
         "#InspectorDrawer",

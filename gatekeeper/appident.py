@@ -976,6 +976,9 @@ def app_identity_key(
     """
     try:
         raw = path if isinstance(path, str) else str(path or "")
+        versioned = any_version_pattern(raw)
+        if versioned:
+            return versioned
         family, canonical = _canonical_identity(raw, args)
         if not family:
             return raw
@@ -1005,3 +1008,58 @@ def app_identity_key(
             return path if isinstance(path, str) else str(path or "")
         except Exception:
             return ""
+
+
+# ---------------------------------------------------------------------------
+# Apps installed as one file per version
+# ---------------------------------------------------------------------------
+
+# Claude Code runs from <home>/.local/share/claude/versions/2.1.358, so its
+# program name is a version number and its path changes with every update.
+_VERSION_DIR_RE = re.compile(
+    r"(/(?:[^/\x00]+/)+\.local/share/claude/versions)/[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}"
+)
+_VERSION_SUFFIX = r"/[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$"
+VERSIONED_APP_NAME = "Claude Code"
+VERSIONED_APP_DESCRIPTION = "AI coding assistant"
+
+
+def any_version_pattern(path: object) -> str:
+    """Return the regexp matching every version of this app, or ``""``.
+
+    Accepts a program path or a pattern this function returned before.  The
+    pattern is anchored and only matches version-numbered files directly in
+    the same install folder.
+    """
+    text = str(path or "")
+    match = _VERSION_DIR_RE.fullmatch(text)
+    if match is not None:
+        return "^" + re.escape(match.group(1)) + _VERSION_SUFFIX
+    return text if _version_dir(text) else ""
+
+
+def _version_dir(pattern: str) -> str:
+    if not (pattern.startswith("^") and pattern.endswith(_VERSION_SUFFIX)):
+        return ""
+    escaped = pattern[1 : -len(_VERSION_SUFFIX)]
+    folder = re.sub(r"\\(.)", r"\1", escaped)
+    if re.escape(folder) != escaped:
+        return ""
+    return folder if _VERSION_DIR_RE.fullmatch(folder + "/0.0.0") else ""
+
+
+def app_version(path: object) -> str:
+    """The version number when *path* is one version of a versioned app."""
+    text = str(path or "")
+    return text.rsplit("/", 1)[1] if _VERSION_DIR_RE.fullmatch(text) else ""
+
+
+def newest_version_path(pattern: str) -> str:
+    """The newest installed file matching an any-version pattern."""
+    folder = _version_dir(pattern)
+    try:
+        names = [n for n in os.listdir(folder) if app_version(f"{folder}/{n}")]
+    except OSError:
+        names = []
+    newest = max(names, key=lambda n: tuple(map(int, n.split("."))), default="0.0.0")
+    return f"{folder}/{newest}"

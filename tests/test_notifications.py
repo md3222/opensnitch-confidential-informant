@@ -861,7 +861,7 @@ class NotificationAndBypassTests(unittest.TestCase):
 
             self.window._set_bypass(True)
             self.assertEqual(fake.events, [("interception", False)])
-            self.assertFalse(self.window.bypass_btn.isEnabled())
+            self.assertFalse(self.window.bypass_action.isEnabled())
             self.assertFalse(self.window.tray_bypass_action.isEnabled())
             self.assertIsNotNone(fake.callback)
 
@@ -878,8 +878,8 @@ class NotificationAndBypassTests(unittest.TestCase):
             self.assertNotIn(4, released)
             self.assertTrue(any("3 waiting connections allowed once" in t for t in toasts))
             self.assertTrue(any("1 new waiting connection" in t for t in toasts))
-            self.assertTrue(self.window.bypass_btn.isEnabled())
-            self.assertTrue(self.window.bypass_btn.isChecked())
+            self.assertTrue(self.window.bypass_action.isEnabled())
+            self.assertEqual(self.window.bypass_action.text(), "Restore protection")
             self.assertEqual(
                 self.window.windowTitle(), "Gatekeeper — Bypassed — not checking"
             )
@@ -970,8 +970,8 @@ class NotificationAndBypassTests(unittest.TestCase):
                     for t in toasts
                 )
             )
-            self.assertTrue(self.window.bypass_btn.isEnabled())
-            self.assertFalse(self.window.bypass_btn.isChecked())
+            self.assertTrue(self.window.bypass_action.isEnabled())
+            self.assertNotEqual(self.window.bypass_action.text(), "Restore protection")
         finally:
             self.window.controller = self.original_controller
 
@@ -994,7 +994,7 @@ class NotificationAndBypassTests(unittest.TestCase):
         self.assertEqual(
             self.window.tray_bypass_action.text(), "Restore protection"
         )
-        self.assertTrue(self.window.bypass_btn.isEnabled())
+        self.assertTrue(self.window.bypass_action.isEnabled())
 
         self.window._on_status_changed(
             {"connected": False, "firewall_running": False}
@@ -1008,7 +1008,7 @@ class NotificationAndBypassTests(unittest.TestCase):
         self.assertEqual(
             self.window.tray_status_action.text(), "Protection off — not connected"
         )
-        self.assertFalse(self.window.bypass_btn.isEnabled())
+        self.assertFalse(self.window.bypass_action.isEnabled())
         self.assertFalse(self.window.tray_bypass_action.isEnabled())
 
 

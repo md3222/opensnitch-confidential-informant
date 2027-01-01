@@ -42,7 +42,7 @@ class ThemePresetTests(unittest.TestCase):
         "#PageTitle",
         "#SectionTitle",
         "#Card",
-        "#PendingBanner",
+        "#PromptCard",
         "#PendingCard",
         "#PendingRow",
         "#InspectorDrawer",

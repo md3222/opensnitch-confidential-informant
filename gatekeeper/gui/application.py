@@ -431,6 +431,10 @@ def main(argv: list[str] | None = None) -> int:
     settings = QSettings("Gatekeeper", "Gatekeeper")
     try:
         theme_setting = settings.value("ui/theme", "auto")
+        theme.set_sizes(
+            settings.value("ui/density", "compact"),
+            settings.value("ui/text_size", "normal"),
+        )
     except Exception:
         theme_setting = "auto"
     apply_theme(app, theme_setting)

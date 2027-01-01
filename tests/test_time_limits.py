@@ -158,8 +158,8 @@ class WindowTimeLimitTests(unittest.TestCase):
         clock.start()
         self.addCleanup(clock.stop)
         self.window._on_status_changed(ON)
-        self.assertFalse(self.window.timed_bypass_btn.isHidden())
-        self.window.timed_bypass_btn.click()
+        self.assertTrue(self.window.timed_bypass_action.isVisible())
+        self.window.timed_bypass_action.trigger()
         self.assertIsNone(self.window._bypass_deadline)  # not before it worked
         self.callback(OperationResult(True))
 
@@ -167,8 +167,8 @@ class WindowTimeLimitTests(unittest.TestCase):
         self._start_timed()
         self.assertEqual(self.calls, [False])
         self.assertEqual(self.window._bypass_deadline, 1900.0)
-        self.assertTrue(self.window.timed_bypass_btn.isHidden())
-        self.assertEqual(self.window.bypass_btn.text(), "Restore · 15:00")
+        self.assertFalse(self.window.timed_bypass_action.isVisible())
+        self.assertEqual(self.window.protection_pill.text(), "Bypassed · 15:00 left")
         self.assertTrue(any("for 15 minutes" in t for t in self.toasts))
         self.clock = 1899.0
         self.window._on_bypass_tick()
@@ -212,13 +212,13 @@ class WindowTimeLimitTests(unittest.TestCase):
         self.callback(OperationResult(True))
         self.assertIsNone(self.window._bypass_deadline)
         self.assertEqual(
-            self.window.bypass_btn.text(), "Bypass on — restore protection"
+            self.window.protection_pill.text(), "Bypassed — not checking"
         )
 
     def test_failed_bypass_starts_no_timer(self):
         self._start_timed()
         self.window._on_status_changed(ON)
-        self.window.timed_bypass_btn.click()
+        self.window.timed_bypass_action.trigger()
         self.callback(OperationResult(False, "refused"))
         self.assertIsNone(self.window._bypass_deadline)
 

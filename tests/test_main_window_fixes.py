@@ -140,7 +140,7 @@ class MainWindowFixTests(unittest.TestCase):
         self.window._on_status_changed(
             {"connected": False, "firewall_running": False}
         )
-        self.assertFalse(self.window.bypass_btn.isEnabled())
+        self.assertFalse(self.window.bypass_action.isEnabled())
         self.assertFalse(self.window.tray_bypass_action.isEnabled())
         self.assertTrue(self.window.settings_page.toggle_btn.isEnabled())
 
@@ -148,7 +148,7 @@ class MainWindowFixTests(unittest.TestCase):
         self.assertFalse(self.window.settings_page.toggle_btn.isEnabled())
         self.window._end_bypass_transition()
         self.assertTrue(self.window.settings_page.toggle_btn.isEnabled())
-        self.assertFalse(self.window.bypass_btn.isEnabled())
+        self.assertFalse(self.window.bypass_action.isEnabled())
 
     def test_bypass_fallback_keeps_learn_false_without_ignore_stale(self):
         class LearnOnlyController:

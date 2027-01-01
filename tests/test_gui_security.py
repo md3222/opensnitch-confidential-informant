@@ -765,7 +765,7 @@ class EnrichmentRefreshTests(_WidgetTestCase):
             card = page._pending_cards[0]
             card._details_widget.setVisible(True)
             self.assertEqual(card._detail_values["Owner / location"].text(), "Owner One · United States · AS64500")
-            self.assertEqual(card._dest_label.text(), "To: Owner One — United States")
+            self.assertIn("connect to Owner One — United States", card._title_label.text())
 
             dialog = page.open_decision_dialog()
             self.assertIn("Owner One", dialog._dest_label.text())
@@ -788,7 +788,7 @@ class EnrichmentRefreshTests(_WidgetTestCase):
                 card._detail_values["Owner / location"].text(),
                 "New Owner LLC · Newland · AS99999",
             )
-            self.assertEqual(card._dest_label.text(), "To: New Owner LLC — Newland")
+            self.assertIn("connect to New Owner LLC — Newland", card._title_label.text())
             self.assertIs(page._decision_dialog, dialog)
             self.assertIn("New Owner LLC", dialog._dest_label.text())
 
@@ -815,7 +815,7 @@ class EnrichmentRefreshTests(_WidgetTestCase):
                 )
             )
             self.assertIs(page._pending_cards[0], card)
-            self.assertIn("Snapshot Owner", card._dest_label.text())
+            self.assertIn("Snapshot Owner", card._title_label.text())
         finally:
             page._timer.stop()
 

@@ -20,7 +20,12 @@ import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
-from ..appident import interpreter_identity
+from ..appident import (
+    VERSIONED_APP_DESCRIPTION,
+    VERSIONED_APP_NAME,
+    any_version_pattern,
+    interpreter_identity,
+)
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from PyQt5.QtGui import QIcon
@@ -517,6 +522,14 @@ def app_info(process_path: str, process_args: Sequence[str] = ()) -> AppInfo:
     try:
         raw = effective_path.strip()
         basename = os.path.basename(raw).lower() if raw else ""
+
+        if any_version_pattern(raw):
+            return AppInfo(
+                name=VERSIONED_APP_NAME,
+                icon_name="utilities-terminal",
+                description=VERSIONED_APP_DESCRIPTION,
+                path=effective_path,
+            )
 
         # Interpreters (java, python3, node, electron) host many unrelated
         # applications; prefer the concrete identity derived from their args.

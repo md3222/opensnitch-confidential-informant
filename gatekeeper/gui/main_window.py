@@ -14,6 +14,7 @@ from PyQt5.QtCore import Qt, pyqtSignal
 from PyQt5.QtWidgets import QApplication
 
 from .. import netcommon
+from ..blocklog import REASON_RULE
 from ..proto_bridge import DURATION_ONCE
 from . import favicons, icons, theme
 from .appinfo import app_info
@@ -119,6 +120,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self._bypass_timer = QtCore.QTimer(self)
         self._bypass_timer.setInterval(1000)
         self._bypass_timer.timeout.connect(self._on_bypass_tick)
+        # Quiet mode: when it started, and the _bypass_clock() value at which it
+        # ends (None while on means "until turned off").
+        self._quiet_since: float | None = None
+        self._quiet_deadline: float | None = None
+        self._quiet_off_actions: list = []
+        self._quiet_timer = QtCore.QTimer(self)
+        self._quiet_timer.setInterval(1000)
+        self._quiet_timer.timeout.connect(self._on_quiet_tick)
         self._seen_expired: set = {
             item.token
             for item in controller.missed
@@ -267,37 +276,17 @@ class MainWindow(QtWidgets.QMainWindow):
         self.protection_pill.setObjectName("StatusPillOff")
         self.protection_pill.setCursor(Qt.PointingHandCursor)
         self.protection_pill.setAutoDefault(False)
-        self.protection_pill.clicked.connect(self._on_protection_pill_clicked)
         hl.addWidget(self.protection_pill)
+        self._build_shield_menu()
 
-        self.bypass_btn = QtWidgets.QPushButton("Bypass Gatekeeper")
-        self.bypass_btn.setObjectName("FilterChip")
-        self.bypass_btn.setCheckable(True)
-        self.bypass_btn.setAutoDefault(False)
-        self.bypass_btn.setCursor(Qt.PointingHandCursor)
-        self.bypass_btn.setToolTip(
-            "Immediately let all connections through: releases waiting alerts as "
-            "Allow once and pauses OpenSnitch interception until you restore "
-            "protection. Existing permissions are kept."
-        )
-        self.bypass_btn.clicked.connect(self._on_bypass_clicked)
-        hl.addWidget(self.bypass_btn)
-
-        self.timed_bypass_btn = QtWidgets.QPushButton(
-            f"{TIMED_BYPASS_MINUTES} min"
-        )
-        self.timed_bypass_btn.setObjectName("FilterChip")
-        self.timed_bypass_btn.setAutoDefault(False)
-        self.timed_bypass_btn.setCursor(Qt.PointingHandCursor)
-        self.timed_bypass_btn.setAccessibleName(
-            f"Bypass Gatekeeper for {TIMED_BYPASS_MINUTES} minutes"
-        )
-        self.timed_bypass_btn.setToolTip(
-            f"Let all connections through for {TIMED_BYPASS_MINUTES} minutes, then "
-            "turn protection back on automatically."
-        )
-        self.timed_bypass_btn.clicked.connect(self._on_timed_bypass_clicked)
-        hl.addWidget(self.timed_bypass_btn)
+        self.quiet_btn = QtWidgets.QPushButton("")
+        self.quiet_btn.setObjectName("FilterChip")
+        self.quiet_btn.setAutoDefault(False)
+        self.quiet_btn.setCursor(Qt.PointingHandCursor)
+        self.quiet_btn.setToolTip("Quiet mode is on. Click to turn it off.")
+        self.quiet_btn.clicked.connect(lambda: self.end_quiet_mode())
+        self.quiet_btn.setVisible(False)
+        hl.addWidget(self.quiet_btn)
         hl.addStretch(1)
 
         self.telemetry_label = QtWidgets.QLabel("↑ —  ↓ —")
@@ -452,6 +441,10 @@ class MainWindow(QtWidgets.QMainWindow):
         # Wire page signals ----------------------------------------------
         self.activity_page.restart_protection_requested.connect(self.restart_protection)
         self.activity_page.protection_details_requested.connect(self._show_protection_details)
+        self.activity_page.show_permission_requested.connect(self._show_permission)
+        self.activity_page.allow_app_requested.connect(
+            lambda path: self.apps_page._on_master_requested(path, "allowed")
+        )
         self.settings_page.restart_protection_requested.connect(self.restart_protection)
         self.settings_page.details_requested.connect(self._show_protection_details)
         self.settings_page.show_welcome_requested.connect(lambda: self.show_welcome(force=True))
@@ -461,6 +454,120 @@ class MainWindow(QtWidgets.QMainWindow):
         self.settings_page.theme_changed.connect(self._on_theme_changed)
 
         self._select_page(0, focus=False)
+
+    def _build_shield_menu(self) -> None:
+        """One button for everything that changes protection."""
+        menu = QtWidgets.QMenu(self.protection_pill)
+        menu.setToolTipsVisible(True)
+        self.timed_bypass_action = menu.addAction(
+            f"Bypass for {TIMED_BYPASS_MINUTES} minutes"
+        )
+        self.timed_bypass_action.setToolTip(
+            f"Let everything through for {TIMED_BYPASS_MINUTES} minutes, then "
+            "turn protection back on automatically."
+        )
+        self.timed_bypass_action.triggered.connect(self._on_timed_bypass_clicked)
+        self.bypass_action = menu.addAction("Bypass until I turn it back on")
+        self.bypass_action.setToolTip(
+            "Let everything through, including what is waiting now, until you "
+            "restore protection. Existing permissions are kept."
+        )
+        self.bypass_action.triggered.connect(self._on_bypass_clicked)
+        self.restart_action = menu.addAction("Restart protection…")
+        self.restart_action.triggered.connect(self.restart_protection)
+        menu.addSeparator()
+        self.quiet_menu = self._add_quiet_menu(menu)
+        menu.addSeparator()
+        menu.addAction("Protection details").triggered.connect(
+            self._show_protection_details
+        )
+        self.protection_pill.setMenu(menu)
+
+    # -- quiet mode --------------------------------------------------------
+
+    def _add_quiet_menu(self, menu):
+        quiet = menu.addMenu("Quiet mode (no popups)")
+        quiet.setToolTipsVisible(True)
+        for label, minutes in (
+            ("For 1 hour", 60),
+            ("For 2 hours", 120),
+            ("Until I turn it off", None),
+        ):
+            action = quiet.addAction(label)
+            action.setToolTip(
+                "Hides popups. Requests you don't answer in about 2 minutes, and "
+                "new apps that connect meanwhile, get OpenSnitch's default action."
+            )
+            action.triggered.connect(
+                lambda _checked=False, m=minutes: self.start_quiet_mode(m)
+            )
+        quiet.addSeparator()
+        off = quiet.addAction("Turn off quiet mode")
+        off.triggered.connect(lambda: self.end_quiet_mode())
+        self._quiet_off_actions.append(off)
+        off.setEnabled(False)
+        return quiet
+
+    def is_quiet(self) -> bool:
+        return self._quiet_since is not None
+
+    def start_quiet_mode(self, minutes: float | None) -> None:
+        """Hold popups. Not saved: a restart always turns popups back on."""
+        if self._quiet_since is None:
+            self._quiet_since = time.time()
+        self._quiet_deadline = (
+            None if minutes is None else _bypass_clock() + minutes * 60.0
+        )
+        self._quiet_timer.start()
+        self._close_all_notifications()
+        self._sync_quiet_controls()
+        outcome = unanswered_outcome_text(self.controller)
+        self.show_toast(
+            f"Quiet mode is on. Anything new that you don't answer is {outcome}.",
+            None,
+            8000,
+        )
+
+    def end_quiet_mode(self) -> None:
+        if self._quiet_since is None:
+            return
+        since, self._quiet_since = self._quiet_since, None
+        self._quiet_deadline = None
+        self._quiet_timer.stop()
+        self._sync_quiet_controls()
+        count = sum(
+            1
+            for entry in self.controller.block_history()
+            if entry.last_at >= since and entry.reason != REASON_RULE
+        )
+        text = "Quiet mode is off."
+        if count:
+            things = "1 app or site was" if count == 1 else f"{count} apps or sites were"
+            text += f" {things} blocked without your answer. See What got blocked."
+        self.show_toast(text, None, 10000)
+        # Anything still waiting may notify now.
+        self._flush_pending_notifications()
+
+    def _on_quiet_tick(self) -> None:
+        if (
+            self._quiet_deadline is not None
+            and _bypass_clock() >= self._quiet_deadline
+        ):
+            self.end_quiet_mode()
+        else:
+            self._sync_quiet_controls()
+
+    def _sync_quiet_controls(self) -> None:
+        text = "Quiet"
+        if self._quiet_deadline is not None:
+            left = max(0, int(self._quiet_deadline - _bypass_clock())) // 60 + 1
+            text = f"Quiet · {left // 60}:{left % 60:02d}"
+        self.quiet_btn.setText(text)
+        self.quiet_btn.setVisible(self.is_quiet())
+        for action in self._quiet_off_actions:
+            action.setEnabled(self.is_quiet())
+        self._tray_sig = None
+        self._refresh_tray_and_title()
 
     def _chrome_color(self, role: str = "icon") -> QtGui.QColor:
         try:
@@ -864,6 +971,7 @@ class MainWindow(QtWidgets.QMainWindow):
             f"Bypass for {TIMED_BYPASS_MINUTES} minutes"
         )
         self.tray_timed_bypass_action.triggered.connect(self._on_timed_bypass_clicked)
+        self._add_quiet_menu(self.tray_menu)
         self.tray_menu.addSeparator()
         open_action = self.tray_menu.addAction("Open Gatekeeper")
         open_action.triggered.connect(lambda: self.open_window(go_activity=True))
@@ -908,11 +1016,6 @@ class MainWindow(QtWidgets.QMainWindow):
                 want_search = 160  # make room for the countdown
             if self.search.width() != want_search or self.search.maximumWidth() != want_search:
                 self.search.setFixedWidth(want_search)
-        if hasattr(self, "timed_bypass_btn"):
-            # Too narrow for it below this; the tray menu always offers it.
-            self.timed_bypass_btn.setVisible(
-                width >= 1040 and self._protection_state() == "protected"
-            )
 
     def _select_page(self, index: int, focus: bool = True) -> None:
         index = max(0, min(len(self.pages) - 1, index))
@@ -941,6 +1044,13 @@ class MainWindow(QtWidgets.QMainWindow):
         self.open_window(go_activity=True)
         if self.controller.pending_groups():
             self.activity_page.open_decision_dialog()
+
+    def _show_permission(self, rule_name: str) -> None:
+        self.search.clear()
+        self._select_page(2)
+        QtCore.QTimer.singleShot(
+            0, lambda: self.permissions_page.reveal(rule_name)
+        )
 
     def _on_search_changed(self, text: str) -> None:
         for page in (
@@ -1027,14 +1137,16 @@ class MainWindow(QtWidgets.QMainWindow):
     def _sync_bypass_controls(self) -> None:
         connected = bool(self._status.get("connected"))
         enabled = bool(connected and not self._bypass_in_flight)
-        if hasattr(self, "bypass_btn"):
-            self.bypass_btn.setEnabled(enabled)
+        if hasattr(self, "bypass_action"):
+            self.bypass_action.setEnabled(enabled)
+            self.restart_action.setVisible(not connected)
         if hasattr(self, "tray_bypass_action"):
             self.tray_bypass_action.setEnabled(enabled)
         # A timed bypass only makes sense while protection is on.
         can_time = self._protection_state() == "protected"
-        if hasattr(self, "timed_bypass_btn"):
-            self.timed_bypass_btn.setEnabled(enabled and can_time)
+        if hasattr(self, "timed_bypass_action"):
+            self.timed_bypass_action.setVisible(can_time)
+            self.timed_bypass_action.setEnabled(enabled and can_time)
             self._apply_responsive_header()
         if hasattr(self, "tray_timed_bypass_action"):
             self.tray_timed_bypass_action.setVisible(can_time)
@@ -1064,15 +1176,15 @@ class MainWindow(QtWidgets.QMainWindow):
         if state == "protected":
             text = "Protection on"
             obj = "StatusPillOn"
-            tip = "Protection is on. Click to pause protection (asks for confirmation)."
-            sidebar_text = "Protection on"
+            tip = "Protection is on. Click for bypass and quiet mode."
+            sidebar_text = ""
             sidebar_obj = "MutedLabel"
         elif state == "bypassed":
-            text = "Bypassed — not checking"
+            text = self._bypass_pill_text()
             obj = "StatusPillWarn"
             tip = (
                 "OpenSnitch is connected but interception is paused (Gatekeeper "
-                "is bypassed). Click to restore protection."
+                "is bypassed). Click for the button that restores it."
             )
             sidebar_text = "Bypassed — not checking apps"
             sidebar_obj = "StatusPillWarn"
@@ -1090,15 +1202,13 @@ class MainWindow(QtWidgets.QMainWindow):
             self.protection_pill.style().polish(self.protection_pill)
         if self.protection_pill.toolTip() != tip:
             self.protection_pill.setToolTip(tip)
-        if state == "protected":
-            self.bypass_btn.setChecked(False)
-            self.bypass_btn.setText("Bypass Gatekeeper")
-        elif state == "bypassed":
-            self.bypass_btn.setChecked(True)
-            self.bypass_btn.setText(self._bypass_button_text())
-        else:
-            self.bypass_btn.setChecked(False)
-            self.bypass_btn.setText("Bypass Gatekeeper")
+        self.bypass_action.setText(
+            "Restore protection"
+            if state == "bypassed"
+            else "Bypass until I turn it back on"
+        )
+        # The button above already says it is on; only warn here.
+        self.sidebar_status.setVisible(bool(sidebar_text))
         if self.sidebar_status.text() != sidebar_text:
             self.sidebar_status.setText(sidebar_text)
         if self.sidebar_status.objectName() != sidebar_obj:
@@ -1151,16 +1261,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self._sync_bypass_controls()
         self._refresh_tray_and_title()
 
-    def _on_protection_pill_clicked(self) -> None:
-        connected = bool(self._status.get("connected"))
-        fw = bool(self._status.get("firewall_running"))
-        if connected and fw:
-            self.request_protection_state(False)
-        elif connected and not fw:
-            self.request_protection_state(True)
-        else:
-            self.restart_protection()
-
     def _on_bypass_clicked(self) -> None:
         if self._bypass_in_flight:
             return
@@ -1180,11 +1280,11 @@ class MainWindow(QtWidgets.QMainWindow):
         if not self._bypass_in_flight and self._protection_state() == "protected":
             self._set_bypass(True, minutes=TIMED_BYPASS_MINUTES)
 
-    def _bypass_button_text(self) -> str:
+    def _bypass_pill_text(self) -> str:
         if self._bypass_deadline is None:
-            return "Bypass on — restore protection"
+            return "Bypassed — not checking"
         left = max(0, int(self._bypass_deadline - _bypass_clock()))
-        return f"Restore · {left // 60}:{left % 60:02d}"
+        return f"Bypassed · {left // 60}:{left % 60:02d} left"
 
     def _start_timed_bypass(self, minutes: float) -> None:
         self._bypass_deadline = _bypass_clock() + float(minutes) * 60.0
@@ -1202,7 +1302,7 @@ class MainWindow(QtWidgets.QMainWindow):
         if self._protection_state() != "bypassed":
             # Disconnected: keep the deadline and restore after reconnecting.
             return
-        self.bypass_btn.setText(self._bypass_button_text())
+        self.protection_pill.setText(self._bypass_pill_text())
         now = _bypass_clock()
         if (
             now < self._bypass_deadline
@@ -1670,7 +1770,7 @@ class MainWindow(QtWidgets.QMainWindow):
             "answered in time. Try again in the app to be asked again."
         )
         self.show_toast(text, None, 10000)
-        if not self.isVisible():
+        if not self.isVisible() and not self.is_quiet():
             try:
                 self.tray.showMessage(
                     "Gatekeeper — time ran out", text, icons.tray_icon(0, True), 10000
@@ -1725,6 +1825,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _flush_pending_notifications(self) -> None:
         self._notifications_dirty = False
+        if self.is_quiet():
+            return
         try:
             pending = list(self.controller.pending)
             groups = group_pending(pending)
@@ -1808,6 +1910,8 @@ class MainWindow(QtWidgets.QMainWindow):
         else:
             title = "Gatekeeper — Protection off"
             tooltip = title
+        if self.is_quiet():
+            tooltip += " — Quiet mode"
         self.setWindowTitle(title)
         self.setWindowIcon(icon)
         self.tray.setIcon(icon)
