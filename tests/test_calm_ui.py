@@ -112,6 +112,8 @@ class BlockLogTests(unittest.TestCase):
                 for step in steps if stats_first else reversed(steps):
                     step()
                 log.add_missed([missed], True, 11)
+                # An unknown site is settled once no other counter followed.
+                self.log.add_stats("p", _stats(1, {path: 1}), True, 20)
                 self.assertEqual(
                     self._summary(), [(path, "example.com", REASON_NO_ANSWER, 1)]
                 )
@@ -134,6 +136,59 @@ class BlockLogTests(unittest.TestCase):
                 (path, "b.com", REASON_NOT_ASKED, 1),
                 (path, "example.com", REASON_NO_ANSWER, 1),
             ],
+        )
+
+    def test_timeout_with_unknown_sites_waits_for_the_next_counter(self):
+        path = self.curl.process_path
+        missed = SimpleNamespace(
+            token=1, expired=True, connection=self.curl, missed_at=3.0
+        )
+        two = _stats(2, {path: 1, "/b": 1}, {"b.com": 1, "z.com": 1})
+        for counter_follows, left in ((True, 1), (False, 0)):
+            log = BlockLog()
+            log.add_stats("p", _stats(), True, 1)
+            log.add_stats("p", two, True, 2)
+            log.add_missed([missed], True, 3)
+            if counter_follows:
+                log.add_stats(
+                    "p",
+                    _stats(
+                        3,
+                        {path: 2, "/b": 1},
+                        {"b.com": 1, "z.com": 1, "example.com": 1},
+                    ),
+                    True,
+                    4,
+                )
+            log.add_stats("p", two, True, 20)
+            entries = [e for e in log.entries() if e.path == path]
+            self.assertEqual(
+                sum(e.count for e in entries if e.reason == REASON_NOT_ASKED), left
+            )
+            self.assertEqual(
+                sum(e.count for e in entries if e.reason == REASON_NO_ANSWER), 1
+            )
+
+    def test_site_must_account_for_every_block(self):
+        self.log.add_stats("p", _stats(), True, 1)
+        self.log.add_stats(
+            "p",
+            _stats(2, {"/curl": 2}, {"b.com": 1}, {"192.0.2.1": 1, "192.0.2.2": 1}),
+            True,
+            2,
+        )
+        self.assertEqual(self._summary(), [("/curl", "", REASON_NOT_ASKED, 2)])
+
+    def test_timeout_is_not_counted_again_when_events_were_lost(self):
+        path = self.curl.process_path
+        self.log.add_stats("p", _stats(), True, 1)
+        missed = SimpleNamespace(
+            token=1, expired=True, connection=self.curl, missed_at=2.0
+        )
+        self.log.add_missed([missed], True, 2)
+        self.log.add_stats("p", _stats(1, {"/allowed": 4, path: 1}), True, 3)
+        self.assertEqual(
+            self._summary(), [(path, "example.com", REASON_NO_ANSWER, 1)]
         )
 
     def test_lost_events_never_blame_an_allowed_app(self):
@@ -251,6 +306,11 @@ class CalmPromptTests(fixture._GuiTestBase):
         self.assertIsNot(again, card)
         self.assertEqual(again._scope_combo.currentData(), scope)
         self.assertTrue(again._details_btn.isChecked())
+        # The pop-out dialog starts from the same picks.
+        again.activated.emit()
+        dialog = self.page._decision_dialog
+        self.assertEqual(dialog._scope_combo.currentData(), scope)
+        dialog.close()
         # Skipping away and back keeps it too, and keeps the keyboard there.
         self.window.activateWindow()
         again._skip_btn.setFocus()
@@ -267,6 +327,8 @@ class CalmPromptTests(fixture._GuiTestBase):
         self.page._rebuild_pending()
         allow = self.card_buttons(self._card())["Allow once"]
         self.assertFalse(allow.isEnabled())
+        self._card().activated.emit()
+        self.assertIsNone(self.page._decision_dialog)
         fixture._pump(self.app, pages.PROMPT_HOLD_MS + 150)
         self.assertTrue(self.card_buttons(self._card())["Allow once"].isEnabled())
 
@@ -291,6 +353,7 @@ class CalmPromptTests(fixture._GuiTestBase):
         )
         with mock.patch.object(self.page, "_event_list_hovered", return_value=True):
             self.page._rebuild_connections()
+            self.page.refresh_favicons()
             self.assertEqual(titles(), before)
             # Hiding details must never wait for the pointer.
             self.controller.set_mask(True)

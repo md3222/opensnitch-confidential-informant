@@ -190,7 +190,7 @@ cd gatekeeper
 
 The wrapper sets `PYTHONPATH` to the repository root, `QT_QPA_PLATFORM=offscreen` and `PYTHONDONTWRITEBYTECODE=1` before running `/usr/bin/python3 -P -m unittest discover -s tests` (the pinned `-P` interpreter plus a Python 3.11+ version check matches the launchers).
 
-Current suite: **601 tests**, covering:
+Current suite: **604 tests**, covering:
 
 - launcher/install/cutover/rollback shell scripts, hermetic temp HOME/XDG/fake-sudo/fake-daemon and fake-stock-UI tests (`test_scripts`)
 - shared netwatch parsing/grouping/WHOIS/PTR/`/proc` helpers (`test_netcommon`); queued lookup mask cancellation, cache flush/worker isolation, parser hardening and trusted helper checks (`test_netwatch_fixes`); its optional external `netwatch.py` TUI smoke test skips when a sibling checkout is not present at `../netwatch.py` because the TUI is not bundled here

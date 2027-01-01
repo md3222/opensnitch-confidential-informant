@@ -591,7 +591,21 @@ def _scope_choices_for_view(view: ConnectionView, mask: bool) -> list[tuple[str,
     return choices
 
 
+def _with_version_note(text: str, app_path: str) -> str:
+    """Lasting answers for apps with one file per version cover them all."""
+    if text and any_version_pattern(app_path):
+        return f"{text} Always allow and Block also cover future versions."
+    return text
+
+
 def _scope_detail_for_proto(scope: str, connection, mask: bool) -> str:
+    return _with_version_note(
+        _proto_scope_text(scope, connection, mask),
+        str(getattr(connection, "process_path", "") or ""),
+    )
+
+
+def _proto_scope_text(scope: str, connection, mask: bool) -> str:
     app_path = str(getattr(connection, "process_path", "") or "")
     app_name = friendly_app_name(app_path) if app_path else "this app"
     if mask:
@@ -603,11 +617,6 @@ def _scope_detail_for_proto(scope: str, connection, mask: bool) -> str:
     dst_port = int(getattr(connection, "dst_port", 0) or 0)
     protocol = str(getattr(connection, "protocol", "") or "").upper()
     if scope == SCOPE_APP:
-        if any_version_pattern(app_path):
-            return (
-                f"Any internet connection from {app_name}. Always allow and "
-                "Block also cover future versions."
-            )
         return f"Any internet connection from {app_name}."
     if scope == SCOPE_HOST:
         if mask:
@@ -631,6 +640,13 @@ def _scope_detail_for_proto(scope: str, connection, mask: bool) -> str:
 
 
 def _scope_detail_for_view(scope: str, view: ConnectionView, mask: bool) -> str:
+    return _with_version_note(
+        _view_scope_text(scope, view, mask),
+        view.app_path,
+    )
+
+
+def _view_scope_text(scope: str, view: ConnectionView, mask: bool) -> str:
     if scope == SCOPE_APP:
         app_name = (
             masked_app_label(
@@ -1732,6 +1748,16 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         port = str(getattr(conn, "dst_port", 0) or "")
         _kind, label, purpose = netcommon.port_service(proto, port)
         return f"{label} — {purpose}" if purpose else label
+
+    def restore_choices(self, choices: dict) -> None:
+        """Start from what was picked on the Activity card."""
+        for combo, name in (
+            (self._scope_combo, "scope"),
+            (self._block_duration_combo, "duration"),
+        ):
+            index = combo.findData(choices[name])
+            if index >= 0:
+                combo.setCurrentIndex(index)
 
     def _refresh_waiting_label(self) -> None:
         text = self._waiting_text(self.group.created)

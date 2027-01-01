@@ -66,9 +66,10 @@ class BlockLog:
         self._entries: dict[tuple, BlockEntry] = {}
         self._baselines: dict[str, _Baseline] = {}
         self._seen_missed: set[int] = set()
-        # path -> (time, host and address) of prompt timeouts not yet matched
-        # to a counter.
-        self._timeouts: dict[str, list[tuple[float, set]]] = {}
+        # path -> (time, host and address, key) of prompt timeouts not yet
+        # matched to a counter.  The key, if any, is a recent block to an
+        # unknown site that is the same connection unless a counter follows.
+        self._timeouts: dict[str, list[tuple[float, set, tuple | None]]] = {}
         # path -> (time, key) of recent counter-only blocks.
         self._recent_unasked: dict[str, list[tuple[float, tuple]]] = {}
 
@@ -80,6 +81,10 @@ class BlockLog:
         # Baselines stay, so old blocks are not counted again.
         self._entries.clear()
         self._recent_unasked.clear()
+        self._timeouts = {
+            path: [(at, places, None) for at, places, _key in items]
+            for path, items in self._timeouts.items()
+        }
 
     def _add(
         self, path, args, destination, reason, rule_name, connection, count, now
@@ -118,7 +123,7 @@ class BlockLog:
         If it allows, unasked connections went through and are not recorded.
         """
         now = time.time() if now is None else now
-        changed = False
+        changed = self._expire_timeouts(now)
         reported_exe: Counter = Counter()
         reported_host: Counter = Counter()
         reported_ip: Counter = Counter()
@@ -160,14 +165,20 @@ class BlockLog:
         if sum(apps.values()) > budget and len(apps) > 1:
             # Some events were lost, so allowed connections are mixed in.
             # Say that something was blocked without blaming an app.
+            for path, count in apps.items():
+                budget -= self._take_timeouts(path, "", min(count, budget), now)
             apps = Counter({"": budget})
             hosts = addresses = Counter()
         destination = ""
         if len(apps) == 1 and sum(apps.values()) <= budget:
             # Only name a place when it cannot belong to another app.
-            places = hosts or addresses
-            if len(places) == 1:
-                destination = next(iter(places))
+            # Connections without a host name are missing from ``hosts``, so
+            # the place must account for every block.
+            total = sum(apps.values())
+            for places in (hosts, addresses):
+                if len(places) == 1 and sum(places.values()) == total:
+                    destination = next(iter(places))
+                    break
         for path, count in apps.items():
             count = min(count, budget)
             budget -= count
@@ -191,16 +202,40 @@ class BlockLog:
     ) -> int:
         used = 0
         keep = []
-        for at, places in self._timeouts.pop(path, []):
-            if now - at > _PAIR_SECONDS:
-                continue
+        for at, places, key in self._timeouts.pop(path, []):
             if used < limit and (not destination or destination in places):
                 used += 1
             else:
-                keep.append((at, places))
+                keep.append((at, places, key))
         if keep:
             self._timeouts[path] = keep
         return used
+
+    def _expire_timeouts(self, now: float) -> bool:
+        changed = False
+        for path, items in list(self._timeouts.items()):
+            keep = []
+            for at, places, key in items:
+                if now - at <= _PAIR_SECONDS:
+                    keep.append((at, places, key))
+                elif key is not None:
+                    # No counter followed, so the block to an unknown site
+                    # recorded just before the timeout was this connection.
+                    self._decrease(key)
+                    changed = True
+            if keep:
+                self._timeouts[path] = keep
+            else:
+                del self._timeouts[path]
+        return changed
+
+    def _decrease(self, key: tuple) -> None:
+        entry = self._entries.get(key)
+        if entry is None:
+            return
+        entry.count -= 1
+        if entry.count <= 0:
+            del self._entries[key]
 
     def add_missed(
         self, missed, default_blocks: bool, now: float | None = None
@@ -222,23 +257,33 @@ class BlockLog:
             )
             changed = True
             places = {str(item.connection.dst_host), str(item.connection.dst_ip)}
-            if not self._drop_duplicate(path, places, now):
-                self._timeouts.setdefault(path, []).append((now, places))
+            dropped, key = self._drop_duplicate(path, places, now)
+            if not dropped:
+                self._timeouts.setdefault(path, []).append((now, places, key))
         return changed
 
-    def _drop_duplicate(self, path: str, places: set, now: float) -> bool:
-        """Remove the counter-only record of a prompt that just timed out."""
+    def _drop_duplicate(
+        self, path: str, places: set, now: float
+    ) -> tuple[bool, tuple | None]:
+        """Remove the counter-only record of a prompt that just timed out.
+
+        When only a block to an unknown site could match, return its key
+        instead: the next counters tell whether it was the same connection.
+        """
         recent = self._recent_unasked.get(path, [])
+        unknown = None
         for item in reversed(recent):
             at, key = item
             entry = self._entries.get(key)
             if entry is None or now - at > _PAIR_SECONDS:
                 continue
-            if entry.destination and entry.destination not in places:
-                continue
-            recent.remove(item)
-            entry.count -= 1
-            if entry.count <= 0:
-                del self._entries[key]
-            return True
-        return False
+            if entry.destination in places and entry.destination:
+                recent.remove(item)
+                self._decrease(key)
+                return True, None
+            if not entry.destination and unknown is None:
+                unknown = item
+        if unknown is None:
+            return False, None
+        recent.remove(unknown)
+        return False, unknown[1]

@@ -696,6 +696,7 @@ class ActivityPage(QtWidgets.QWidget):
         self._prompt_choices: dict = {}
         self._skipping = False
         self._event_list_sig = None
+        self._event_icons_stale = False
         self._confirmed_shown: dict[str, float] = {}
         self._recent_persistent_confirmations: dict = {}
         self._tree_overrides: dict[str, bool] = {}
@@ -1240,7 +1241,7 @@ class ActivityPage(QtWidgets.QWidget):
                     card.decided.connect(self._on_pending_decided)
                     card.park_toggled.connect(self._on_park_toggled)
                     card.activated.connect(
-                        lambda k=group.group_key: self.open_decision_dialog(k)
+                        lambda k=group.group_key: self._on_card_activated(k)
                     )
                     try:
                         card._detail_sig = card.detail_signature(group, mask)
@@ -1356,6 +1357,12 @@ class ActivityPage(QtWidgets.QWidget):
 
     # -- alert decision dialog --------------------------------------------
 
+    def _on_card_activated(self, group_key) -> None:
+        held_key, held_until = self._held_prompt
+        if held_key == group_key and time.monotonic() < held_until:
+            return  # Second half of a double-click meant for the last prompt.
+        self.open_decision_dialog(group_key)
+
     def open_decision_dialog(self, group_key=None):
         groups = self.controller.pending_groups()
         if not groups:
@@ -1380,6 +1387,12 @@ class ActivityPage(QtWidgets.QWidget):
             self.controller, group, self.controller.mask, self
         )
         dialog._group_key = group.group_key
+        choices = self._prompt_choices.get(group.group_key)
+        for card in self._pending_cards:
+            if card.group.group_key == group.group_key:
+                choices = card.choices() or choices
+        if choices is not None:
+            dialog.restore_choices(choices)
         self._decision_dialog = dialog
         dialog.decided.connect(
             lambda tokens, action, duration, scope, d=dialog: self._on_dialog_decided(
@@ -1616,7 +1629,7 @@ class ActivityPage(QtWidgets.QWidget):
         view = (self._filter, bool(self.controller.mask), self._search)
         sig = (view, empty, [(r["key"], r["texts"]) for r in rows])
         old = self._event_list_sig
-        if sig == old:
+        if sig == old and not self._event_icons_stale:
             return
         if (
             self._filter == "history"
@@ -1630,6 +1643,7 @@ class ActivityPage(QtWidgets.QWidget):
             # list catches up on a refresh after the pointer leaves.
             return
         self._event_list_sig = sig
+        self._event_icons_stale = False
         focused = QtWidgets.QApplication.focusWidget()
         focused_key = next(
             (
@@ -2354,7 +2368,7 @@ class ActivityPage(QtWidgets.QWidget):
         self._inspector_sig = None
         self._conn_structure_sig = None
         self._conn_context_sig = None
-        self._event_list_sig = None
+        self._event_icons_stale = True
         self._rebuild_pending()
         for card in list(self._pending_cards):
             try:
