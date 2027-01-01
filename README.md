@@ -6,7 +6,7 @@
 
 ![Gatekeeper Activity view](docs/screenshots/activity.png)
 
-> **564 automated tests passing** · Python 3 · PyQt5 · gRPC · OpenSnitch 1.6.9 protocol
+> **578 automated tests passing** · Python 3 · PyQt5 · gRPC · OpenSnitch 1.6.9 protocol
 > Built to run on KDE/X11 today, with an optional external TUI companion (`netwatch`, not bundled) and staged cutover/rollback tooling in the source repository.
 
 ---
@@ -23,9 +23,9 @@ OpenSnitch's enforcement daemon is excellent. It sits deep in the system, watche
 
 It keeps `opensnitchd` exactly where it belongs — as the unchanged root firewall engine — and replaces the stock UI with the modern, considered frontend this powerful engine has always deserved:
 
-> **By default: Apps ask. You decide. No countdown. No default.**
+> **By default: Apps ask. You decide. Gatekeeper never decides for you.**
 
-A pending connection is not "blocked". It is not "timed out". It is **paused until you answer**. There is no countdown, no progress bar, no default button on a timer, and no timer-driven automatic decision while you are away. An optional, off-by-default **Automatic decisions** setting can answer only the safe classes you explicitly enable (loopback, curated standard system processes, and/or pairs you previously allowed once) with a one-time Allow and a visible log — never a saved rule. A red `!` refuses to be missed — in the tray, in the window title, in a pinned banner at the top of Activity, in the window taskbar urgency, and in a high-priority notification pointer. Dismissing a notification makes no decision.
+A pending connection is held while you decide, and Gatekeeper never picks an answer on a timer. **OpenSnitch itself does have a time limit:** `opensnitchd` 1.6.9 waits 120 seconds for an answer, then applies the `DefaultAction` from its own configuration to that one connection. It also asks about only one connection at a time; other unknown connections arriving meanwhile get the same default action without a prompt. Gatekeeper cannot change either limit, so it shows the real time left, says what will happen, and tells you when time ran out. No rule is saved, and the app is asked about again the next time it tries. An optional, off-by-default **Automatic decisions** setting can answer only the safe classes you explicitly enable (loopback, curated standard system processes, and/or pairs you previously allowed once) with a one-time Allow and a visible log — never a saved rule. A red `!` refuses to be missed — in the tray, in the window title, in a pinned banner at the top of Activity, in the window taskbar urgency, and in a high-priority notification pointer. Dismissing a notification makes no decision.
 
 And the interface speaks human:
 
@@ -51,7 +51,7 @@ The result is a firewall that feels less like a packet inspector and more like a
 
 | Stock OpenSnitch UI | Gatekeeper |
 | --- | --- |
-| Countdown decides for you when you're busy | Frozen decisions, no timer/default, explicit choices only; optional safe-class auto-allow is off by default and fully logged |
+| Countdown decides for you when you're busy | Gatekeeper never decides on a timer; OpenSnitch's own 120-second limit is shown openly; optional safe-class auto-allow is off by default and fully logged |
 | Spammy, missable prompts | Grouped retries, pinned queue, **Decide later**, red `!` everywhere |
 | Raw paths/IPs/ports first | Plain-English destinations and permission sentences |
 | No live connection or speed view | Live Activity view with per-connection ↑/↓ speeds |
@@ -68,7 +68,8 @@ The result is a firewall that feels less like a packet inspector and more like a
 - **App & website icons** — Gatekeeper resolves real app icons straight from installed icon themes (Papirus, Breeze, hicolor, pixmaps) even when Qt has no icon theme configured, adds built-ins for common tools (GitHub CLI, OpenCode, Git, curl, …), and overlays real destination favicons read locally from Firefox `favicons.sqlite` / Chromium-family `Favicons` databases. Services without a cached favicon (Google, Cloudflare, GitHub, Fastly, Hetzner, OpenAI, …) get distinct brand/service badges, and unknown destinations get deterministic monogram/globe badges. No network requests are made for icons; the privacy mask swaps every destination badge for a neutral padlock.
 - **Built-in themes** — **Follow desktop** (palette-aware light/dark), **Obsidian Neon**, **Midnight Blue**, **Ultraviolet**, **Phosphor Terminal** (monospace HUD), **Amber HUD** and **Arctic Glass**. Switch live from Settings → Appearance; the choice is persisted in Gatekeeper's settings. Themes only change colors/typography — pending decisions always stay unmistakably red, and permissions are untouched.
 - **Header telemetry** — a compact live throughput HUD (upload/download rates) and sidebar counters for live links and waiting decisions, hidden gracefully on narrow windows so the 1024×640 layout stays usable.
-- **Frozen pending decisions** — `AskRule` waits on a `threading.Event` with **no timeout**. Repeated retries from the same app/destination are grouped ("Firefox has tried 4 times — still waiting") while every frozen RPC is accounted for. If the app gives up, the request moves to **No longer waiting** without creating or deleting anything.
+- **15-minute bypass** — the **15 min** button (also in the tray menu) lets everything through, then turns protection back on. Quitting or logging out ends it early. If Gatekeeper is force-killed during a bypass, protection stays off until you restore it or OpenSnitch restarts.
+- **Honest pending decisions** — `AskRule` waits for your explicit answer until the daemon's own RPC deadline, which is shown as a live countdown with the configured outcome. Repeated retries from the same app/destination are grouped ("Firefox has tried 4 times — still waiting") while every frozen RPC is accounted for. If the app gives up, the request moves to **No longer waiting** without creating or deleting anything.
 - **Optional automatic decisions** — off by default under **Settings → Automatic decisions**. When you opt in, Gatekeeper can auto-answer only the classes you choose with a **one-time Allow** (never a saved rule, never a timer): loopback-only connections (127.0.0.0/8, ::1, IPv4-mapped loopback), curated standard system processes (DNS, time sync, network setup, package updates — root-owned, non-writable binaries in system directories only), and optionally exact app + destination pairs learned from your own **Allow once** clicks. Existing **Block** permissions always win; browsers and ordinary apps are never guessed safe. Every auto-allow appears in the Activity strip and Settings log, with **Clear auto log** and **Forget learned** controls; turning auto mode off restores frozen prompts immediately.
 - **Prompt cards** — **Allow once**, **Always allow**, **Block**, **Decide later** (parks the request collapsed, never hides it), expandable scope choices (whole app, exact site, site + subdomains, exact address/port/protocol), session-only blocking, elapsed wait time, safety copy, and remote-access warnings. No default autofocus action.
 - **Red `!` everywhere** — tray icon overlay, tooltip ("1 decision waiting"), window title, Activity banner/queue, `QApplication.alert()` taskbar urgency, and a critical KDE notification pointer. Keep running in the tray when closing the window; quitting with pending requests warns clearly.
@@ -104,7 +105,7 @@ All five screenshots were refreshed together from the current offscreen UI on
 - OpenSnitch 1.6.9 daemon + protobuf definitions (`opensnitch`, `python3-opensnitch-ui` for `opensnitch.proto`)
 - `iproute2` (`ss`) for the live socket/connection view and per-connection speeds
 - `whois` for owner lookups
-- Optional: `pkexec` enables the protected "restart opensnitchd" action. Settings always shows a **Restart protection** button; on systemd, clicking it runs `pkexec systemctl restart opensnitchd` when `pkexec` is installed and otherwise shows a toast with the manual `sudo systemctl restart opensnitchd` command. On non-systemd systems the dialog offers the manual command to copy.
+- Optional: `pkexec` enables the protected "restart OpenSnitch" action. Settings always shows a **Restart protection** button; on systemd, clicking it runs `pkexec systemctl restart opensnitch` when `pkexec` is installed and otherwise shows a toast with the manual `sudo systemctl restart opensnitch` command. On non-systemd systems the dialog offers the manual command to copy.
 - No system-wide installation is required to run; the app binds `unix:///tmp/osui.sock` or any `unix://` socket passed with `--socket`.
 - The companion `netwatch` TUI is an external project and is not bundled in this repository; Gatekeeper's Network page works on its own.
 
@@ -186,7 +187,7 @@ cd gatekeeper
 
 The wrapper sets `PYTHONPATH` to the repository root, `QT_QPA_PLATFORM=offscreen` and `PYTHONDONTWRITEBYTECODE=1` before running `/usr/bin/python3 -P -m unittest discover -s tests` (the pinned `-P` interpreter plus a Python 3.11+ version check matches the launchers).
 
-Current suite: **564 tests**, covering:
+Current suite: **578 tests**, covering:
 
 - launcher/install/cutover/rollback shell scripts, hermetic temp HOME/XDG/fake-sudo/fake-daemon and fake-stock-UI tests (`test_scripts`)
 - shared netwatch parsing/grouping/WHOIS/PTR/`/proc` helpers (`test_netcommon`); queued lookup mask cancellation, cache flush/worker isolation, parser hardening and trusted helper checks (`test_netwatch_fixes`); its optional external `netwatch.py` TUI smoke test skips when a sibling checkout is not present at `../netwatch.py` because the TUI is not bundled here

@@ -1,3 +1,16 @@
+opensnitch-ui-gatekeeper (0.2.0) unstable; urgency=medium
+
+  * Show OpenSnitch's real answer deadline and its outcome as a countdown, and
+    report when a request ran out of time.
+  * Add a 15-minute bypass that turns protection back on by itself.
+  * Fix "Restart protection" using the wrong systemd unit name and hiding
+    failures.
+  * Correct text that said unanswered connections stay paused forever.
+  * Add the Network page, themes, app/website icons, opt-in automatic
+    decisions, server block presets and approval signaling for AI tools.
+
+ -- Matt <195404583+md3222@users.noreply.github.com>  Thu, 31 Dec 2026 19:28:47 -0600
+
 opensnitch-ui-gatekeeper (0.1.0) unstable; urgency=medium
 
   * Initial public release.

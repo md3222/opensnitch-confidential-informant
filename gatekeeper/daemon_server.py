@@ -4,9 +4,11 @@ Design rules from PLAN.md:
   * Never reuse stock ``UIService``/``PromptDialog`` (silent DefaultAction
     rewrite, countdown auto-decision).
   * ``Subscribe`` passes the daemon's ClientConfig through unchanged.
-  * ``AskRule`` waits on a ``threading.Event`` with no timeout until an
-    explicit user decision; context cancellation removes the prompt and
-    returns ``None``.  No timer/default decision exists anywhere here.
+  * ``AskRule`` waits on a ``threading.Event`` until an explicit user
+    decision; context cancellation removes the prompt and returns ``None``.
+    Gatekeeper never decides on a timer, but opensnitchd puts its own deadline
+    on every AskRule call (120 s in 1.6.9) and then applies its configured
+    DefaultAction.  That deadline is recorded so the UI can show it.
   * Rule changes are sent as Notifications and only reflected in local state
     after a matching NotificationReply with code OK arrives.
   * Unix socket is user-owned, mode 0640, with stale-socket verification and
@@ -19,6 +21,7 @@ import asyncio
 import errno
 import fcntl
 import hashlib
+import json
 import logging
 import os
 import queue
@@ -85,6 +88,8 @@ class PendingInfo:
     connection: object  # ui_pb2.Connection (deep copy)
     created: float
     group_key: tuple
+    # Wall-clock time at which opensnitchd stops waiting (None if unknown).
+    deadline: float | None = None
 
     @property
     def process_path(self) -> str:
@@ -125,6 +130,8 @@ class MissedInfo:
     missed_at: float
     reason: str
     group_key: tuple
+    # True when opensnitchd's own deadline passed before the user answered.
+    expired: bool = False
 
 
 @dataclass
@@ -159,6 +166,27 @@ class _PendingEntry:
     context_done: bool = False
     reserved_name: str = ""
     reservation_released: bool = False
+    deadline: float | None = None
+
+
+def _context_deadline(context, now: float) -> float | None:
+    """Return the caller's RPC deadline as wall-clock time, if it set one."""
+    try:
+        remaining = context.time_remaining()
+        if remaining is None:
+            return None
+        remaining = float(remaining)
+    except Exception:
+        return None
+    # gRPC reports an absurdly large value when no deadline was set.
+    if not 0.0 <= remaining <= 86400.0:
+        return None
+    return now + remaining
+
+
+def _deadline_passed(deadline: float | None, now: float) -> bool:
+    """Whether a cancellation at *now* was caused by the RPC deadline."""
+    return deadline is not None and now >= deadline - 1.0
 
 
 @dataclass
@@ -491,6 +519,19 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
             return max(nodes, key=rank).peer
         return None
 
+    def default_action(self) -> str:
+        """The daemon's configured DefaultAction ("allow"/"deny"/"reject").
+
+        opensnitchd applies it to requests nobody answered in time.  Read-only:
+        Gatekeeper reports this value and never changes it.  "" if unknown.
+        """
+        try:
+            config = json.loads(self.primary_status().get("config") or "{}")
+            action = str(config.get("DefaultAction", "") or "").strip().lower()
+        except (AttributeError, TypeError, ValueError):
+            return ""
+        return action if action in ("allow", "deny", "reject") else ""
+
     def is_protected(self) -> bool:
         with self._lock:
             return any(n.online and n.firewall_running for n in self._nodes.values())
@@ -555,6 +596,7 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
                     missed_at=m.missed_at,
                     reason=m.reason,
                     group_key=m.group_key,
+                    expired=m.expired,
                 )
                 for m in self._missed
             ]
@@ -566,6 +608,7 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
             connection=clone(entry.connection),
             created=entry.created,
             group_key=entry.group_key,
+            deadline=entry.deadline,
         )
 
     def pending_snapshot(self) -> list[PendingInfo]:
@@ -1075,6 +1118,7 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
     def _ask_register(self, request, context, async_event=None, loop=None):
         peer = self._peer_of(context)
         created = time.time()
+        deadline = _context_deadline(context, created)
         connection = clone(request)
         group_key = (
             peer,
@@ -1100,6 +1144,7 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
                 event=threading.Event(),
                 async_event=async_event,
                 loop=loop,
+                deadline=deadline,
             )
             self._pending[token] = entry
             info = self._pending_info(entry)
@@ -1122,13 +1167,15 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
                 cur.cancelled = True
                 cur.missed_recorded = True
                 self._wake_entry(cur)
+                now = time.time()
                 missed = MissedInfo(
                     token=cur.token,
                     peer=cur.peer,
                     connection=clone(cur.connection),
-                    missed_at=time.time(),
+                    missed_at=now,
                     reason="cancelled",
                     group_key=cur.group_key,
+                    expired=_deadline_passed(cur.deadline, now),
                 )
                 self._missed.append(missed)
                 if len(self._missed) > 50:
@@ -1146,6 +1193,7 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
         self, entry, token, peer, connection, group_key, rule_name: str = ""
     ) -> None:
         """Record a decided-but-undelivered AskRule and release its name once."""
+        now = time.time()
         with self._lock:
             if entry is not None:
                 if entry.missed_recorded:
@@ -1170,9 +1218,12 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
                     token=token,
                     peer=peer,
                     connection=clone(connection),
-                    missed_at=time.time(),
+                    missed_at=now,
                     reason="cancelled",
                     group_key=group_key,
+                    expired=_deadline_passed(
+                        getattr(entry, "deadline", None), now
+                    ),
                 )
             )
             if len(self._missed) > 50:
@@ -1278,8 +1329,9 @@ class GatekeeperService(ui_pb2_grpc.UIServicer):
             )
             return None
 
-        # The core requirement: wait indefinitely for an explicit decision.
-        # There is intentionally no timeout, countdown or default here.
+        # Gatekeeper itself never decides on a timer.  The wait ends with an
+        # explicit decision or when opensnitchd cancels the call (its own
+        # deadline), which wakes this event through on_context_done.
         entry.event.wait()
         return self._ask_finalize(
             entry, token, peer, connection, group_key, context

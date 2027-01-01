@@ -737,7 +737,7 @@ class DashboardPermissionsTests(_GuiTestBase):
         welcome = WelcomeDialog(self.window)
         labels = [l.text() for l in welcome.findChildren(QtWidgets.QLabel)]
         self.assertTrue(any("Apps ask, you decide." in t for t in labels))
-        self.assertTrue(any("Nothing is allowed or blocked" in t for t in labels))
+        self.assertTrue(any("Gatekeeper never chooses for" in t for t in labels))
         welcome.close()
 
 

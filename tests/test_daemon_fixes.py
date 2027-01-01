@@ -597,7 +597,7 @@ class GetRulesFailClosedTests(unittest.TestCase):
 
     def test_real_server_explicit_peer_goes_none_when_daemon_disconnects(self):
         with tempfile.TemporaryDirectory(
-            prefix="gk-getrules-", dir="/tmp/opencode"
+            prefix="gk-getrules-"
         ) as tmp:
             runtime = os.path.join(tmp, "runtime")
             os.makedirs(runtime, mode=0o700)
@@ -856,7 +856,7 @@ class MockDaemonCliGuardTests(unittest.TestCase):
             "/tmp/osui.sock\x00junk",
         ]
         with tempfile.TemporaryDirectory(
-            prefix="gk-cli-guard-", dir="/tmp/opencode"
+            prefix="gk-cli-guard-"
         ) as tmp:
             link = os.path.join(tmp, "alias.sock")
             os.symlink(REAL_OSUI_SOCKET_PATH, link)

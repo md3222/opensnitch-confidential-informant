@@ -6,6 +6,9 @@
 > opt-in Automatic decisions** setting for explicitly selected safe classes and
 > the **Network** live-sockets page. Where older wording here conflicts with
 > current behavior, README and the tests are authoritative.
+>
+> Correction (2026-12-31): the "no timeout" goal below cannot be fully met. `opensnitchd` 1.6.9 puts a
+> 120-second deadline on `AskRule` and then applies its `DefaultAction`. Gatekeeper shows that deadline.
 
 Working title: **Gatekeeper** (placeholder). Goal: a consumer-friendly Linux application firewall frontend that replaces the stock OpenSnitch UI while keeping `opensnitchd` as the root firewall/enforcement engine.
 

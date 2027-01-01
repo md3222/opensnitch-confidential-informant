@@ -72,6 +72,7 @@ from .widgets import (
     clear_layout,
     format_elapsed,
     format_last_seen,
+    unanswered_outcome_text,
     make_badge,
     masked_app_label,
     masked_rule_sentence,
@@ -1213,7 +1214,12 @@ class ActivityPage(QtWidgets.QWidget):
                 except Exception:
                     dest = "a destination"
             ago = format_elapsed(now - item.missed_at)
-            parts.append(f"{app_name} to {dest} ({ago})")
+            note = (
+                f"{unanswered_outcome_text(self.controller)}, no answer in time, "
+                if getattr(item, "expired", False)
+                else ""
+            )
+            parts.append(f"{app_name} to {dest} ({note}{ago})")
         self.missed_label.setText(
             "No longer waiting: "
             + "; ".join(parts)
@@ -4230,8 +4236,8 @@ class SettingsPage(QtWidgets.QWidget):
         # Window card
         card, cl = self._section_card("Window and welcome guide")
         close_note = QtWidgets.QLabel(
-            "Closing the window keeps Gatekeeper running in the tray so pending "
-            "decisions are never lost. Use Quit from the tray menu to exit."
+            "Closing the window keeps Gatekeeper running in the tray so it can "
+            "keep asking you. Use Quit from the tray menu to exit."
         )
         close_note.setObjectName("MutedLabel")
         close_note.setWordWrap(True)

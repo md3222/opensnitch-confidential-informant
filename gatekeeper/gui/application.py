@@ -281,7 +281,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Gatekeeper — a consumer-friendly application firewall frontend for "
             "OpenSnitch. Keeps opensnitchd as the enforcement engine, waits for "
-            "explicit decisions, and never times out pending prompts."
+            "explicit decisions, and never makes a decision on a timer itself."
         ),
     )
     parser.add_argument(
@@ -468,10 +468,18 @@ def main(argv: list[str] | None = None) -> int:
     )
     cleaned = {"done": False}
 
+    window = None
+
     def cleanup() -> None:
         if cleaned["done"]:
             return
         cleaned["done"] = True
+        try:
+            # Logging out quits Qt directly: do not leave a timed bypass on.
+            if window is not None:
+                window.end_timed_bypass_now()
+        except Exception:
+            pass
         try:
             controller.shutdown()
         except Exception:

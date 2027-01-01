@@ -23,6 +23,7 @@ from .widgets import (
     AdvancedDialog,
     ToastBar,
     WelcomeDialog,
+    unanswered_outcome_text,
 )
 
 LOG = logging.getLogger("gatekeeper.ui")
@@ -34,6 +35,38 @@ _TRAY_FALLBACK_TITLE = "Gatekeeper — decision waiting"
 _TRAY_FALLBACK_BODY = (
     "A connection is waiting for your answer. Open Gatekeeper to review and decide."
 )
+
+TIMED_BYPASS_MINUTES = 15
+_BYPASS_RETRY_SECONDS = 15.0
+# Debian/MX and upstream packages use opensnitch.service; some setups name the
+# unit after the daemon binary instead.
+_SERVICE_UNITS = ("opensnitch", "opensnitchd")
+
+
+def _bypass_clock() -> float:
+    """Monotonic seconds that keep counting while the computer sleeps."""
+    try:
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError):
+        return time.monotonic()
+
+
+def opensnitch_service_unit() -> str:
+    """Return the installed OpenSnitch systemd unit name."""
+    for unit in _SERVICE_UNITS:
+        try:
+            res = subprocess.run(
+                ["systemctl", "show", "-p", "LoadState", "--value", f"{unit}.service"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=3,
+            )
+        except (OSError, subprocess.SubprocessError):
+            break
+        if res.stdout.strip() == "loaded":
+            return unit
+    return _SERVICE_UNITS[0]
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -80,6 +113,17 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self._mask_state = bool(controller.mask)
         self._bypass_in_flight = False
+        # Timed bypass: _bypass_clock() value at which protection returns.
+        self._bypass_deadline: float | None = None
+        self._bypass_retry_at = 0.0
+        self._bypass_timer = QtCore.QTimer(self)
+        self._bypass_timer.setInterval(1000)
+        self._bypass_timer.timeout.connect(self._on_bypass_tick)
+        self._seen_expired: set = {
+            item.token
+            for item in controller.missed
+            if getattr(item, "expired", False)
+        }
         self._telemetry_active = 0
         self._telemetry_rates = ("—", "—")
         self.setWindowTitle("Gatekeeper")
@@ -238,6 +282,22 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         self.bypass_btn.clicked.connect(self._on_bypass_clicked)
         hl.addWidget(self.bypass_btn)
+
+        self.timed_bypass_btn = QtWidgets.QPushButton(
+            f"{TIMED_BYPASS_MINUTES} min"
+        )
+        self.timed_bypass_btn.setObjectName("FilterChip")
+        self.timed_bypass_btn.setAutoDefault(False)
+        self.timed_bypass_btn.setCursor(Qt.PointingHandCursor)
+        self.timed_bypass_btn.setAccessibleName(
+            f"Bypass Gatekeeper for {TIMED_BYPASS_MINUTES} minutes"
+        )
+        self.timed_bypass_btn.setToolTip(
+            f"Let all connections through for {TIMED_BYPASS_MINUTES} minutes, then "
+            "turn protection back on automatically."
+        )
+        self.timed_bypass_btn.clicked.connect(self._on_timed_bypass_clicked)
+        hl.addWidget(self.timed_bypass_btn)
         hl.addStretch(1)
 
         self.telemetry_label = QtWidgets.QLabel("↑ —  ↓ —")
@@ -800,6 +860,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.tray_status_action.setEnabled(False)
         self.tray_bypass_action = self.tray_menu.addAction("Bypass Gatekeeper")
         self.tray_bypass_action.triggered.connect(self._on_bypass_clicked)
+        self.tray_timed_bypass_action = self.tray_menu.addAction(
+            f"Bypass for {TIMED_BYPASS_MINUTES} minutes"
+        )
+        self.tray_timed_bypass_action.triggered.connect(self._on_timed_bypass_clicked)
         self.tray_menu.addSeparator()
         open_action = self.tray_menu.addAction("Open Gatekeeper")
         open_action.triggered.connect(lambda: self.open_window(go_activity=True))
@@ -835,13 +899,20 @@ class MainWindow(QtWidgets.QMainWindow):
         if hasattr(self, "brand_sub"):
             # isVisible() is False for every child before the window is shown,
             # so set visibility unconditionally instead of comparing it.
-            self.brand_sub.setVisible(width >= 1060)
+            self.brand_sub.setVisible(width >= 1190)
         if hasattr(self, "telemetry_label"):
-            self.telemetry_label.setVisible(width >= 1160)
+            self.telemetry_label.setVisible(width >= 1200)
         if hasattr(self, "search"):
             want_search = 220 if width >= 1080 else 182
+            if width < 1080 and getattr(self, "_bypass_deadline", None) is not None:
+                want_search = 160  # make room for the countdown
             if self.search.width() != want_search or self.search.maximumWidth() != want_search:
                 self.search.setFixedWidth(want_search)
+        if hasattr(self, "timed_bypass_btn"):
+            # Too narrow for it below this; the tray menu always offers it.
+            self.timed_bypass_btn.setVisible(
+                width >= 1040 and self._protection_state() == "protected"
+            )
 
     def _select_page(self, index: int, focus: bool = True) -> None:
         index = max(0, min(len(self.pages) - 1, index))
@@ -960,6 +1031,14 @@ class MainWindow(QtWidgets.QMainWindow):
             self.bypass_btn.setEnabled(enabled)
         if hasattr(self, "tray_bypass_action"):
             self.tray_bypass_action.setEnabled(enabled)
+        # A timed bypass only makes sense while protection is on.
+        can_time = self._protection_state() == "protected"
+        if hasattr(self, "timed_bypass_btn"):
+            self.timed_bypass_btn.setEnabled(enabled and can_time)
+            self._apply_responsive_header()
+        if hasattr(self, "tray_timed_bypass_action"):
+            self.tray_timed_bypass_action.setVisible(can_time)
+            self.tray_timed_bypass_action.setEnabled(enabled and can_time)
         settings_page = getattr(self, "settings_page", None)
         toggle_btn = getattr(settings_page, "toggle_btn", None)
         if toggle_btn is not None:
@@ -979,6 +1058,9 @@ class MainWindow(QtWidgets.QMainWindow):
     def _on_status_changed(self, status: dict) -> None:
         self._status = dict(status)
         state = self._protection_state()
+        if state == "protected":
+            # Protection came back by any route: a running timer is done.
+            self._clear_timed_bypass()
         if state == "protected":
             text = "Protection on"
             obj = "StatusPillOn"
@@ -1013,7 +1095,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.bypass_btn.setText("Bypass Gatekeeper")
         elif state == "bypassed":
             self.bypass_btn.setChecked(True)
-            self.bypass_btn.setText("Bypass on — restore protection")
+            self.bypass_btn.setText(self._bypass_button_text())
         else:
             self.bypass_btn.setChecked(False)
             self.bypass_btn.setText("Bypass Gatekeeper")
@@ -1092,6 +1174,63 @@ class MainWindow(QtWidgets.QMainWindow):
             self._on_status_changed(self._status)
             self.restart_protection()
 
+    # -- timed bypass ------------------------------------------------------
+
+    def _on_timed_bypass_clicked(self) -> None:
+        if not self._bypass_in_flight and self._protection_state() == "protected":
+            self._set_bypass(True, minutes=TIMED_BYPASS_MINUTES)
+
+    def _bypass_button_text(self) -> str:
+        if self._bypass_deadline is None:
+            return "Bypass on — restore protection"
+        left = max(0, int(self._bypass_deadline - _bypass_clock()))
+        return f"Restore · {left // 60}:{left % 60:02d}"
+
+    def _start_timed_bypass(self, minutes: float) -> None:
+        self._bypass_deadline = _bypass_clock() + float(minutes) * 60.0
+        self._bypass_retry_at = 0.0
+        self._bypass_timer.start()
+
+    def _clear_timed_bypass(self) -> None:
+        self._bypass_deadline = None
+        self._bypass_timer.stop()
+
+    def _on_bypass_tick(self) -> None:
+        if self._bypass_deadline is None:
+            self._bypass_timer.stop()
+            return
+        if self._protection_state() != "bypassed":
+            # Disconnected: keep the deadline and restore after reconnecting.
+            return
+        self.bypass_btn.setText(self._bypass_button_text())
+        now = _bypass_clock()
+        if (
+            now < self._bypass_deadline
+            or now < self._bypass_retry_at
+            or self._bypass_in_flight
+        ):
+            return
+        # A failed restore keeps the deadline, so it is retried until it works.
+        self._bypass_retry_at = now + _BYPASS_RETRY_SECONDS
+        self._set_bypass(False)
+
+    def end_timed_bypass_now(self) -> bool:
+        """Restore protection synchronously before exiting a timed bypass.
+
+        Nothing would be left running to end the bypass after Gatekeeper
+        exits.  Returns False only if protection could not be restored.
+        """
+        if self._bypass_deadline is None:
+            return True
+        try:
+            ok = bool(self.controller.service.set_interception(True).ok)
+        except Exception:
+            LOG.exception("could not end timed bypass")
+            ok = False
+        if ok:
+            self._clear_timed_bypass()
+        return ok
+
     def _begin_bypass_transition(self) -> None:
         self._bypass_in_flight = True
         self._sync_bypass_controls()
@@ -1138,8 +1277,11 @@ class MainWindow(QtWidgets.QMainWindow):
             raise last_exc
         return None
 
-    def _set_bypass(self, enabled: bool) -> None:
-        """One-step bypass: pause interception first, then release waiting requests."""
+    def _set_bypass(self, enabled: bool, minutes: float | None = None) -> None:
+        """One-step bypass: pause interception first, then release waiting requests.
+
+        With *minutes* protection is restored automatically after that long.
+        """
         if self._bypass_in_flight:
             return
         if not enabled:
@@ -1226,6 +1368,8 @@ class MainWindow(QtWidgets.QMainWindow):
                     )
                     return
                 self._apply_local_interception_state(False)
+                if minutes is not None:
+                    self._start_timed_bypass(minutes)
 
                 released = 0
                 failed = 0
@@ -1292,6 +1436,8 @@ class MainWindow(QtWidgets.QMainWindow):
                         )
 
                 msg = "Gatekeeper bypassed — every app can connect without asking"
+                if minutes is not None:
+                    msg += f" for {minutes:g} minutes"
                 if released:
                     msg += (
                         f" ({released} waiting connection"
@@ -1401,8 +1547,10 @@ class MainWindow(QtWidgets.QMainWindow):
         )
         opensnitchd_bin = shutil.which("opensnitchd") or "/usr/bin/opensnitchd"
         command = f"sudo {opensnitchd_bin} -rules-path /etc/opensnitchd/rules"
+        unit = _SERVICE_UNITS[0]
         if systemd_available:
-            command = "sudo systemctl restart opensnitchd"
+            unit = opensnitch_service_unit()
+            command = f"sudo systemctl restart {unit}"
         box = QtWidgets.QMessageBox(self)
         box.setIcon(QtWidgets.QMessageBox.Warning)
         box.setWindowTitle("Restart protection")
@@ -1422,11 +1570,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 return
             if shutil.which("pkexec"):
                 try:
-                    subprocess.Popen(
-                        ["pkexec", "systemctl", "restart", "opensnitchd"],
+                    proc = subprocess.Popen(
+                        ["pkexec", "systemctl", "restart", unit],
                         stdout=subprocess.DEVNULL,
                         stderr=subprocess.DEVNULL,
                     )
+                    self._watch_restart(proc, command)
                     self.show_toast(
                         "Restart requested — waiting for OpenSnitch to reconnect…",
                         None,
@@ -1436,7 +1585,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     self.show_toast(f"Couldn't request restart: {exc}", None, 7000)
             else:
                 self.show_toast(
-                    "pkexec is not available; run “sudo systemctl restart opensnitchd” in a terminal.",
+                    f"pkexec is not available; run “{command}” in a terminal.",
                     None,
                     9000,
                 )
@@ -1444,7 +1593,7 @@ class MainWindow(QtWidgets.QMainWindow):
         box.setInformativeText(
             "Gatekeeper cannot start root services directly on this system. Restart "
             "the OpenSnitch protection service using your system's service manager "
-            "(for example “sudo systemctl restart opensnitchd”), or start the "
+            "(for example “sudo systemctl restart opensnitch”), or start the "
             "configured opensnitchd only if it is not already running. Restarting may "
             "briefly interrupt active connections, including remote-access or tether "
             "sessions. Then check again."
@@ -1464,6 +1613,31 @@ class MainWindow(QtWidgets.QMainWindow):
                     "Still not connected. Start opensnitchd and try again.", None, 6000
                 )
 
+    def _watch_restart(self, proc, command: str) -> None:
+        """Report a failed or cancelled restart instead of hiding it."""
+        timer = QtCore.QTimer(self)
+        timer.setInterval(300)
+
+        def check() -> None:
+            code = proc.poll()
+            if code is None:
+                return
+            timer.stop()
+            timer.deleteLater()
+            if code == 0:
+                return
+            if code == 126:
+                text = "Restart cancelled — protection is still off"
+            else:
+                text = (
+                    f"OpenSnitch could not be restarted (error {code}). "
+                    f"Try “{command}” in a terminal."
+                )
+            self.show_toast(text, None, 9000)
+
+        timer.timeout.connect(check)
+        timer.start()
+
     def _show_protection_details(self) -> None:
         self._select_page(3)
         self.settings_page.details_btn.setChecked(True)
@@ -1479,6 +1653,31 @@ class MainWindow(QtWidgets.QMainWindow):
                 or key in self._active_notifications
             )
 
+    def _report_expired(self, missed) -> None:
+        """Say so when OpenSnitch stopped waiting before the user answered."""
+        expired = {
+            item.token for item in missed or () if getattr(item, "expired", False)
+        }
+        count = len(expired - self._seen_expired)
+        self._seen_expired = expired
+        if not count:
+            return
+        # Generic on purpose: tray messages cannot be recalled if the privacy
+        # mask is turned on later, so never name the app or destination.
+        noun = "1 connection was" if count == 1 else f"{count} connections were"
+        text = (
+            f"{noun} {unanswered_outcome_text(self.controller)} because nobody "
+            "answered in time. Try again in the app to be asked again."
+        )
+        self.show_toast(text, None, 10000)
+        if not self.isVisible():
+            try:
+                self.tray.showMessage(
+                    "Gatekeeper — time ran out", text, icons.tray_icon(0, True), 10000
+                )
+            except Exception:
+                LOG.exception("time-ran-out notification failed")
+
     def _on_pending_changed(self, pending, missed) -> None:
         groups = group_pending(pending)
         self._pending_groups_count = len(groups)
@@ -1488,6 +1687,7 @@ class MainWindow(QtWidgets.QMainWindow):
         # requests produce one calm popup instead of a series of flashes.
         self._close_stale_notifications(current_keys)
         self._notified_groups.intersection_update(current_keys)
+        self._report_expired(missed)
         self._refresh_tray_and_title()
         if groups:
             self._notifications_dirty = True
@@ -1727,12 +1927,12 @@ class MainWindow(QtWidgets.QMainWindow):
             if group.count > 1:
                 body = (
                     f"{app_name} has tried {group.count} times to connect to {dest}. "
-                    "This connection is paused until you answer."
+                    "OpenSnitch only waits about 2 minutes."
                 )
             else:
                 body = (
                     f"{app_name} wants to connect to {dest}. "
-                    "This connection is paused until you answer."
+                    "OpenSnitch only waits about 2 minutes."
                 )
         else:
             unit = "decision is" if total_groups == 1 else "decisions are"
@@ -2163,8 +2363,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 "cannot keep running in the background."
             )
             box.setInformativeText(
-                "Closing the window will quit Gatekeeper. Pending decisions will "
-                "stay paused and no decision will be made automatically."
+                "Closing the window will quit Gatekeeper. " + self._quit_consequence()
             )
             quit_btn = box.addButton("Quit Gatekeeper", QtWidgets.QMessageBox.DestructiveRole)
             box.addButton("Cancel", QtWidgets.QMessageBox.RejectRole)
@@ -2193,6 +2392,14 @@ class MainWindow(QtWidgets.QMainWindow):
             box.addButton("OK", QtWidgets.QMessageBox.AcceptRole)
             self._exec_box(box)
 
+    def _quit_consequence(self) -> str:
+        outcome = unanswered_outcome_text(self.controller)
+        return (
+            "Without Gatekeeper nobody can answer, so connections that have no "
+            f"saved permission will be {outcome} until you open it again. Saved "
+            "permissions keep working."
+        )
+
     def request_quit(self) -> None:
         pending = self.controller.pending_groups()
         if pending:
@@ -2205,9 +2412,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 f"still waiting ({total} paused connection{'s' if total != 1 else ''})."
             )
             box.setInformativeText(
-                "If you quit Gatekeeper now, those connections stay paused and no "
-                "decision will be made automatically. Nothing is allowed or blocked "
-                "until you choose. Quit anyway?"
+                self._quit_consequence() + " Quit anyway?"
             )
             keep_btn = box.addButton(
                 "Keep Gatekeeper running", QtWidgets.QMessageBox.RejectRole
@@ -2217,6 +2422,22 @@ class MainWindow(QtWidgets.QMainWindow):
             clicked = self._exec_box(box)
             if clicked is not quit_btn:
                 return
+        if not self.end_timed_bypass_now():
+            box = QtWidgets.QMessageBox(self)
+            box.setIcon(QtWidgets.QMessageBox.Warning)
+            box.setWindowTitle("Protection is still off")
+            box.setText("Gatekeeper couldn't turn protection back on.")
+            box.setInformativeText(
+                "If you quit now, the 15-minute bypass will not end by itself and "
+                "every app can keep connecting without asking."
+            )
+            box.addButton("Keep Gatekeeper running", QtWidgets.QMessageBox.RejectRole)
+            leave_btn = box.addButton(
+                "Quit anyway", QtWidgets.QMessageBox.DestructiveRole
+            )
+            if self._exec_box(box) is not leave_btn:
+                return
+            self._clear_timed_bypass()
         self._force_quit = True
         self._disconnect_global_signals()
         try:
@@ -2229,6 +2450,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.app.quit()
 
     def shutdown(self) -> None:
+        self.end_timed_bypass_now()
         self._force_quit = True
         self._disconnect_global_signals()
         try:

@@ -350,6 +350,23 @@ def _advanced_operand_hidden(operand: str) -> bool:
     return op.startswith("process.")
 
 
+def unanswered_outcome_text(controller) -> str:
+    """Plain words for what happens to a request nobody answers in time."""
+    outcome = getattr(controller, "unanswered_outcome", "")
+    if outcome in ("blocked", "allowed"):
+        return outcome
+    return "decided by OpenSnitch's default"
+
+
+def format_time_left(deadline, controller, now: float | None = None) -> str:
+    """Countdown to opensnitchd's own deadline, or "" when it is unknown."""
+    if not isinstance(deadline, (int, float)):
+        return ""
+    now = time.time() if now is None else now
+    left = max(0, int(deadline - now))
+    return f"{unanswered_outcome_text(controller)} in {left // 60}:{left % 60:02d} if you don't answer"
+
+
 def format_rule_created(value) -> str:
     """Format a daemon-supplied int64 timestamp without trusting its range."""
     try:
@@ -952,7 +969,7 @@ class PendingBanner(QtWidgets.QFrame):
         self.title.setObjectName("PendingBannerTitle")
         self.title.setWordWrap(True)
         self.subtitle = QtWidgets.QLabel(
-            "Connections are paused until you answer. The app may not work until you choose."
+            "Connections are waiting for you. OpenSnitch only waits about 2 minutes, so answer soon."
         )
         self.subtitle.setWordWrap(True)
         self.subtitle.setObjectName("PendingBannerSubtitle")
@@ -1177,6 +1194,11 @@ class PendingCard(QtWidgets.QFrame):
         if hasattr(self, "_waiting_label"):
             since = time.strftime("%H:%M:%S", time.localtime(self.group.created))
             text = f"Waiting since {since} · {format_elapsed(now - self.group.created)}"
+            left = format_time_left(
+                getattr(self.group, "deadline", None), self.controller, now
+            )
+            if left:
+                text += f" · {left}"
             if self._waiting_label.text() != text:
                 self._waiting_label.setText(text)
         if hasattr(self, "_dest_label") and self._dest_label is not None:
@@ -1504,7 +1526,7 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         self._title_label.setObjectName("DecisionTitle")
         self._title_label.setWordWrap(True)
         text_col.addWidget(self._title_label)
-        subtitle = QtWidgets.QLabel("A connection is paused until you choose.")
+        subtitle = QtWidgets.QLabel("A connection is waiting for your answer.")
         subtitle.setObjectName("MutedLabel")
         subtitle.setWordWrap(True)
         text_col.addWidget(subtitle)
@@ -1612,7 +1634,7 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         outer.addLayout(button_row)
 
         bottom = QtWidgets.QHBoxLayout()
-        note = QtWidgets.QLabel("Nothing is decided until you choose.")
+        note = QtWidgets.QLabel("Gatekeeper never chooses for you, but OpenSnitch stops waiting.")
         note.setObjectName("MutedLabel")
         note.setWordWrap(True)
         bottom.addWidget(note, 1)
@@ -1620,7 +1642,7 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         later.setObjectName("GhostButton")
         later.setAutoDefault(False)
         later.setAccessibleName("Keep waiting")
-        later.setToolTip("Close this alert; the request stays paused and waiting")
+        later.setToolTip("Close this alert; the request keeps waiting until OpenSnitch's time limit")
         later.clicked.connect(self.reject)
         bottom.addWidget(later)
         outer.addLayout(bottom)
@@ -1647,6 +1669,10 @@ class PendingDecisionDialog(QtWidgets.QDialog):
             shortcut.activated.connect(handler)
         self.setFocusPolicy(Qt.StrongFocus)
         self._refresh_dynamic(group, self.mask, initial=True)
+        self._countdown_timer = QtCore.QTimer(self)
+        self._countdown_timer.setInterval(1000)
+        self._countdown_timer.timeout.connect(self._refresh_waiting_label)
+        self._countdown_timer.start()
         self.setMinimumWidth(580)
         self.adjustSize()
 
@@ -1680,6 +1706,15 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         _kind, label, purpose = netcommon.port_service(proto, port)
         return f"{label} — {purpose}" if purpose else label
 
+    def _refresh_waiting_label(self) -> None:
+        text = self._waiting_text(self.group.created)
+        left = format_time_left(
+            getattr(self.group, "deadline", None), self.controller
+        )
+        text += f" · {left}" if left else " · waiting for your answer"
+        if self._waiting_label.text() != text:
+            self._waiting_label.setText(text)
+
     def _refresh_dynamic(self, group=None, mask=None, initial: bool = False) -> None:
         if group is not None:
             self.group = group
@@ -1704,9 +1739,7 @@ class PendingDecisionDialog(QtWidgets.QDialog):
         service_text = self._service_text(conn, self.mask)
         if self._service_label.text() != service_text:
             self._service_label.setText(service_text)
-        waiting_text = self._waiting_text(group.created)
-        if self._waiting_label.text() != waiting_text:
-            self._waiting_label.setText(waiting_text)
+        self._refresh_waiting_label()
         try:
             base_icon = app_icon(
                 path or "application-x-executable",
@@ -1784,7 +1817,7 @@ class PendingDecisionDialog(QtWidgets.QDialog):
             since = time.strftime("%H:%M:%S", time.localtime(float(created)))
         except (OSError, OverflowError, ValueError, TypeError):
             since = "earlier"
-        return f"Waiting since {since} · paused until you answer"
+        return f"Waiting since {since}"
 
     def detail_signature(self, group=None, mask=None) -> tuple:
         group = self.group if group is None else group
@@ -4071,16 +4104,17 @@ class WelcomeDialog(QtWidgets.QDialog):
         icon_row.addWidget(title, 1)
         layout.addLayout(icon_row)
         copy = QtWidgets.QLabel(
-            "If you're away, the connection waits. Nothing is allowed or blocked "
-            "until you choose."
+            "New connections wait for your answer. Gatekeeper never chooses for "
+            "you, but OpenSnitch stops waiting after about 2 minutes."
         )
         copy.setWordWrap(True)
         copy.setObjectName("InfoBox")
         layout.addWidget(copy)
 
         promise = QtWidgets.QLabel(
-            "New connections always ask. Nothing is allowed or blocked while you "
-            "are away unless you choose it."
+            "If nobody answers in time, OpenSnitch uses its own default action "
+            "for that connection. Nothing is saved, and you are asked again the "
+            "next time the app tries."
         )
         promise.setObjectName("MutedLabel")
         promise.setWordWrap(True)

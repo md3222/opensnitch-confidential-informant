@@ -153,6 +153,16 @@ class PendingGroup:
     def connection(self):
         return self.representative.connection
 
+    @property
+    def deadline(self) -> float | None:
+        """Earliest time opensnitchd stops waiting for any grouped request."""
+        known = [
+            value
+            for value in (getattr(e, "deadline", None) for e in self.entries)
+            if value is not None
+        ]
+        return min(known) if known else None
+
 
 def _canonical_ip(value: object) -> str:
     raw = strip_ip_zone(str(value or ""))
@@ -337,6 +347,17 @@ class GatekeeperController(QObject):
         if re.fullmatch(r"\d+(\.\d+){1,3}", status_version):
             return status_version
         return ""
+
+    @property
+    def unanswered_outcome(self) -> str:
+        """What opensnitchd does when nobody answers: blocked/allowed/""."""
+        try:
+            action = self.service.default_action()
+        except Exception:
+            return ""
+        return {"allow": "allowed", "deny": "blocked", "reject": "blocked"}.get(
+            action, ""
+        )
 
     def service_configured(self) -> bool:
         return bool(self._status.get("subscribed"))
