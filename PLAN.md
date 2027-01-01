@@ -7,6 +7,9 @@
 > the **Network** live-sockets page. Where older wording here conflicts with
 > current behavior, README and the tests are authoritative.
 >
+> Update (2026-12-31): the pinned banner, pending queue and **Decide later** were
+> replaced by one prompt at a time with **Skip**.
+>
 > Correction (2026-12-31): the "no timeout" goal below cannot be fully met. `opensnitchd` 1.6.9 puts a
 > 120-second deadline on `AskRule` and then applies its `DefaultAction`. Gatekeeper shows that deadline.
 

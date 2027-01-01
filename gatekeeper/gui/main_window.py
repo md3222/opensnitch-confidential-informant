@@ -545,6 +545,10 @@ class MainWindow(QtWidgets.QMainWindow):
             things = "1 app or site was" if count == 1 else f"{count} apps or sites were"
             text += f" {things} blocked without your answer. See What got blocked."
         self.show_toast(text, None, 10000)
+        if count and not self.isVisible() and self.tray.isVisible():
+            self.tray.showMessage(
+                "Gatekeeper", text, QtWidgets.QSystemTrayIcon.Information, 10000
+            )
         # Anything still waiting may notify now.
         self._flush_pending_notifications()
 
@@ -566,7 +570,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.quiet_btn.setVisible(self.is_quiet())
         for action in self._quiet_off_actions:
             action.setEnabled(self.is_quiet())
-        self._tray_sig = None
         self._refresh_tray_and_title()
 
     def _chrome_color(self, role: str = "icon") -> QtGui.QColor:
@@ -1881,7 +1884,7 @@ class MainWindow(QtWidgets.QMainWindow):
         groups = self._pending_groups_count
         state = self._protection_state()
         protected = state == "protected"
-        sig = (groups, state)
+        sig = (groups, state, self.is_quiet())
         if getattr(self, "_tray_sig", None) == sig:
             self._sync_bypass_controls()
             return

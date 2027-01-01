@@ -1017,7 +1017,7 @@ def app_identity_key(
 # Claude Code runs from <home>/.local/share/claude/versions/2.1.358, so its
 # program name is a version number and its path changes with every update.
 _VERSION_DIR_RE = re.compile(
-    r"(/(?:[^/\x00]+/)+\.local/share/claude/versions)/[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}"
+    r"((?:/home/[^/\x00]+|/root)/\.local/share/claude/versions)/[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}"
 )
 _VERSION_SUFFIX = r"/[0-9]{1,6}\.[0-9]{1,6}\.[0-9]{1,6}$"
 VERSIONED_APP_NAME = "Claude Code"

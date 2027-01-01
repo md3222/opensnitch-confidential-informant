@@ -117,6 +117,31 @@ class BlockLogTests(unittest.TestCase):
                 )
 
 
+    def test_timeout_does_not_hide_a_block_to_another_site(self):
+        path = self.curl.process_path
+        self.log.add_stats("p", _stats(), True, 100)
+        self.log.add_stats("p", _stats(1, {path: 1}, {"b.com": 1}), True, 118)
+        missed = SimpleNamespace(
+            token=1, expired=True, connection=self.curl, missed_at=120.0
+        )
+        self.log.add_missed([missed], True, 120)
+        self.log.add_stats(
+            "p", _stats(2, {path: 2}, {"b.com": 1, "example.com": 1}), True, 121
+        )
+        self.assertEqual(
+            sorted(self._summary()),
+            [
+                (path, "b.com", REASON_NOT_ASKED, 1),
+                (path, "example.com", REASON_NO_ANSWER, 1),
+            ],
+        )
+
+    def test_lost_events_never_blame_an_allowed_app(self):
+        self.log.add_stats("p", _stats(), True, 1)
+        self.log.add_stats("p", _stats(1, {"/allowed": 4, "/curl": 1}), True, 2)
+        self.assertEqual(self._summary(), [("", "", REASON_NOT_ASKED, 1)])
+
+
 class VersionedAppTests(unittest.TestCase):
     def test_name_and_identity_ignore_the_version(self):
         self.assertEqual(app_info(V1).name, "Claude Code")
@@ -140,7 +165,7 @@ class VersionedAppTests(unittest.TestCase):
             V1.replace(".local", "xlocal"),
         ):
             self.assertIsNone(re.search(pattern, path), path)
-        for path in ("/usr/bin/curl", "/usr/bin/2.1.358", "^/usr/bin/curl$", ""):
+        for path in ("/usr/bin/curl", "/usr/bin/2.1.358", "/tmp" + V1, "^/usr/bin/curl$", ""):
             self.assertEqual(appident.any_version_pattern(path), "")
 
     def test_only_lasting_answers_cover_other_versions(self):
@@ -211,6 +236,70 @@ class CalmPromptTests(fixture._GuiTestBase):
         self.assertEqual(len(self.controller.pending), 1)
         fixture._pump(self.app, pages.PROMPT_HOLD_MS + 150)
         self.assertTrue(self.card_buttons(self._card())["Allow once"].isEnabled())
+
+    def test_rebuild_keeps_picks_hold_and_focus(self):
+        self._ask("curl", "wget")
+        card = self._card()
+        picked = card._scope_combo.count() - 1
+        scope = card._scope_combo.itemData(picked)
+        self.assertNotEqual(scope, card._scope_combo.itemData(0))
+        card._scope_combo.setCurrentIndex(picked)
+        card._details_btn.setChecked(True)
+        card._detail_sig = None
+        self.page._rebuild_pending()
+        again = self._card()
+        self.assertIsNot(again, card)
+        self.assertEqual(again._scope_combo.currentData(), scope)
+        self.assertTrue(again._details_btn.isChecked())
+        # Skipping away and back keeps it too, and keeps the keyboard there.
+        self.window.activateWindow()
+        again._skip_btn.setFocus()
+        fixture._pump(self.app, 50)
+        again._skip_btn.click()
+        other = self._card()
+        self.assertEqual(other._scope_combo.currentIndex(), 0)
+        self.assertIs(self.app.focusWidget(), other._skip_btn)
+        other._skip_btn.click()
+        self.assertEqual(self._card()._scope_combo.currentData(), scope)
+        # A rebuild during the double-click pause must not end the pause.
+        self.card_buttons(self._card())["Allow once"].click()
+        self._card()._detail_sig = None
+        self.page._rebuild_pending()
+        allow = self.card_buttons(self._card())["Allow once"]
+        self.assertFalse(allow.isEnabled())
+        fixture._pump(self.app, pages.PROMPT_HOLD_MS + 150)
+        self.assertTrue(self.card_buttons(self._card())["Allow once"].isEnabled())
+
+    def test_history_does_not_move_under_the_pointer(self):
+        stats = self.controller._block_log
+        stats.add_stats("p", _stats(), True, 1)
+        stats.add_stats("p", _stats(1, {"/usr/bin/wget": 1}), True, 2)
+        self.page._filter_buttons["history"].click()
+
+        def titles():
+            return [
+                r.title_label.full_text()
+                if hasattr(r.title_label, "full_text")
+                else r.accessibleName()
+                for r in self.page.event_holder.findChildren(EventRow)
+            ]
+
+        before = titles()
+        self.assertEqual(len(before), 1)
+        stats.add_stats(
+            "p", _stats(2, {"/usr/bin/wget": 1, "/usr/bin/nc": 1}), True, 3
+        )
+        with mock.patch.object(self.page, "_event_list_hovered", return_value=True):
+            self.page._rebuild_connections()
+            self.assertEqual(titles(), before)
+            # Hiding details must never wait for the pointer.
+            self.controller.set_mask(True)
+            self.page._rebuild_connections()
+            self.assertEqual(len(titles()), 2)
+            self.assertIn("Hidden destination", titles()[0])
+        self.controller.set_mask(False)
+        self.page._rebuild_connections()
+        self.assertEqual(len(titles()), 2)
 
     def test_red_only_when_time_is_short_or_remote_access(self):
         self._ask("curl")
@@ -301,10 +390,26 @@ class CalmPromptTests(fixture._GuiTestBase):
         }
         card = AppCard(data)
         card.resize(800, card.sizeHint().height())
-        self.assertLess(card.sizeHint().height(), 46)
+        # Less than two text lines plus the padding, at any font size.
+        line = card._name_label.fontMetrics().height()
+        self.assertLess(card.sizeHint().height(), 2 * line + 24)
         self.assertTrue(card._badge_label.isHidden())
         card.update_data(dict(data, pending_count=1))
         self.assertFalse(card._badge_label.isHidden())
+
+    def test_shield_button_reaches_every_protection_action(self):
+        window = self.window
+        actions = window.protection_pill.menu().actions()
+        for action in (
+            window.timed_bypass_action,
+            window.bypass_action,
+            window.restart_action,
+        ):
+            self.assertIn(action, actions)
+        self.assertTrue(window.timed_bypass_action.isVisible())
+        self.assertFalse(window.restart_action.isVisible())
+        window._on_status_changed({"connected": False})
+        self.assertTrue(window.restart_action.isVisible())
 
     def test_sidebar_only_warns_when_not_protected(self):
         self.assertTrue(self.window.sidebar_status.isHidden())

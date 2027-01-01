@@ -25,12 +25,12 @@ It keeps `opensnitchd` exactly where it belongs — as the unchanged root firewa
 
 > **By default: Apps ask. You decide. Gatekeeper never decides for you.**
 
-A pending connection is held while you decide, and Gatekeeper never picks an answer on a timer. **OpenSnitch itself does have a time limit:** `opensnitchd` 1.6.9 waits 120 seconds for an answer, then applies the `DefaultAction` from its own configuration to that one connection. It also asks about only one connection at a time; other unknown connections arriving meanwhile get the same default action without a prompt. Gatekeeper cannot change either limit, so it shows the real time left, says what will happen, and tells you when time ran out. No rule is saved, and the app is asked about again the next time it tries. An optional, off-by-default **Automatic decisions** setting can answer only the safe classes you explicitly enable (loopback, curated standard system processes, and/or pairs you previously allowed once) with a one-time Allow and a visible log — never a saved rule. A red `!` refuses to be missed — in the tray, in the window title, in a pinned banner at the top of Activity, in the window taskbar urgency, and in a high-priority notification pointer. Dismissing a notification makes no decision.
+A pending connection is held while you decide, and Gatekeeper never picks an answer on a timer. **OpenSnitch itself does have a time limit:** `opensnitchd` 1.6.9 waits 120 seconds for an answer, then applies the `DefaultAction` from its own configuration to that one connection. It also asks about only one connection at a time; other unknown connections arriving meanwhile get the same default action without a prompt. Gatekeeper cannot change either limit, so it shows the real time left, says what will happen, and tells you when time ran out. No rule is saved, and the app is asked about again the next time it tries. An optional, off-by-default **Automatic decisions** setting can answer only the safe classes you explicitly enable (loopback, curated standard system processes, and/or pairs you previously allowed once) with a one-time Allow and a visible log — never a saved rule. A red `!` refuses to be missed — in the tray, in the window title, in the window taskbar urgency, and in a high-priority notification pointer. Activity shows one prompt at a time in normal colors; it turns red only for remote-access tools or in the last 30 seconds. Dismissing a notification makes no decision.
 
 And the interface speaks human:
 
 - **Sending** and **Receiving**, not inbound/outbound tables.
-- **Allow once**, **Always allow**, **Block**, and **Decide later** — not Deny/Reject/Dismiss.
+- **Allow once**, **Always allow**, **Block**, and **Skip ›** — not Deny/Reject/Dismiss.
 - **While app is open** or **Always** — never an arbitrary timed rule.
 - "Cloudflare, Inc. — United States" and "HTTPS — encrypted web traffic" — not just an IP and a port.
 - Raw endpoints, WHOIS, ASN, PTR, process args and rule operators are still there, one click away under **Details** and **Advanced mode**.
@@ -52,7 +52,7 @@ The result is a firewall that feels less like a packet inspector and more like a
 | Stock OpenSnitch UI | Gatekeeper |
 | --- | --- |
 | Countdown decides for you when you're busy | Gatekeeper never decides on a timer; OpenSnitch's own 120-second limit is shown openly; optional safe-class auto-allow is off by default and fully logged |
-| Spammy, missable prompts | Grouped retries, pinned queue, **Decide later**, red `!` everywhere |
+| Spammy, missable prompts | Grouped retries, one prompt at a time, **Skip ›**, red `!` in the tray and title |
 | Raw paths/IPs/ports first | Plain-English destinations and permission sentences |
 | No live connection or speed view | Live Activity view with per-connection ↑/↓ speeds |
 | Silent in-memory `DefaultAction` rewrite and rule DB | Byte-for-byte `Subscribe` passthrough; daemon owns config/rules |
@@ -63,17 +63,20 @@ The result is a firewall that feels less like a packet inspector and more like a
 
 ## What it does
 
-- **Activity** — live sending/receiving connections with app identity, crisp app icons plus per-connection destination favicons/service badges, plain-English destinations (async WHOIS + PTR + port purpose), live per-connection **↑/↓ TX/RX speeds**, search/filter, and a pinned **Waiting for you** queue. Gatekeeper's own `whois`/`getent` lookup helpers are auto-enabled through ordinary visible **Always allow** permissions, so enrichment never interrupts you with prompts.
+- **Activity** — live sending/receiving connections with app identity, crisp app icons plus per-connection destination favicons/service badges, plain-English destinations (async WHOIS + PTR + port purpose), live per-connection **↑/↓ TX/RX speeds**, search/filter, one prompt at a time ("1 of 3 waiting"), and **Waiting for you** and **What got blocked** lists. Gatekeeper's own `whois`/`getent` lookup helpers are auto-enabled through ordinary visible **Always allow** permissions, so enrichment never interrupts you with prompts.
+- **What got blocked** — an Activity filter listing blocked connections with the app, site, time and reason: your own permission (with a button that opens it), no answer in time, or never asked because another app was already waiting. OpenSnitch reports that last kind only as running counts, so Gatekeeper works it out from those: when it can't be sure which app or site it was, it says so instead of guessing. Kept in memory only, and hidden by the privacy mask.
+- **Quiet mode** — no popups for 1 hour, 2 hours or until you turn it off. The tray still shows how many apps are waiting, and anything you don't answer still gets OpenSnitch's default action. Restarting Gatekeeper always turns popups back on.
+- **Permissions that survive updates** — Claude Code installs each version as a separate file named after its version number. Gatekeeper shows its name, and **Always allow** or an always-on **Block** covers future versions in that same install folder. **Allow once** covers only the version that asked.
 - **Network (Netwatch-style sockets page)** — a self-contained GUI version of the desktop Netwatch TUI (an optional external companion, not bundled in this repo): interface RX/TX rates and totals, OpenSnitch/view snapshot status, three socket sections (**Inbound**, **Outbound**, **UDP / other**) with process, local/remote endpoints, service, owner/WHOIS and protocol/state columns, filter chips, global search, **Pause/Resume**, **Refresh**, privacy mask support, service notes, and a read-only socket detail drawer. Rows update in place without rebuilding the page. **Right-click any connection row** (here or on Activity) to **Block** the whole app or only that destination (address + port + protocol) with an Undo toast; matching frozen prompts resolve with the same Block decision. Inbound/listening/system rows remain clearly read-only.
 - **App & website icons** — Gatekeeper resolves real app icons straight from installed icon themes (Papirus, Breeze, hicolor, pixmaps) even when Qt has no icon theme configured, adds built-ins for common tools (GitHub CLI, OpenCode, Git, curl, …), and overlays real destination favicons read locally from Firefox `favicons.sqlite` / Chromium-family `Favicons` databases. Services without a cached favicon (Google, Cloudflare, GitHub, Fastly, Hetzner, OpenAI, …) get distinct brand/service badges, and unknown destinations get deterministic monogram/globe badges. No network requests are made for icons; the privacy mask swaps every destination badge for a neutral padlock.
-- **Built-in themes** — **Follow desktop** (palette-aware light/dark), **Obsidian Neon**, **Midnight Blue**, **Ultraviolet**, **Phosphor Terminal** (monospace HUD), **Amber HUD** and **Arctic Glass**. Switch live from Settings → Appearance; the choice is persisted in Gatekeeper's settings. Themes only change colors/typography — pending decisions always stay unmistakably red, and permissions are untouched.
+- **Built-in themes** — **Follow desktop** (palette-aware light/dark), **Obsidian Neon**, **Midnight Blue**, **Ultraviolet**, **Phosphor Terminal** (monospace HUD), **Amber HUD** and **Arctic Glass**. Switch live from Settings → Appearance; the choice is persisted in Gatekeeper's settings. Themes only change colors/typography — urgent prompts are red in every theme, and permissions are untouched. **Spacing** (compact/comfortable) and **Text** (normal/larger) are separate choices next to the themes.
 - **Header telemetry** — a compact live throughput HUD (upload/download rates) and sidebar counters for live links and waiting decisions, hidden gracefully on narrow windows so the 1024×640 layout stays usable.
-- **15-minute bypass** — the **15 min** button (also in the tray menu) lets everything through, then turns protection back on. Quitting or logging out ends it early. If Gatekeeper is force-killed during a bypass, protection stays off until you restore it or OpenSnitch restarts.
-- **Honest pending decisions** — `AskRule` waits for your explicit answer until the daemon's own RPC deadline, which is shown as a live countdown with the configured outcome. Repeated retries from the same app/destination are grouped ("Firefox has tried 4 times — still waiting") while every frozen RPC is accounted for. If the app gives up, the request moves to **No longer waiting** without creating or deleting anything.
+- **15-minute bypass** — **Bypass for 15 minutes** in the **Protection on** menu (also in the tray menu) lets everything through, then turns protection back on. Quitting or logging out ends it early. If Gatekeeper is force-killed during a bypass, protection stays off until you restore it or OpenSnitch restarts.
+- **Honest pending decisions** — `AskRule` waits for your explicit answer until the daemon's own RPC deadline, which is shown as a live countdown with the configured outcome. Repeated retries from the same app/destination are grouped ("Firefox has tried 4 times to connect to …") while every frozen RPC is accounted for. If the app gives up, the request moves to **No longer waiting** without creating or deleting anything.
 - **Optional automatic decisions** — off by default under **Settings → Automatic decisions**. When you opt in, Gatekeeper can auto-answer only the classes you choose with a **one-time Allow** (never a saved rule, never a timer): loopback-only connections (127.0.0.0/8, ::1, IPv4-mapped loopback), curated standard system processes (DNS, time sync, network setup, package updates — root-owned, non-writable binaries in system directories only), and optionally exact app + destination pairs learned from your own **Allow once** clicks. Existing **Block** permissions always win; browsers and ordinary apps are never guessed safe. Every auto-allow appears in the Activity strip and Settings log, with **Clear auto log** and **Forget learned** controls; turning auto mode off restores frozen prompts immediately.
-- **Prompt cards** — **Allow once**, **Always allow**, **Block**, **Decide later** (parks the request collapsed, never hides it), expandable scope choices (whole app, exact site, site + subdomains, exact address/port/protocol), session-only blocking, elapsed wait time, safety copy, and remote-access warnings. No default autofocus action.
-- **Red `!` everywhere** — tray icon overlay, tooltip ("1 decision waiting"), window title, Activity banner/queue, `QApplication.alert()` taskbar urgency, and a critical KDE notification pointer. Keep running in the tray when closing the window; quitting with pending requests warns clearly.
-- **Apps** — app cards with Allowed / Blocked / Ask me master controls, live requests, and readable permissions.
+- **Prompt** — **Allow once**, **Always allow**, **Block**, **Skip ›** (shows the next request; this one keeps waiting and nothing is decided), expandable scope choices (whole app, exact site, site + subdomains, exact address/port/protocol), session-only blocking, time left, safety copy, and remote-access warnings. No default autofocus action.
+- **Red `!` everywhere** — tray icon overlay, tooltip ("1 decision waiting"), window title, `QApplication.alert()` taskbar urgency, and a critical KDE notification pointer. Keep running in the tray when closing the window; quitting with pending requests warns clearly.
+- **Apps** — one line per app with Allowed / Blocked / Ask me master controls, live requests, and readable permissions.
 - **Blocklists in Settings** — one-click checkboxes for major websites/apps (Google, Meta, Amazon, Microsoft, Apple, TikTok, X, Reddit, Netflix, Discord, Spotify) and common Linux/LAN service ports (CUPS, Avahi/mDNS, NetBIOS, Samba/SMB, UPnP/SSDP, LLMNR, RPC/NFS, SSH, VNC, remote X11). Each tick is an ordinary visible Block permission you can review or remove in Permissions. Port blocks cover outgoing connections; incoming traffic is not controlled by Gatekeeper.
 - **Permissions** — human sentences ("Firefox can use the internet — Always", "KRunner is blocked from reaching a hidden destination"), **Always** pinned group and muted **While app is open** group, enable/disable, remove with a 10-second **Undo** toast, scroll position preserved while you work.
 - **Inspector** — click any outbound row for friendly destination, owner/location/ASN, PTR, process details, full local/remote endpoints, port purpose, live speed, transferred totals, and rule scope chooser. Search, owners, ASN, WHOIS and raw data are hidden behind Details/Advanced.
@@ -93,7 +96,7 @@ The result is a firewall that feels less like a packet inspector and more like a
 | ![Settings view with themes, Automatic decisions, and block presets](docs/screenshots/settings.png) | ![Network live sockets page](docs/screenshots/network.png) |
 
 All five screenshots were refreshed together from the current offscreen UI on
-2026-12-27; see [`docs/screenshots/README.md`](docs/screenshots/README.md) for details.
+2026-12-31; see [`docs/screenshots/README.md`](docs/screenshots/README.md) for details.
 
 ---
 
@@ -187,7 +190,7 @@ cd gatekeeper
 
 The wrapper sets `PYTHONPATH` to the repository root, `QT_QPA_PLATFORM=offscreen` and `PYTHONDONTWRITEBYTECODE=1` before running `/usr/bin/python3 -P -m unittest discover -s tests` (the pinned `-P` interpreter plus a Python 3.11+ version check matches the launchers).
 
-Current suite: **578 tests**, covering:
+Current suite: **601 tests**, covering:
 
 - launcher/install/cutover/rollback shell scripts, hermetic temp HOME/XDG/fake-sudo/fake-daemon and fake-stock-UI tests (`test_scripts`)
 - shared netwatch parsing/grouping/WHOIS/PTR/`/proc` helpers (`test_netcommon`); queued lookup mask cancellation, cache flush/worker isolation, parser hardening and trusted helper checks (`test_netwatch_fixes`); its optional external `netwatch.py` TUI smoke test skips when a sibling checkout is not present at `../netwatch.py` because the TUI is not bundled here
@@ -200,6 +203,7 @@ Current suite: **578 tests**, covering:
 - GUI support modules, built-in themes, palette-aware theme and previews (`test_gui_support`, `test_themes`)
 - local favicon databases (Firefox/Chromium, modern/legacy/widthless schemas), provider/service badges, privacy-masked badges, app icon theme lookup and absolute desktop icons (`test_favicons`)
 - offscreen GUI integration: pending groups, explicit decisions/undo, filters, scope selector, privacy mask, permission toggle/remove/undo, apps master controls, protection pause/restore, live speed rows, scroll preservation, in-place pending/Apps row updates without flicker, Network page sections/stats/filter/search/pause/mask/detail and right-click Block app/destination/pending resolution, theme picker persistence/live apply, header/sidebar telemetry, auto-allow/learning persistence and privacy-masked auto logs, hidden system processes read-only (`test_gui`)
+- one-at-a-time prompt, Skip, double-click pause, block history, Claude Code versions, protection menu, quiet mode and size choices (`test_calm_ui`); answer deadline and 15-minute bypass (`test_time_limits`)
 - review regressions: early cancellation races, destination-list rules, masked details/Advanced mode, canonical app target selection, speed parsing/rates (`test_regressions`)
 - interpreter app identity, PTR/hostname separation and reciprocal loopback dedupe (`test_appident`)
 - rule resolution aligned with OpenSnitch, matcher dispatch, domain suffix hardening, pending/live matching and duplicate presets (`test_core_fixes`)
@@ -267,6 +271,7 @@ gatekeeper/
   rules.py            explicit rule builder, plain-English summaries, matching
   daemon_server.py    5-RPC UIServicer, socket/lock lifecycle, pending queue
   agent_signal.py     atomic AI/agent pending-approval status file + CLI exit codes
+  blocklog.py         in-memory history of blocked connections
   netcommon.py        shared netwatch helpers (sockets, WHOIS, PTR, /proc, ss -i)
   gui/
     application.py    entry point / signal + socket lifecycle
@@ -292,7 +297,7 @@ debian/               # opensnitch-ui-gatekeeper Debian packaging
 tests/
 docs/
   LAUNCH.md
-  screenshots/        # refreshed 2026-12-27; see docs/screenshots/README.md
+  screenshots/        # refreshed 2026-12-31; see docs/screenshots/README.md
 ```
 
 The core never imports the stock `UIService`, `PromptDialog`, `Nodes` or `Rules` classes — the countdown prompt, silent `DefaultAction` rewrite and in-memory rule DB are deliberately left behind. Only the `opensnitch.proto` message/enum definitions are reused.

@@ -1040,6 +1040,33 @@ class PendingCard(QtWidgets.QFrame):
         self._hold_timer.timeout.connect(self._release_buttons)
         self._hold_timer.start(ms)
 
+    def choices(self) -> dict | None:
+        """What the user picked but has not answered with yet."""
+        if not hasattr(self, "_details_btn"):
+            return None
+        return {
+            "scope": self._scope_combo.currentData(),
+            "duration": self._block_duration_combo.currentData(),
+            "details": self._details_btn.isChecked(),
+        }
+
+    def restore_choices(self, choices: dict) -> bool:
+        """Put the picks back after a rebuild. False if the scope is gone."""
+        if not hasattr(self, "_details_btn"):
+            return True
+        self._details_btn.setChecked(bool(choices["details"]))
+        index = self._block_duration_combo.findData(choices["duration"])
+        if index >= 0:
+            self._block_duration_combo.setCurrentIndex(index)
+        index = self._scope_combo.findData(choices["scope"])
+        if index >= 0:
+            self._scope_combo.setCurrentIndex(index)
+        return index >= 0
+
+    def focus_skip(self) -> None:
+        if hasattr(self, "_skip_btn"):
+            self._skip_btn.setFocus(Qt.OtherFocusReason)
+
     def _release_buttons(self) -> None:
         for button in self._answer_buttons:
             button.setEnabled(True)
@@ -1372,6 +1399,7 @@ class PendingCard(QtWidgets.QFrame):
             btn.setMinimumHeight(32)
             btn.setMinimumWidth(0)
         self._answer_buttons = [allow_once, always_allow, block]
+        self._skip_btn = skip
         for btn in self._answer_buttons:
             button_row.addWidget(btn)
         outer.addWidget(button_holder)
@@ -1391,6 +1419,7 @@ class PendingCard(QtWidgets.QFrame):
         whats_btn.setObjectName("LinkButton")
         whats_btn.setCheckable(True)
         whats_btn.setAutoDefault(False)
+        self._details_btn = whats_btn
         scope_row.addWidget(whats_btn)
         scope_row.addStretch(1)
         scope_row.addWidget(skip)

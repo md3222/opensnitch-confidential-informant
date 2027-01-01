@@ -690,6 +690,10 @@ class ActivityPage(QtWidgets.QWidget):
         self._pending_cards: list[PendingCard] = []
         self._current_prompt_key = None
         self._prompt_gone_at = float("-inf")
+        # Prompt whose answers are briefly ignored, and until when.
+        self._held_prompt: tuple = (None, 0.0)
+        # group key -> picks made on its card, kept across rebuilds.
+        self._prompt_choices: dict = {}
         self._skipping = False
         self._event_list_sig = None
         self._confirmed_shown: dict[str, float] = {}
@@ -1182,6 +1186,18 @@ class ActivityPage(QtWidgets.QWidget):
         now = time.monotonic()
         if shown_before is not None and shown_before not in visible_keys:
             self._prompt_gone_at = now
+        focused = QtWidgets.QApplication.focusWidget()
+        had_focus = focused is not None and any(
+            card.isAncestorOf(focused) for card in existing
+        )
+        for card in existing:
+            choices = card.choices()
+            if choices is not None:
+                self._prompt_choices[card.group.group_key] = choices
+        waiting_keys = {g.group_key for g in groups}
+        self._prompt_choices = {
+            k: v for k, v in self._prompt_choices.items() if k in waiting_keys
+        }
         pending_scroll_pos = self.pending_scroll.verticalScrollBar().value()
         self.pending_holder.setUpdatesEnabled(False)
         try:
@@ -1205,7 +1221,22 @@ class ActivityPage(QtWidgets.QWidget):
                         and group.group_key != shown_before
                         and not self._skipping
                     ):
-                        card.hold_buttons(held)
+                        self._held_prompt = (group.group_key, now + held / 1000)
+                    choices = self._prompt_choices.get(group.group_key)
+                    if choices is not None and not card.restore_choices(choices):
+                        # The picked scope no longer exists: don't let a click
+                        # meant for it grant the default instead.
+                        self._held_prompt = (
+                            group.group_key,
+                            now + PROMPT_HOLD_MS / 1000,
+                        )
+                    held_key, held_until = self._held_prompt
+                    if (
+                        held_key == group.group_key
+                        and held_until > now
+                        and not card.collapsed
+                    ):
+                        card.hold_buttons(max(1, int(1000 * (held_until - now))))
                     card.decided.connect(self._on_pending_decided)
                     card.park_toggled.connect(self._on_park_toggled)
                     card.activated.connect(
@@ -1225,6 +1256,9 @@ class ActivityPage(QtWidgets.QWidget):
         finally:
             self.pending_holder.setUpdatesEnabled(True)
         self.pending_scroll.setVisible(bool(groups))
+        if had_focus and self._pending_cards:
+            # Skip decides nothing, so a stray key press stays harmless.
+            self._pending_cards[0].focus_skip()
         preserve_scroll(self.pending_scroll, pending_scroll_pos)
         self._update_missed()
 
@@ -1411,6 +1445,7 @@ class ActivityPage(QtWidgets.QWidget):
             return
         try:
             ident = app_identifier_for_rule(rule)
+            ident = any_version_pattern(ident) or ident
         except Exception:
             ident = ""
         resp_key = (str(getattr(rule, "action", "") or ""), ident)
@@ -1578,10 +1613,32 @@ class ActivityPage(QtWidgets.QWidget):
         rows = [r for r in rows if _match_search(r["search"], self._search)]
         if not rows and self._search:
             empty = ("Nothing matches your search.", "Try a shorter search.")
-        sig = (self._filter, empty, [(r["key"], r["texts"]) for r in rows])
-        if sig == self._event_list_sig:
+        view = (self._filter, bool(self.controller.mask), self._search)
+        sig = (view, empty, [(r["key"], r["texts"]) for r in rows])
+        old = self._event_list_sig
+        if sig == old:
+            return
+        if (
+            self._filter == "history"
+            and rows
+            and old is not None
+            and old[0] == view
+            and old[2]
+            and self._event_list_hovered()
+        ):
+            # New blocks go on top. Don't move buttons under the pointer; the
+            # list catches up on a refresh after the pointer leaves.
             return
         self._event_list_sig = sig
+        focused = QtWidgets.QApplication.focusWidget()
+        focused_key = next(
+            (
+                row.key
+                for row in self.event_holder.findChildren(EventRow)
+                if focused is not None and row.isAncestorOf(focused)
+            ),
+            None,
+        )
         position = self.event_scroll.verticalScrollBar().value()
         self.event_holder.setUpdatesEnabled(False)
         try:
@@ -1592,9 +1649,12 @@ class ActivityPage(QtWidgets.QWidget):
                     app_icon(data["path"], list(data["args"]), 24).pixmap(24, 24),
                     title, subtitle, action,
                 )
+                row.key = data["key"]
                 if action:
                     row.action_requested.connect(data["run"])
                 self.event_layout.addWidget(row)
+                if action and data["key"] == focused_key:
+                    row.action_button.setFocus(Qt.OtherFocusReason)
             if not rows:
                 card, _label = _empty_state_card(*empty, "shield")
                 self.event_layout.addWidget(card, 0, Qt.AlignHCenter | Qt.AlignTop)
@@ -1602,6 +1662,9 @@ class ActivityPage(QtWidgets.QWidget):
         finally:
             self.event_holder.setUpdatesEnabled(True)
         preserve_scroll(self.event_scroll, position)
+
+    def _event_list_hovered(self) -> bool:
+        return self.event_scroll.isVisible() and self.event_scroll.underMouse()
 
     def _event_app_name(self, path: str, args) -> str:
         if not path:
@@ -1642,6 +1705,8 @@ class ActivityPage(QtWidgets.QWidget):
         rows = []
         for entry in self._block_history():
             app_name = self._event_app_name(entry.path, entry.args)
+            if not entry.path and entry.reason == REASON_NOT_ASKED:
+                app_name = "Unknown app"
             if mask:
                 place = "Hidden destination"
             elif entry.connection is not None:
@@ -3646,7 +3711,8 @@ class AppsPage(QtWidgets.QWidget):
                     kind == "blocked"
                     and matched_rule is not None
                     and matched_action == ACTION_DENY
-                    and app_identifier_for_rule(matched_rule) == view.app_path
+                    and app_identifier_for_rule(matched_rule)
+                    in (view.app_path, any_version_pattern(view.app_path))
                     and rule_has_dest_constraint(matched_rule)
                 )
                 control = QtWidgets.QCheckBox("Block")
@@ -4039,6 +4105,11 @@ class PermissionsPage(QtWidgets.QWidget):
 
     def reveal(self, rule_name: str) -> bool:
         """Scroll to one permission and focus it."""
+        for row in self.findChildren(PermissionRow):
+            if row.property("revealed"):
+                row.setProperty("revealed", False)
+                row.style().unpolish(row)
+                row.style().polish(row)
         for row in self.findChildren(PermissionRow):
             if row.rule.name == rule_name:
                 self.scroll.widget().layout().activate()

@@ -2291,9 +2291,6 @@ QScrollBar::add-page:horizontal, QScrollBar::sub-page:horizontal {
     font-size: ${banner_pt}pt;
     font-weight: bold;
 }
-#PendingCard #PendingDestination {
-    color: #ffffff;
-}
 #PendingCard #BadgeBlocked, #PendingCard #BadgeWaiting {
     background-color: ${RED_DARK};
     color: #ffffff;

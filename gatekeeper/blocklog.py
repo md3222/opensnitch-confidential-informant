@@ -66,8 +66,9 @@ class BlockLog:
         self._entries: dict[tuple, BlockEntry] = {}
         self._baselines: dict[str, _Baseline] = {}
         self._seen_missed: set[int] = set()
-        # path -> times of prompt timeouts not yet matched to a counter.
-        self._timeouts: dict[str, list[float]] = {}
+        # path -> (time, host and address) of prompt timeouts not yet matched
+        # to a counter.
+        self._timeouts: dict[str, list[tuple[float, set]]] = {}
         # path -> (time, key) of recent counter-only blocks.
         self._recent_unasked: dict[str, list[tuple[float, tuple]]] = {}
 
@@ -156,8 +157,13 @@ class BlockLog:
         apps = _increase(current.executables, before.executables) - reported_exe
         hosts = _increase(current.hosts, before.hosts) - reported_host
         addresses = _increase(current.addresses, before.addresses) - reported_ip
+        if sum(apps.values()) > budget and len(apps) > 1:
+            # Some events were lost, so allowed connections are mixed in.
+            # Say that something was blocked without blaming an app.
+            apps = Counter({"": budget})
+            hosts = addresses = Counter()
         destination = ""
-        if len(apps) == 1:
+        if len(apps) == 1 and sum(apps.values()) <= budget:
             # Only name a place when it cannot belong to another app.
             places = hosts or addresses
             if len(places) == 1:
@@ -165,24 +171,35 @@ class BlockLog:
         for path, count in apps.items():
             count = min(count, budget)
             budget -= count
-            count -= self._take_timeouts(path, count, now)
+            count -= self._take_timeouts(path, destination, count, now)
             if count <= 0:
                 continue
             key = self._add(
                 path, (), destination, REASON_NOT_ASKED, "", None, count, now
             )
-            self._recent_unasked.setdefault(path, []).append((now, key))
+            recent = [
+                item
+                for item in self._recent_unasked.get(path, [])
+                if now - item[0] <= _PAIR_SECONDS
+            ]
+            self._recent_unasked[path] = recent + [(now, key)]
             changed = True
         return changed
 
-    def _take_timeouts(self, path: str, limit: int, now: float) -> int:
-        waiting = [
-            t for t in self._timeouts.get(path, ()) if now - t <= _PAIR_SECONDS
-        ]
-        used = min(limit, len(waiting))
-        self._timeouts[path] = waiting[used:]
-        if not self._timeouts[path]:
-            del self._timeouts[path]
+    def _take_timeouts(
+        self, path: str, destination: str, limit: int, now: float
+    ) -> int:
+        used = 0
+        keep = []
+        for at, places in self._timeouts.pop(path, []):
+            if now - at > _PAIR_SECONDS:
+                continue
+            if used < limit and (not destination or destination in places):
+                used += 1
+            else:
+                keep.append((at, places))
+        if keep:
+            self._timeouts[path] = keep
         return used
 
     def add_missed(
@@ -204,22 +221,24 @@ class BlockLog:
                 clone(item.connection), 1, float(item.missed_at),
             )
             changed = True
-            if not self._drop_duplicate(path, now):
-                self._timeouts.setdefault(path, []).append(now)
+            places = {str(item.connection.dst_host), str(item.connection.dst_ip)}
+            if not self._drop_duplicate(path, places, now):
+                self._timeouts.setdefault(path, []).append((now, places))
         return changed
 
-    def _drop_duplicate(self, path: str, now: float) -> bool:
-        recent = self._recent_unasked.pop(path, [])
-        recent = [(t, key) for t, key in recent if now - t <= _PAIR_SECONDS]
-        while recent:
-            _at, key = recent.pop()
+    def _drop_duplicate(self, path: str, places: set, now: float) -> bool:
+        """Remove the counter-only record of a prompt that just timed out."""
+        recent = self._recent_unasked.get(path, [])
+        for item in reversed(recent):
+            at, key = item
             entry = self._entries.get(key)
-            if entry is None:
+            if entry is None or now - at > _PAIR_SECONDS:
                 continue
+            if entry.destination and entry.destination not in places:
+                continue
+            recent.remove(item)
             entry.count -= 1
             if entry.count <= 0:
                 del self._entries[key]
-            if recent:
-                self._recent_unasked[path] = recent
             return True
         return False
