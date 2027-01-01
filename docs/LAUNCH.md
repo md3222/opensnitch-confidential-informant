@@ -1,4 +1,4 @@
-# OpenSnitch: Confidential Informant Edition — v0.2.0
+# OpenSnitch: Confidential Informant Edition — v0.3.0
 
 ### Gatekeeper — a long-overdue, modern frontend for OpenSnitch.
 
@@ -20,8 +20,8 @@ The whole idea is simple: OpenSnitch's enforcement engine is excellent; its desk
 
 | The stock OpenSnitch UI | Gatekeeper |
 | --- | --- |
-| Countdown bar silently applies a default decision when time runs out. | A pending request waits for you to explicitly click **Allow once**, **Always allow**, **Block**, or **Decide later**. Gatekeeper never decides on a timer; OpenSnitch's own 120-second limit and its outcome are shown openly. Optional off-by-default **Automatic decisions** can answer only explicitly selected safe classes (loopback / curated standard processes / learned Allow once pairs) with a one-time Allow and a visible log — never a saved rule. |
-| Retrying apps spam prompts; a missed prompt is gone forever. | Retries are grouped, the queue stays pinned, and **Decide later** parks a request without hiding it. A red `!` appears in the tray, title, taskbar, banner, and queue. |
+| Countdown bar silently applies a default decision when time runs out. | A pending request waits for you to explicitly click **Allow once**, **Always allow**, **Block**, or **Skip**. Gatekeeper never decides on a timer; OpenSnitch's own 120-second limit and its outcome are shown openly. Optional off-by-default **Automatic decisions** can answer only explicitly selected safe classes (loopback / curated standard processes / learned Allow once pairs) with a one-time Allow and a visible log — never a saved rule. |
+| Retrying apps spam prompts; a missed prompt is gone forever. | Retries are grouped, you see one prompt at a time, and **Skip** moves to the next while that one keeps waiting. A red `!` appears in the tray, title and taskbar. |
 | Raw executable paths, IPs, ports, and ASNs are the primary interface. | Plain language first — *"Cloudflare, Inc. — United States"*, *"HTTPS — encrypted web traffic"* — with raw endpoints, WHOIS, PTR, and process args one click away under **Details** / **Advanced mode**. |
 | No live picture of what is connecting or how much traffic is moving. | A live **Activity** view with per-connection **↑/↓ upload and download speeds**, transferred totals, search/filter, and an inspector. |
 | Rule choices are opaque prompt buttons/operators. | Pick a human scope: whole app, exact site, site + subdomains, or exact address/port/protocol; **Always** vs **While app is open**; readable permission sentences, enable/disable, remove with **Undo**. |
@@ -34,11 +34,11 @@ The whole idea is simple: OpenSnitch's enforcement engine is excellent; its desk
 
 ## What makes it different
 
-**No hidden countdown.** A pending request waits for you to click **Allow once**, **Always allow**, **Block**, or **Decide later**. Gatekeeper never answers for you. OpenSnitch itself stops waiting after 120 seconds and applies its configured default action once; Gatekeeper shows that time and tells you if it ran out. **Decide later** only parks the request in a pinned queue — it never hides it. If an app retries, retries are grouped; if the app gives up, the request moves to *No longer waiting* without changing any rule.
+**No hidden countdown.** A pending request waits for you to click **Allow once**, **Always allow**, **Block**, or **Skip**. Gatekeeper never answers for you. OpenSnitch itself stops waiting after 120 seconds and applies its configured default action once; Gatekeeper shows that time and tells you if it ran out. **Skip** only moves to the next request; the skipped one keeps waiting. If an app retries, retries are grouped; if the app gives up, the request moves to *No longer waiting* without changing any rule.
 
 **Optional automation you control.** Automatic decisions are **off by default**. If you turn them on in **Settings → Automatic decisions**, Gatekeeper can answer only the safe classes you pick — loopback-only connections, a curated list of root-owned standard system processes (DNS, time sync, network setup, package updates), and/or exact app + destination pairs it learned from your own **Allow once** clicks — with a one-time Allow. Existing Block permissions always win, no saved rules are created, and every auto-allow is listed in Activity and Settings with controls to clear the log or forget learned pairs.
 
-**A red `!` you can't miss.** Tray icon, window title, taskbar urgency, pinned banner, and pending queue all show it. Dismissing a notification makes no decision.
+**A red `!` you can't miss.** Tray icon, window title and taskbar urgency all show it. Dismissing a notification makes no decision.
 
 **Plain language, with raw details one click away.** *Sending* and *Receiving* instead of inbound/outbound tables. *"Cloudflare, Inc. — United States"* and *"HTTPS — encrypted web traffic"* instead of just an IP and port. Rules read like sentences, with an **Always** group and a **While app is open** group. The technical view is still under **Details** and **Advanced mode**.
 
@@ -85,6 +85,6 @@ v0.1.0 is the first public release: the full replacement UI, frozen decisions, l
 
 A security decision only means something when a person actually makes it. Gatekeeper is the long-overdue modern implementation of that idea: plain language, live feedback, honest status, and no hidden automatic decisions behind your back.
 
-If you try it and something feels wrong, tell me. v0.2.0 is still a beginning, not a finished product.
+If you try it and something feels wrong, tell me. v0.3.0 is still a beginning, not a finished product.
 
 *GPL-3.0-or-later, matching the OpenSnitch ecosystem. See the [README](../README.md) for full setup and details.*

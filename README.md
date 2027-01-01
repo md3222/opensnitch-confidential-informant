@@ -6,7 +6,7 @@
 
 ![Gatekeeper Activity view](docs/screenshots/activity.png)
 
-> **578 automated tests passing** · Python 3 · PyQt5 · gRPC · OpenSnitch 1.6.9 protocol
+> **604 automated tests passing** · Python 3 · PyQt5 · gRPC · OpenSnitch 1.6.9 protocol
 > Built to run on KDE/X11 today, with an optional external TUI companion (`netwatch`, not bundled) and staged cutover/rollback tooling in the source repository.
 
 ---

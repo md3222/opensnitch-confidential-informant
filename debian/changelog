@@ -1,3 +1,15 @@
+opensnitch-ui-gatekeeper (0.3.0) unstable; urgency=medium
+
+  * Show one prompt at a time, with Skip instead of Decide later.
+  * Add a "What got blocked" list to the Activity page.
+  * Add quiet mode, spacing and text size options.
+  * Show Claude Code by name and keep its permission across updates.
+  * Shorten the Apps page to one line per app.
+  * Move the protection controls into one button.
+  * Fix the waiting count.
+
+ -- Matt <195404583+md3222@users.noreply.github.com>  Thu, 31 Dec 2026 22:18:47 -0600
+
 opensnitch-ui-gatekeeper (0.2.0) unstable; urgency=medium
 
   * Show OpenSnitch's real answer deadline and its outcome as a countdown, and
